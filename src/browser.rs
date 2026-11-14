@@ -111,6 +111,7 @@ pub fn snapshot(
             Some(instance),
             None,
         )?;
+        // Login cookies stay in this data-directory profile across program updates.
         let user_dir = paths.profile(profile);
         std::fs::create_dir_all(&user_dir)?;
         let (tx, rx) = mpsc::channel();

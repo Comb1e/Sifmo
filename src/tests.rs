@@ -1143,3 +1143,231 @@ fn generated_completion_does_not_override_a_manual_event() {
     assert!(db.save_generated(&event).unwrap());
     assert_eq!(db.events().unwrap()[0].status, "completed");
 }
+#[test]
+fn bundled_connector_update_keeps_the_account_profile() {
+    use crate::chat_setup::{
+        account_binding, bundled_connector, retain_verified_connectors_with, AccountBinding,
+    };
+    use std::path::Path;
+    assert_eq!(
+        bundled_connector(Path::new("E:/app"), "qq").unwrap(),
+        Path::new("E:/app/connectors/qq.exe")
+    );
+    assert_eq!(
+        bundled_connector(Path::new("E:/app"), "wechat").unwrap(),
+        Path::new("E:/app/connectors/wx.exe")
+    );
+    assert!(bundled_connector(Path::new("E:/app"), "other").is_none());
+
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("retain-login-fixture");
+    let _ = std::fs::remove_dir_all(&root);
+    let install = root.join("install");
+    let bundled = install.join("connectors").join("wx.exe");
+    std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    std::fs::write(&bundled, b"connector-v2").unwrap();
+    let profile = root.join("data").join("profiles").join("wechat-account");
+    std::fs::create_dir_all(&profile).unwrap();
+    let keys = profile.join("all_keys.json");
+    std::fs::write(&keys, b"login-secret").unwrap();
+    let group = Group {
+        provider: "wechat".into(),
+        account: "account".into(),
+        conversation_id: "课程群".into(),
+        name: "课程群".into(),
+        executable: bundled.clone(),
+        profile: profile.clone(),
+        sha256: hash(b"connector-v1"),
+        attachment_roots: vec![],
+        enabled: true,
+    };
+    assert_eq!(
+        account_binding(&group, Some(&bundled), Some(&hash(b"connector-v1"))),
+        AccountBinding::Keep
+    );
+    assert_eq!(
+        account_binding(
+            &group,
+            Some(&bundled),
+            Some(&hash(b"connector-v1").to_uppercase())
+        ),
+        AccountBinding::Keep
+    );
+    assert_eq!(
+        account_binding(&group, Some(&bundled), Some("replaced")),
+        AccountBinding::Adopt(bundled.clone())
+    );
+    let slash = Path::new("E:/Calendar/connectors/wx.exe");
+    let back = Path::new("E:\\Calendar\\connectors\\wx.exe");
+    let mut slashed = group.clone();
+    slashed.executable = slash.into();
+    assert_eq!(
+        account_binding(&slashed, Some(back), Some("replaced")),
+        AccountBinding::Adopt(back.into())
+    );
+    let mut custom = group.clone();
+    custom.executable = root.join("custom").join("wx.exe");
+    custom.sha256 = hash(b"custom-v1");
+    assert_eq!(
+        account_binding(&custom, Some(&bundled), Some(&hash(b"custom-v1"))),
+        AccountBinding::Keep
+    );
+    assert_eq!(
+        account_binding(&custom, Some(&bundled), Some("replaced")),
+        AccountBinding::Keep
+    );
+    assert_eq!(
+        account_binding(&custom, Some(&bundled), None),
+        AccountBinding::Adopt(bundled.clone())
+    );
+    let mut fresh = group.clone();
+    fresh.sha256.clear();
+    assert_eq!(
+        account_binding(&fresh, Some(&bundled), Some("replaced")),
+        AccountBinding::Keep
+    );
+
+    let mut settings = Settings::defaults();
+    settings.groups = vec![group];
+    let mut calls = 0;
+    let changed = retain_verified_connectors_with(&mut settings, &install, |path, provider| {
+        calls += 1;
+        assert_eq!(provider, "wechat");
+        assert_eq!(path, bundled);
+        Ok(hash(b"connector-v2"))
+    });
+    assert!(changed);
+    assert_eq!(calls, 1);
+    assert_eq!(settings.groups[0].sha256, hash(b"connector-v2"));
+    assert_eq!(settings.groups[0].executable, bundled);
+    assert_eq!(settings.groups[0].profile, profile);
+    assert_eq!(settings.groups[0].conversation_id, "课程群");
+    assert_eq!(std::fs::read(&keys).unwrap(), b"login-secret");
+    assert!(!retain_verified_connectors_with(
+        &mut settings,
+        &install,
+        |_, _| { panic!("matching connector must not be rechecked") }
+    ));
+
+    std::fs::write(&bundled, b"connector-v3").unwrap();
+    assert!(!retain_verified_connectors_with(
+        &mut settings,
+        &install,
+        |_, _| Err(anyhow::anyhow!("not the pinned connector"))
+    ));
+    assert_eq!(settings.groups[0].sha256, hash(b"connector-v2"));
+    assert!(!retain_verified_connectors_with(
+        &mut settings,
+        &install,
+        |_, _| Ok("not-the-file".into())
+    ));
+    assert_eq!(settings.groups[0].sha256, hash(b"connector-v2"));
+    assert_eq!(std::fs::read(&keys).unwrap(), b"login-secret");
+
+    let empty = root.join("empty-install");
+    std::fs::create_dir_all(&empty).unwrap();
+    settings.groups[0].executable = root.join("gone").join("wx.exe");
+    settings.groups[0].sha256 = hash(b"old-custom");
+    assert!(!retain_verified_connectors_with(
+        &mut settings,
+        &empty,
+        |_, _| { panic!("missing bundle is not a login reset") }
+    ));
+    assert_eq!(settings.groups[0].sha256, hash(b"old-custom"));
+    assert_eq!(settings.groups[0].profile, profile);
+
+    settings.groups[0].provider = "qq".into();
+    settings.groups[0].conversation_id = "10000".into();
+    assert!(!retain_verified_connectors_with(
+        &mut settings,
+        &install,
+        |_, _| { panic!("a missing qq.exe must not adopt wx.exe") }
+    ));
+    settings.groups[0].provider = "wechat".into();
+    settings.groups[0].conversation_id = "课程群".into();
+    std::fs::write(&bundled, b"connector-v2").unwrap();
+    assert!(retain_verified_connectors_with(
+        &mut settings,
+        &install,
+        |path, _| Ok(hash(std::fs::read(path).unwrap()))
+    ));
+    assert_eq!(settings.groups[0].executable, bundled);
+    assert_eq!(settings.groups[0].sha256, hash(b"connector-v2"));
+    assert_eq!(settings.groups[0].profile, profile);
+    assert_eq!(std::fs::read(&keys).unwrap(), b"login-secret");
+
+    let custom_exe = root.join("custom").join("wx.exe");
+    std::fs::create_dir_all(custom_exe.parent().unwrap()).unwrap();
+    std::fs::write(&custom_exe, b"custom-v2").unwrap();
+    settings.groups[0].executable = custom_exe.clone();
+    settings.groups[0].sha256 = hash(b"custom-v1");
+    assert!(!retain_verified_connectors_with(
+        &mut settings,
+        &install,
+        |_, _| { panic!("custom connector must stay unverified until the user checks it") }
+    ));
+    assert_eq!(settings.groups[0].executable, custom_exe);
+    assert_eq!(std::fs::read(&keys).unwrap(), b"login-secret");
+    let paths = Paths {
+        root: root.join("data"),
+    };
+    assert_eq!(
+        paths.profile("mooc"),
+        root.join("data").join("profiles").join("mooc")
+    );
+    assert_eq!(
+        paths.profile("grok-browser"),
+        root.join("data").join("profiles").join("grok-browser")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+#[test]
+fn reopening_the_database_keeps_events_and_a_newer_file_is_not_reset() {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("retain-data-fixture");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("events.sqlite");
+    let db = Store::open(&path).unwrap();
+    let mut saved = event("2026-11-01", "2026-11-02");
+    saved.status = "completed".into();
+    saved.manually_edited = true;
+    db.save_event(&saved).unwrap();
+    db.account(&AccountSnapshot {
+        provider: "Grok".into(),
+        account: "keep".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    let loaded = db.events().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].status, "completed");
+    assert!(loaded[0].manually_edited);
+    assert_eq!(db.accounts().unwrap()[0].account, "keep");
+    db.db.execute_batch("PRAGMA user_version=2").unwrap();
+    drop(db);
+    let error = match Store::open(&path) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("newer database must stay closed"),
+    };
+    assert!(error.contains("不会重置"));
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let events: i64 = raw
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .unwrap();
+    let accounts: i64 = raw
+        .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+        .unwrap();
+    let version: i32 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!((events, accounts, version), (1, 1, 2));
+    drop(raw);
+    std::fs::remove_dir_all(&root).unwrap();
+}

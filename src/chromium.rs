@@ -171,6 +171,7 @@ pub fn snapshot(paths: &Paths, url: &str, script: &str, login: bool) -> Result<V
     if parsed.scheme() != "https" || parsed.host_str() != Some("grok.com") {
         bail!("Grok 连接仅打开 grok.com 的 HTTPS 页面");
     }
+    // The Grok login stays in this data-directory profile across program updates.
     let profile = paths.profile("grok-browser");
     fs::create_dir_all(&profile)?;
     let _lock = crate::process::UpdateLock::acquire(&profile)

@@ -1,5 +1,5 @@
 use crate::model::*;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -10,15 +10,24 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+        // A newer calendar may have added columns. Opening it here must not rewrite or empty the file.
+        let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > 1 {
+            bail!("这份数据由更新的日历写入。请用该版本打开；现有日程和登录数据不会重置");
+        }
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,scope TEXT NOT NULL,hash TEXT NOT NULL,body TEXT NOT NULL,analyzed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,body TEXT NOT NULL,manual INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS source_status(scope TEXT PRIMARY KEY,state TEXT NOT NULL,message TEXT NOT NULL,updated INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS checkpoints(scope TEXT PRIMARY KEY,stamp INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS accounts(provider TEXT PRIMARY KEY,body TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS attachment_cache(hash TEXT PRIMARY KEY,text TEXT NOT NULL);
-            PRAGMA user_version=1;")?;
+            CREATE TABLE IF NOT EXISTS attachment_cache(hash TEXT PRIMARY KEY,text TEXT NOT NULL);",
+        )?;
+        if version < 1 {
+            db.execute_batch("PRAGMA user_version=1")?;
+        }
         Ok(Self { db })
     }
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {

@@ -93,7 +93,7 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some("--refresh") => {
-            let settings = config::Settings::load(&paths)?;
+            let settings = preserve_account_logins(&paths, config::Settings::load(&paths)?)?;
             let report = sync::refresh(&paths, &settings)?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
@@ -150,16 +150,30 @@ fn run() -> anyhow::Result<()> {
         }
         Some("--demo") => {
             demo(&paths)?;
-            let mut settings = config::Settings::load(&paths)?;
+            let mut settings = preserve_account_logins(&paths, config::Settings::load(&paths)?)?;
             settings.configured = true;
             settings.startup = false;
             ui::run(paths, settings)
         }
         _ => {
-            let settings = config::Settings::load(&paths)?;
+            let settings = preserve_account_logins(&paths, config::Settings::load(&paths)?)?;
             ui::run(paths, settings)
         }
     }
+}
+
+fn preserve_account_logins(
+    paths: &config::Paths,
+    mut settings: config::Settings,
+) -> anyhow::Result<config::Settings> {
+    let install = std::env::current_exe()?
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    if chat_setup::retain_verified_connectors(&mut settings, &install) {
+        settings.save(paths)?;
+    }
+    Ok(settings)
 }
 
 fn demo(paths: &config::Paths) -> anyhow::Result<()> {

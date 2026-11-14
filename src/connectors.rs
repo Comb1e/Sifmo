@@ -27,10 +27,10 @@ impl Connector for Chat<'_> {
             bail!("群未授权");
         }
         if !g.executable.is_file() {
-            bail!("NeedsSetup: 尚未安装聊天 CLI");
+            bail!("NeedsSetup: 尚未安装聊天 CLI。已保存的账户配置和登录数据仍在");
         }
         if g.sha256.is_empty() || hash(fs::read(&g.executable)?) != g.sha256.to_lowercase() {
-            bail!("NeedsSetup: CLI 校验值与设置不符，请重新验证绑定");
+            bail!("NeedsSetup: CLI 校验值与设置不符，请重新验证。已保存的账户配置和登录数据仍在");
         }
         fs::create_dir_all(&g.profile)?;
         let scope = self.scope();

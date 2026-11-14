@@ -33,10 +33,13 @@ pub fn defaults(group: &mut Group, paths: &Paths, executable: &Path) {
 }
 pub fn verify(group: &Group) -> Result<String> {
     fs::create_dir_all(&group.profile)?;
+    contract_hash(&group.executable, &group.provider, &group.profile)
+}
+fn contract_hash(executable: &Path, provider: &str, cwd: &Path) -> Result<String> {
     let bytes = process::bounded(
-        &group.executable,
+        executable,
         &["--calendar-contract".into()],
-        &group.profile,
+        cwd,
         &[],
         None,
         Duration::from_secs(10),
@@ -44,18 +47,113 @@ pub fn verify(group: &Group) -> Result<String> {
     )?;
     let contract: Value = serde_json::from_slice(&bytes).context("CLI 验证响应不是 JSON")?;
     let pins: Value = serde_json::from_str(include_str!("../config/connectors.lock.json"))?;
-    if contract["provider"] != group.provider
+    if contract["provider"] != provider
         || contract["scoped"] != true
-        || contract["revision"] != pins[&group.provider]["revision"]
+        || contract["revision"] != pins[provider]["revision"]
     {
         bail!("CLI 平台或固定版本不匹配，请使用打包的 qq.exe / wx.exe");
     }
-    Ok(hash(fs::read(&group.executable)?))
+    Ok(hash(fs::read(executable)?))
+}
+pub(crate) fn bundled_connector(install_dir: &Path, provider: &str) -> Option<PathBuf> {
+    let name = match provider {
+        "qq" => "qq.exe",
+        "wechat" => "wx.exe",
+        _ => return None,
+    };
+    Some(install_dir.join("connectors").join(name))
+}
+fn same_file(a: &Path, b: &Path) -> bool {
+    let fold = |path: &Path| {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_start_matches(r"\\?\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    fold(a) == fold(b)
+}
+/// What an already verified account binding does when the installed program changes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AccountBinding {
+    Keep,
+    Adopt(PathBuf),
+}
+pub(crate) fn account_binding(
+    group: &Group,
+    bundled: Option<&Path>,
+    current_hash: Option<&str>,
+) -> AccountBinding {
+    if group.sha256.is_empty() {
+        return AccountBinding::Keep;
+    }
+    if current_hash.is_some_and(|digest| digest.eq_ignore_ascii_case(&group.sha256)) {
+        return AccountBinding::Keep;
+    }
+    match bundled {
+        Some(path) if current_hash.is_none() || same_file(&group.executable, path) => {
+            AccountBinding::Adopt(path.to_path_buf())
+        }
+        _ => AccountBinding::Keep,
+    }
+}
+pub fn retain_verified_connectors(settings: &mut Settings, install_dir: &Path) -> bool {
+    retain_verified_connectors_with(settings, install_dir, |executable, provider| {
+        let cwd = executable.parent().unwrap_or(Path::new("."));
+        contract_hash(executable, provider, cwd)
+    })
+}
+pub(crate) fn retain_verified_connectors_with(
+    settings: &mut Settings,
+    install_dir: &Path,
+    mut trust: impl FnMut(&Path, &str) -> Result<String>,
+) -> bool {
+    let mut changed = false;
+    for group in &mut settings.groups {
+        let Some(bundled) = bundled_connector(install_dir, &group.provider) else {
+            continue;
+        };
+        let current_hash = if group.executable.is_file() {
+            match fs::read(&group.executable) {
+                Ok(bytes) => Some(hash(bytes)),
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
+        let AccountBinding::Adopt(candidate) =
+            account_binding(group, Some(&bundled), current_hash.as_deref())
+        else {
+            continue;
+        };
+        if !candidate.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&candidate) else {
+            continue;
+        };
+        let file_hash = hash(&bytes);
+        let Ok(trusted) = trust(&candidate, &group.provider) else {
+            continue;
+        };
+        if !trusted.eq_ignore_ascii_case(&file_hash) {
+            continue;
+        }
+        if group.executable != candidate || !group.sha256.eq_ignore_ascii_case(&file_hash) {
+            group.executable = candidate;
+            group.sha256 = file_hash;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn initialize(group: &Group) -> Result<String> {
-    if group.sha256.is_empty() || hash(fs::read(&group.executable)?) != group.sha256 {
-        bail!("NeedsSetup: 请先验证 CLI（升级连接器后需重新验证）");
+    let verified = fs::read(&group.executable).ok().is_some_and(|bytes| {
+        !group.sha256.is_empty() && hash(bytes) == group.sha256.to_lowercase()
+    });
+    if !verified {
+        bail!("NeedsSetup: 请先验证 CLI。已保存的账户配置和登录数据仍在");
     }
     fs::create_dir_all(&group.profile)?;
     let located = if group.provider == "qq" {
