@@ -2,10 +2,12 @@
 #![allow(clippy::too_many_arguments)]
 mod accounts;
 mod browser;
+mod chat_setup;
 mod chromium;
 mod config;
 mod connectors;
 mod deepseek;
+mod grok;
 mod http;
 mod model;
 mod platform;
@@ -111,6 +113,22 @@ fn run() -> anyhow::Result<()> {
             println!(
                 "{}",
                 serde_json::json!({"provider":"Codex","weekly_resets":account.resets.iter().map(|q| model::Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai)).collect::<Vec<_>>()})
+            );
+            Ok(())
+        }
+        Some("--refresh-grok") => {
+            let _lock = process::UpdateLock::acquire(&paths.root)?;
+            let account = accounts::grok(&paths)?;
+            let db = store::Store::open(&paths.db())?;
+            db.account(&account)?;
+            db.status("Grok", "Ok", "已读取账户返回的重置时间")?;
+            let mut settings = config::Settings::load(&paths)?;
+            settings.accounts.grok = true;
+            settings.save(&paths)?;
+            println!(
+                "{}",
+                serde_json::json!({"provider":"Grok","resets":account.resets.iter()
+                .map(|q| model::Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai)).collect::<Vec<_>>() })
             );
             Ok(())
         }

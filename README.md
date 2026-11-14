@@ -1,6 +1,6 @@
 # 轻日历 · Windows 11
 
-原生 Rust / Win32 悬浮日历，显示北京时间的明天起三天日程。月历可查看历史和未来日期，事件分别标出开始、结束和**截止时间**。Codex 仅显示**每周**额度重置；会员续费、访问到期与 Grok 日期分别记录。
+原生 Rust / Win32 悬浮日历，显示北京时间的明天起三天日程。月历可查看历史和未来日期，事件分别标出开始、结束和**截止时间**。Codex 仅显示**每周**额度重置；会员续费、访问到期与 Grok 日期分别记录。界面采用宋体风格的 `Noto Serif SC` 衬线字体，文字统一加粗（700），涵盖悬浮窗、月历、按钮与设置。可在 `theme.font_family` / `theme.font_weight` 修改；建议安装该字体。
 
 ## 环境要求
 
@@ -13,11 +13,15 @@
 
 保留 `dist/Calendar.exe` 与同级 `connectors` 文件夹，复制到固定目录后启动。打开「设置与来源 → 常规与 API」保存 API 与快捷键，按需添加授权群、MOOC 课程及教学学期，然后点「刷新」。默认快捷键为 `Ctrl+Alt+C`，冲突时可修改。
 
-授权群按账户和精确 ID 绑定；先「验证 CLI」，再「初始化」。QQ 首次解密还需在该账户的连接器 `config.toml` 配置 `sqlcipher_bin` 和 `key_script`；微信可在 `config.json` 填写自定义 `db_dir`。群显示名称不参与匹配。附件目录只读取消息明确引用的本地图片、PDF、Word 文件；微信图片通过群内附件 ID 解码。未下载或无法解码的附件会保留待处理状态。
+授权群按账户和精确 ID 绑定。先添加授权群并**单击选中列表中的群**，再「验证 CLI → 连接器配置 → 初始化账户」。连接器路径留空时按平台选择附带的 QQ / 微信 CLI，资料目录按账户独立创建。QQ 首次解密在「连接器配置」填写 `sqlcipher.exe` 和密钥提取脚本，可指定该账户的 `nt_msg.db`；微信可指定账户的 `db_storage`。微信账户 ID 使用 `xwechat_files` 下完整的账户目录名。初始化在后台运行并显示结果；没有选中群、缺少依赖、读取权限不足、账户不符或没有匹配密钥会明确提示。Windows 拒绝微信进程读取时，按错误提示以管理员身份仅重试初始化，之后恢复普通运行。
+
+群显示名称不参与匹配。附件目录只读取消息明确引用的本地图片、PDF、Word 文件；微信图片通过群内附件 ID 解码。未下载或无法解码的附件会保留待处理状态。
 
 MOOC 在「MOOC 课程」先连接账户并自行登录，完成后关闭连接窗口，再打开「选择提醒课程 → 读取我的课程列表」。读取包括 MOOC 和 SPOC 的已选课程与教学学期，支持没有学习页链接的新版课程卡片及分页。只勾选需要提醒的课程并保存；新发现课程默认静音。也可粘贴包含 `tid` 的学习页链接。未选课程不会采集，已有事件会隐藏；采集不进入测验作答。
 
-Grok 在「账户日期 → 浏览器登录 Grok」通过独立 Edge / Chrome 窗口登录，完成后关闭该窗口，再点「读取 Grok 账户日期」。登录使用应用专属浏览器资料目录，不再使用可能崩溃或被 OAuth 拒绝的嵌入式浏览器；不会读取个人浏览器资料。浏览器仅在连接、刷新时运行，失败会显示来源错误并保留缓存。缺少确切日期可用手动日期补充。Codex 使用已登录的 Codex CLI，仅读取返回的每周窗口。
+Grok 优先使用已登录的 Grok CLI：在 Grok CLI 完成 `grok login` 后，点「账户日期 → 读取 Grok 重置时间」。程序只读当前用户 `.grok/auth.json`，通过原生 WinHTTP 查询与 CC Switch 相同的账单接口；不启动 CLI / 浏览器、不修改或复制凭据、不经过模型。其他登录文件可在「Grok CLI 登录文件」指定。令牌失效时由 Grok CLI 更新登录，日历保留上次日期；不会推算后续重置。账单周期结束不会当作会员到期，会员日期可单独手动填写。
+
+未配置 CLI 登录时，保留「浏览器登录 Grok」的独立 Edge / Chrome 页面读取方式作为回退；完成登录需先关闭连接窗口，日期是否可读取取决于账户页面是否明确提供时间。不会读取个人浏览器资料。Codex 使用已登录的 Codex CLI，仅读取返回的每周窗口。
 
 开启「随 Windows 登录启动」后，每次开机首次登录自动刷新一次；重开应用、重复登录和睡眠唤醒不会再次自动刷新。API Key 由 Windows DPAPI 保护。数据统一位于 `%LOCALAPPDATA%\LightCalendar`，可用 `CALENDAR_DATA_DIR` 指定独立目录。
 
@@ -40,6 +44,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ```powershell
 .\dist\Calendar.exe --check
 .\dist\Calendar.exe --refresh-codex
+.\dist\Calendar.exe --refresh-grok
 .\dist\Calendar.exe --discover-courses
 .\dist\Calendar.exe --verify-api
 .\dist\Calendar.exe --refresh
@@ -47,6 +52,7 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 node --test tests/collectors.test.cjs
+python tests/connectors_test.py
 ```
 
 `--refresh` 是手动刷新；网络提取与搜索可能产生 DeepSeek 费用。相同内容不会再次提交事件提取，附件识别按内容哈希缓存。账号快照不经过模型。

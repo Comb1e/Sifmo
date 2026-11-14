@@ -148,6 +148,18 @@ impl Store {
     }
     pub fn account(&self, a: &AccountSnapshot) -> Result<()> {
         let mut a = a.clone();
+        // A quota-only RPC does not revoke separately observed billing dates.
+        if a.membership_date.is_none() {
+            if let Some(previous) = self
+                .accounts()?
+                .into_iter()
+                .find(|p| p.provider == a.provider && p.account == a.account)
+            {
+                a.membership_date = previous.membership_date;
+                a.membership_kind = previous.membership_kind;
+                a.period_start = previous.period_start;
+            }
+        }
         a.apply_reset_preference();
         self.db.execute(
             "INSERT OR REPLACE INTO accounts VALUES(?,?)",

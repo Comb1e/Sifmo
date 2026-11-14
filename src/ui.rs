@@ -43,6 +43,8 @@ const SAVE_COURSES: u32 = 216;
 const REFRESH_CODEX: u32 = 217;
 const VERIFY_API: u32 = 218;
 const REFRESH_GROK: u32 = 219;
+const CHAT_SETUP: u32 = 220;
+const GROK_AUTH: u32 = 221;
 const SOURCE_SECTION: u32 = 230;
 const SOURCE_DONE: u32 = WM_APP + 3;
 const SAVE: u32 = 301;
@@ -58,6 +60,7 @@ fn source_work_scope(kind: u32) -> &'static str {
         DISCOVER_COURSES | LOGIN_MOOC => "MOOC",
         LOGIN_GROK | REFRESH_GROK => "Grok",
         VERIFY_API => "DeepSeek",
+        INITIALIZE_CLI => "ChatInit",
         _ => "Codex",
     }
 }
@@ -77,6 +80,8 @@ struct Hit {
 enum FormAction {
     General,
     Group(Option<usize>),
+    ChatSetup(usize),
+    GrokAuth,
     Course(Option<usize>),
     Account(String),
     Event(Option<String>),
@@ -185,7 +190,7 @@ unsafe fn text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, sc
         0,
         0,
         0,
-        if bold { 600 } else { 400 },
+        app().settings.theme.text_weight(bold),
         0,
         0,
         0,
@@ -193,8 +198,8 @@ unsafe fn text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, sc
         OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY,
-        DEFAULT_PITCH.0 as u32,
-        w!("Microsoft YaHei"),
+        DEFAULT_PITCH.0 as u32 | FF_ROMAN.0 as u32,
+        PCWSTR(wide(&app().settings.theme.font_family).as_ptr()),
     );
     let old = SelectObject(dc, font.into());
     let _ = SetBkMode(dc, TRANSPARENT);
@@ -593,7 +598,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             .into();
             refresh_source_list();
             refresh_course_list();
-            if w.0 != 0 {
+            if w.0 != 0 || l.0 as u32 == INITIALIZE_CLI {
                 let scope = source_work_scope(l.0 as u32);
                 if let Ok(statuses) = app().db.statuses() {
                     if let Some((_, _, message)) = statuses.iter().find(|(s, _, _)| s == scope) {
@@ -1377,13 +1382,15 @@ unsafe fn control(
         None,
     )?;
     let key = (s * 96.0) as u32;
+    let font_family = app().settings.theme.font_family.clone();
+    let font_weight = app().settings.theme.text_weight(false);
     let font = *app().control_fonts.entry(key).or_insert_with(|| {
         CreateFontW(
             -(13.0 * s) as i32,
             0,
             0,
             0,
-            400,
+            font_weight,
             0,
             0,
             0,
@@ -1391,8 +1398,8 @@ unsafe fn control(
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
-            DEFAULT_PITCH.0 as u32,
-            w!("Microsoft YaHei"),
+            DEFAULT_PITCH.0 as u32 | FF_ROMAN.0 as u32,
+            PCWSTR(wide(&font_family).as_ptr()),
         )
     });
     SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
@@ -1538,6 +1545,7 @@ fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
             (TOGGLE_SOURCE, "启用 / 停用"),
             (VALIDATE_CLI, "验证连接器"),
             (INITIALIZE_CLI, "初始化账户"),
+            (CHAT_SETUP, "连接器配置"),
         ],
         2 => &[
             (COURSE_PICKER, "选择提醒课程"),
@@ -1551,7 +1559,8 @@ fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
             (ACCOUNT_CODEX, "Codex 手动日期"),
             (BILLING, "连接订阅页面"),
             (LOGIN_GROK, "浏览器登录 Grok"),
-            (REFRESH_GROK, "读取 Grok 账户日期"),
+            (REFRESH_GROK, "读取 Grok 重置时间"),
+            (GROK_AUTH, "Grok CLI 登录文件"),
             (ACCOUNT_GROK, "Grok 手动日期"),
             (TOGGLE_SOURCE, "自动读取 / 停用"),
         ],
@@ -2167,35 +2176,53 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         ),
         ACCOUNT_CODEX => show_account("Codex")?,
         ACCOUNT_GROK => show_account("Grok")?,
-        VALIDATE_CLI => {
-            if let Some((kind, i)) = selection() {
-                if kind == "group" {
-                    let a = app();
-                    let g = &mut a.settings.groups[i];
-                    let exe = &g.executable;
-                    let output = crate::process::bounded(
-                        exe,
-                        &["--calendar-contract".into()],
-                        &g.profile,
-                        &[],
-                        None,
-                        std::time::Duration::from_secs(10),
-                        65536,
-                    )?;
-                    let contract: serde_json::Value = serde_json::from_slice(&output)?;
-                    let pins: serde_json::Value =
-                        serde_json::from_str(include_str!("../config/connectors.lock.json"))?;
-                    if contract["provider"] != g.provider
-                        || contract["scoped"] != true
-                        || contract["revision"] != pins[&g.provider]["revision"]
-                    {
-                        bail!("该 CLI 未提供日历的精确权限绑定接口，请使用打包的连接器");
-                    }
-                    g.sha256 = hash(std::fs::read(exe)?);
-                    a.settings.save(&a.paths)?;
-                    notify(hwnd, "CLI 已验证。请确认账户目录与群 ID 后初始化。");
-                }
+        GROK_AUTH => show_form(
+            "Grok · CLI 登录文件",
+            FormAction::GrokAuth,
+            vec![Field::new(
+                "auth.json 路径（空白使用当前用户的 .grok/auth.json）",
+                app().settings.accounts.grok_auth_file.display(),
+            )],
+        )?,
+        CHAT_SETUP => {
+            let selection = selection();
+            let (_, index) = selection
+                .as_ref()
+                .context("请先单击列表中的授权群，再打开连接器配置")?;
+            let group = crate::chat_setup::selected(
+                selection.as_ref().map(|(k, i)| (k.as_str(), *i)),
+                &app().settings.groups,
+            )?;
+            let setup = crate::chat_setup::load(group)?;
+            let mut fields = vec![Field::new(
+                if group.provider == "qq" {
+                    "账户 nt_msg.db 完整路径（空白自动查找）"
+                } else {
+                    "账户 db_storage 完整路径（空白自动查找）"
+                },
+                setup.database,
+            )];
+            if group.provider == "qq" {
+                fields.push(Field::new("sqlcipher.exe 完整路径", setup.sqlcipher));
+                fields.push(Field::new(
+                    "windows_ntqq_get_key.ps1 完整路径",
+                    setup.key_script,
+                ));
             }
+            show_form("日历 · 连接器配置", FormAction::ChatSetup(*index), fields)?;
+        }
+        VALIDATE_CLI => {
+            let selection = selection();
+            let group = crate::chat_setup::selected(
+                selection.as_ref().map(|(k, i)| (k.as_str(), *i)),
+                &app().settings.groups,
+            )?
+            .clone();
+            let digest = crate::chat_setup::verify(&group)?;
+            let (_, index) = selection.unwrap();
+            app().settings.groups[index].sha256 = digest;
+            app().settings.save(&app().paths)?;
+            notify(hwnd, "CLI 已验证。请确认账户目录与群 ID 后初始化。");
         }
         INITIALIZE_CLI => initialize_selected()?,
         DATA_DIR => {
@@ -2470,11 +2497,6 @@ unsafe fn show_group(index: Option<usize>) -> Result<()> {
     let a = app();
     let g = index.map(|i| a.settings.groups[i].clone());
     let get = |f: fn(&Group) -> String| g.as_ref().map(f).unwrap_or_default();
-    let default_exe = std::env::current_exe()?
-        .parent()
-        .unwrap()
-        .join("connectors")
-        .join("wx.exe");
     show_form(
         "日历 · 精确授权群",
         FormAction::Group(index),
@@ -2494,17 +2516,17 @@ unsafe fn show_group(index: Option<usize>) -> Result<()> {
             ),
             Field::new("显示名称", get(|g| g.name.clone())),
             Field::new(
-                "连接器可执行文件",
+                "连接器可执行文件（空白按平台选择）",
                 g.as_ref()
                     .map(|g| g.executable.clone())
-                    .unwrap_or(default_exe)
+                    .unwrap_or_default()
                     .display(),
             ),
             Field::new(
-                "该账户的独立连接器配置目录",
+                "独立连接器配置目录（空白按平台与账户创建）",
                 g.as_ref()
                     .map(|g| g.profile.clone())
-                    .unwrap_or_else(|| a.paths.profile("wechat"))
+                    .unwrap_or_default()
                     .display(),
             ),
             Field::new(
@@ -2792,7 +2814,7 @@ unsafe fn save_form() -> Result<()> {
         }
         FormAction::Group(index) => {
             let old = index.map(|i| a.settings.groups[i].clone());
-            let group = Group {
+            let mut group = Group {
                 provider: values[0].clone(),
                 account: values[1].clone(),
                 conversation_id: values[2].clone(),
@@ -2810,6 +2832,7 @@ unsafe fn save_form() -> Result<()> {
                     .collect(),
                 enabled: yes(&values[7]),
             };
+            crate::chat_setup::defaults(&mut group, &a.paths, &std::env::current_exe()?);
             std::fs::create_dir_all(&group.profile)?;
             let mut s = a.settings.clone();
             if let Some(i) = index {
@@ -2819,6 +2842,25 @@ unsafe fn save_form() -> Result<()> {
             }
             s.save(&a.paths)?;
             a.settings = s;
+        }
+        FormAction::ChatSetup(index) => {
+            if a.busy {
+                bail!("请先等待当前读取完成再修改连接器配置");
+            }
+            let group = a.settings.groups.get(index).context("授权群已变更")?;
+            crate::chat_setup::save(
+                group,
+                &crate::chat_setup::Setup {
+                    database: values[0].clone(),
+                    sqlcipher: values.get(1).cloned().unwrap_or_default(),
+                    key_script: values.get(2).cloned().unwrap_or_default(),
+                },
+            )?;
+            a.message = "连接器配置已保存，可初始化账户".into();
+        }
+        FormAction::GrokAuth => {
+            a.settings.accounts.grok_auth_file = PathBuf::from(&values[0]);
+            a.settings.save(&a.paths)?;
         }
         FormAction::Course(index) => {
             let url = url::Url::parse(&values[1])?;
@@ -2955,13 +2997,15 @@ unsafe fn save_form() -> Result<()> {
     Ok(())
 }
 unsafe fn initialize_selected() -> Result<()> {
-    let Some((kind, index)) = selection() else {
-        return Ok(());
-    };
-    if kind != "group" {
-        bail!("请先选择授权群");
+    if app().busy {
+        bail!("正在读取或初始化，请等待当前任务完成");
     }
-    let g = app().settings.groups[index].clone();
+    let selection = selection();
+    let g = crate::chat_setup::selected(
+        selection.as_ref().map(|(k, i)| (k.as_str(), *i)),
+        &app().settings.groups,
+    )?
+    .clone();
     if g.sha256.is_empty() {
         bail!("请先验证 CLI");
     }
@@ -2975,36 +3019,30 @@ unsafe fn initialize_selected() -> Result<()> {
     {
         return Ok(());
     }
-    let args = if g.provider == "qq" {
-        vec![
-            "init".into(),
-            "--account".into(),
-            g.account.clone(),
-            "--consent-decrypt".into(),
-            "--json".into(),
-        ]
-    } else {
-        vec!["init".into()]
-    };
-    let output = crate::process::bounded(
-        &g.executable,
-        &args,
-        &g.profile,
-        &[
-            (
-                "CALENDAR_CONNECTOR_HOME",
-                g.profile.to_string_lossy().into_owned(),
-            ),
-            ("CALENDAR_ACCOUNT", g.account.clone()),
-        ],
-        None,
-        std::time::Duration::from_secs(120),
-        1024 * 1024,
-    )?;
-    if output.is_empty() {
-        notify(app().settings_window, "初始化已完成。可立即刷新。");
-    } else {
-        notify(app().settings_window,"初始化命令已完成。若来源状态仍提示配置缺失，请在数据目录中的连接器配置检查数据库路径。");
-    }
+    app().busy = true;
+    app().message = format!("正在初始化 {} 账户…", g.provider);
+    let paths = app().paths.clone();
+    let hwnd = app().widget.0 as isize;
+    std::thread::spawn(move || {
+        let result = (|| -> Result<String> {
+            let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+            crate::chat_setup::initialize(&g)
+        })();
+        let (state, message) = match &result {
+            Ok(message) => ("Ok", message.clone()),
+            Err(error) => ("NeedsSetup", error.to_string()),
+        };
+        if let Ok(db) = Store::open(&paths.db()) {
+            let _ = db.status(&g.scope(), state, &message);
+            let _ = db.status("ChatInit", state, &message);
+        }
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut _)),
+            SOURCE_DONE,
+            WPARAM(usize::from(result.is_err())),
+            LPARAM(INITIALIZE_CLI as isize),
+        );
+    });
+    invalidate(app().settings_window);
     Ok(())
 }

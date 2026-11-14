@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
 pub const CODEX_WEEKLY_WINDOW_MINUTES: i64 = 7 * 24 * 60;
+pub const GROK_BILLING_URL: &str =
+    "https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig";
+pub const ACCOUNT_RESPONSE_LIMIT: usize = 1024 * 1024;
+pub const ACCOUNT_TIMEOUT_SECONDS: u32 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -39,6 +43,10 @@ pub struct DeepSeek {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Theme {
+    #[serde(default = "serif_font")]
+    pub font_family: String,
+    #[serde(default = "bold_font_weight")]
+    pub font_weight: i32,
     pub background: String,
     pub card: String,
     pub text: String,
@@ -49,6 +57,17 @@ pub struct Theme {
     pub border: String,
     #[serde(default)]
     pub buttons: ButtonTheme,
+}
+fn serif_font() -> String {
+    "Noto Serif SC".into()
+}
+fn bold_font_weight() -> i32 {
+    700
+}
+impl Theme {
+    pub fn text_weight(&self, emphasized: bool) -> i32 {
+        self.font_weight.max(if emphasized { 700 } else { 100 })
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -118,6 +137,7 @@ pub struct Accounts {
     pub codex: bool,
     pub codex_executable: PathBuf,
     pub grok: bool,
+    pub grok_auth_file: PathBuf,
 }
 impl Default for Accounts {
     fn default() -> Self {
@@ -125,6 +145,7 @@ impl Default for Accounts {
             codex: false,
             codex_executable: crate::accounts::default_codex_executable(),
             grok: false,
+            grok_auth_file: PathBuf::new(),
         }
     }
 }
@@ -217,6 +238,9 @@ impl Settings {
         Ok(s)
     }
     pub fn validate(&self) -> Result<()> {
+        if !(100..=900).contains(&self.theme.font_weight) {
+            bail!("字体粗细应为 100–900");
+        }
         if self.timezone != "Asia/Shanghai" {
             bail!("当前版本的显示时区固定为 Asia/Shanghai");
         }

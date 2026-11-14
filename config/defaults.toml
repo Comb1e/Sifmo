@@ -66,6 +66,8 @@ query = "科大讯飞 实习生 招聘 活动 宣讲 报名 截止"
 enabled = true
 
 [theme]
+font_family = "Noto Serif SC"
+font_weight = 700
 background = "#F7F9FD"
 card = "#FFFFFF"
 text = "#263247"

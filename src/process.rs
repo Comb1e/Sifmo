@@ -85,6 +85,29 @@ pub fn bounded(
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    let output = capture(exe, args, cwd, env, input, timeout, limit)?;
+    if !output.success {
+        bail!("连接器退出码 {}，请完成本地初始化或重新登录", output.code);
+    }
+    Ok(output.stdout)
+}
+
+pub struct Captured {
+    pub success: bool,
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+/// Callers may classify setup diagnostics, but must never log raw helper output.
+pub fn capture(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &[(&str, String)],
+    input: Option<String>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Captured> {
     let mut command = Command::new(exe);
     command
         .args(args)
@@ -120,10 +143,13 @@ pub fn bounded(
         let _ = stdout.take(limit as u64 + 1).read_to_end(&mut data);
         data
     });
-    // Drain stderr without allowing diagnostic content into application logs.
+    // Keep bounded diagnostics in memory; continue draining excess bytes.
     let errors = std::thread::spawn(move || {
-        let mut sink = std::io::sink();
-        let _ = std::io::copy(&mut stderr.take(65536), &mut sink);
+        let mut stderr = stderr;
+        let mut data = Vec::new();
+        let _ = (&mut stderr).take(65536).read_to_end(&mut data);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        data
     });
     let start = Instant::now();
     let status = loop {
@@ -143,16 +169,15 @@ pub fn bounded(
     // A detached daemon must not keep a pipe reader (or a browser) alive after its host exits.
     job.terminate();
     let _ = writer.join();
-    let _ = errors.join();
+    let errors = errors.join().unwrap_or_default();
     let bytes = reader.join().unwrap_or_default();
     if bytes.len() > limit {
         bail!("连接器输出超过上限");
     }
-    if !status.success() {
-        bail!(
-            "连接器退出码 {}，请完成本地初始化或重新登录",
-            status.code().unwrap_or(-1)
-        );
-    }
-    Ok(bytes)
+    Ok(Captured {
+        success: status.success(),
+        code: status.code().unwrap_or(-1),
+        stdout: bytes,
+        stderr: errors,
+    })
 }

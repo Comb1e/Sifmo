@@ -1,0 +1,73 @@
+"""CI integration fixtures: no user chat files, process scans or network access."""
+import json
+from contextlib import closing
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CONNECTORS = ROOT / "dist" / "connectors"
+PINS = json.loads((ROOT / "config" / "connectors.lock.json").read_text())
+
+
+class ConnectorSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="calendar-connector-ci-", dir=ROOT / "target")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.profile = self.root / "profile"
+        self.profile.mkdir()
+
+    def invoke(self, provider, args, account="123456789", scoped=False):
+        env = dict(os.environ, CALENDAR_CONNECTOR_HOME=str(self.profile), CALENDAR_ACCOUNT=account)
+        env.pop("WX_DAEMON_MODE", None)
+        env.pop("CALENDAR_GROUP_ID", None)
+        if scoped:
+            env["CALENDAR_GROUP_ID"] = "999" if provider == "qq" else "fixture@chatroom"
+        return subprocess.run([str(CONNECTORS / PINS[provider]["binary"]), *args],
+                              cwd=self.profile, env=env, capture_output=True, timeout=15)
+
+    def test_contract_and_scope_gates(self):
+        for provider in PINS:
+            result = self.invoke(provider, ["--calendar-contract"])
+            self.assertEqual(result.returncode, 0)
+            contract = json.loads(result.stdout)
+            self.assertEqual(contract["provider"], provider)
+            self.assertEqual(contract["revision"], PINS[provider]["revision"])
+            self.assertTrue(contract["scoped"])
+            for args in (["search", "anything"], ["history", "wrong"], ["sessions"]):
+                denied = self.invoke(provider, args, scoped=True)
+                self.assertEqual(denied.returncode, 4)
+
+    def test_qq_initializes_custom_account_database_in_isolated_profile(self):
+        account = "123456789"
+        database = self.root / account / "nt_qq" / "nt_db" / "nt_msg.db"
+        database.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE TABLE c2c_msg_table (id INTEGER)")
+        (self.profile / "config.toml").write_text(f"db_path = {json.dumps(str(database))}\n", encoding="utf8")
+        result = self.invoke("qq", ["init", "--account", account, "--consent-decrypt", "--json"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf8", errors="replace"))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "ready")
+        self.assertEqual(report["account"], account)
+        # A different account cannot accept the previously configured cache.
+        mismatch = self.invoke("qq", ["init", "--account", "987654321", "--json"], account="987654321")
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertNotEqual(json.loads(mismatch.stdout)["status"], "ready")
+
+    def test_wechat_rejects_wrong_account_before_any_process_scan(self):
+        other = self.root / "wxid_other_fixture" / "db_storage"
+        other.mkdir(parents=True)
+        (self.profile / "config.json").write_text(json.dumps({"db_dir": str(other)}), encoding="utf8")
+        result = self.invoke("wechat", ["init", "--force"], account="wxid_missing_fixture")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.profile / "all_keys.json").exists())
+        self.assertNotIn(b"WeChat PID", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -77,7 +77,12 @@ def prepare(provider):
         text = text.replace('all_msgs.sort_by_key(|m| std::cmp::Reverse(m["timestamp"].as_i64().unwrap_or(0)));', 'all_msgs.sort_by_key(|m| std::cmp::Reverse((m["timestamp"].as_i64().unwrap_or(0), m["local_id"].as_i64().unwrap_or(0))));')
         query.write_text(text, encoding="utf-8")
         init = dest / "src" / "cli" / "init.rs"
-        replace(init, "let db_dir = config::auto_detect_db_dir()", "let db_dir = config::auto_detect_db_dir()")
+        replace(init, "fn find_or_create_config_path() -> std::path::PathBuf {", '''fn find_or_create_config_path() -> std::path::PathBuf {
+    if let Ok(root) = std::env::var("CALENDAR_CONNECTOR_HOME") {
+        return std::path::PathBuf::from(root).join("config.json");
+    }''')
+        replace(init, "let entries = scanner::scan_keys(&db_dir)?;", '''let entries = scanner::scan_keys(&db_dir)?;
+    if entries.is_empty() { anyhow::bail!("没有匹配此账户数据库的密钥，请保持微信登录后重试"); }''')
         replace(config, "pub fn auto_detect_db_dir() -> Option<PathBuf> {", '''pub fn auto_detect_db_dir() -> Option<PathBuf> {
     if let Ok(account) = std::env::var("CALENDAR_ACCOUNT") {
         // Select only the configured account; do not silently choose whichever account is newest.
@@ -148,6 +153,10 @@ pub fn calendar_pipe_name() -> String {
         config = dest / "src" / "config.rs"
         replace(config, "pub fn config_dir() -> Result<PathBuf> {", "pub fn config_dir() -> Result<PathBuf> {\n    if let Ok(root) = std::env::var(\"CALENDAR_CONNECTOR_HOME\") { let root=PathBuf::from(root); std::fs::create_dir_all(&root)?; return Ok(root); }")
         db = dest / "src" / "db.rs"
+        replace(db, "    let mut candidates = if account.is_some() && explicit_path.is_none() {", '''    let bound_path = crate::config::get_config().ok().and_then(|cfg| cfg.db_path)
+        .filter(|path| path.is_file() && account.is_some_and(|id| account_from_db_path(path).as_deref() == Some(id)));
+    if let Some(path) = bound_path { return Ok(path); }
+    let mut candidates = if account.is_some() && explicit_path.is_none() {''')
         replace(db, "pub fn decrypted_db_path(raw_db: &Path) -> PathBuf {", '''pub fn decrypted_db_path(raw_db: &Path) -> PathBuf {
     if let Ok(root) = std::env::var("CALENDAR_CONNECTOR_HOME") {
         return PathBuf::from(root).join("decrypted").join("nt_msg_decrypted.db");

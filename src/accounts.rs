@@ -233,6 +233,14 @@ pub fn parse_codex_limits(value: &Value, account: &str, now: i64) -> Result<Acco
     })
 }
 pub fn grok(paths: &Paths) -> Result<AccountSnapshot> {
+    let settings = Settings::load(paths)?;
+    let auth = crate::grok::auth_path(&settings.accounts)?;
+    if auth.is_file() {
+        return crate::grok::read(&auth);
+    }
+    if !settings.accounts.grok_auth_file.as_os_str().is_empty() {
+        bail!("NeedsSetup: 找不到指定的 Grok auth.json，请检查账户配置");
+    }
     let mut evidence = Vec::new();
     let mut any = false;
     let mut login_required = false;

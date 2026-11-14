@@ -13,6 +13,8 @@ impl Drop for Internet {
 pub struct Response {
     pub status: u32,
     pub bytes: Vec<u8>,
+    pub grpc_status: Option<i64>,
+    pub grpc_message: String,
 }
 pub fn request(
     method: &str,
@@ -71,6 +73,18 @@ pub fn request(
         if req.0.is_null() {
             bail!("HTTP 请求创建失败");
         }
+        // Credentials must never follow a redirect to a different endpoint.
+        if headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("Authorization"))
+        {
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            WinHttpSetOption(
+                Some(req.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&policy.to_le_bytes()),
+            )?;
+        }
         let header_text = wide(
             &headers
                 .iter()
@@ -124,7 +138,31 @@ pub fn request(
                 break;
             }
         }
-        Ok(Response { status, bytes })
+        let header = |name: &str| -> String {
+            let mut buffer = vec![0u16; 2048];
+            let mut size = (buffer.len() * 2) as u32;
+            if WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CUSTOM,
+                PCWSTR(wide(name).as_ptr()),
+                Some(buffer.as_mut_ptr() as *mut _),
+                &mut size,
+                std::ptr::null_mut(),
+            )
+            .is_err()
+            {
+                return String::new();
+            }
+            String::from_utf16_lossy(
+                &buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())],
+            )
+        };
+        Ok(Response {
+            status,
+            bytes,
+            grpc_status: header("grpc-status").parse().ok(),
+            grpc_message: header("grpc-message"),
+        })
     }
 }
 pub fn json(

@@ -630,3 +630,257 @@ fn explicit_deadline_is_precise_and_independent() {
     e.deadline = None;
     assert_eq!(e.deadline_label(chrono_tz::Asia::Shanghai), "未注明");
 }
+
+// Independent wire fixtures: only known billing fields may become reset dates.
+fn wire_integer(mut n: u64) -> Vec<u8> {
+    let mut b = vec![];
+    while n >= 128 {
+        b.push((n as u8 & 127) | 128);
+        n >>= 7;
+    }
+    b.push(n as u8);
+    b
+}
+fn wire_value(field: u64, value: u64) -> Vec<u8> {
+    [wire_integer(field << 3), wire_integer(value)].concat()
+}
+fn wire_message(field: u64, value: &[u8]) -> Vec<u8> {
+    [
+        wire_integer((field << 3) | 2),
+        wire_integer(value.len() as u64),
+        value.to_vec(),
+    ]
+    .concat()
+}
+fn wire_frame(flags: u8, value: &[u8]) -> Vec<u8> {
+    [
+        vec![flags],
+        (value.len() as u32).to_be_bytes().to_vec(),
+        value.to_vec(),
+    ]
+    .concat()
+}
+#[test]
+fn grok_billing_prefers_explicit_reset_and_never_invents_next_window() {
+    let config = [
+        vec![13, 0, 0, 0, 0],
+        wire_message(5, &wire_value(1, 1_800_000_001)),
+        wire_message(12, &wire_value(1, 1_800_000_000)),
+    ]
+    .concat();
+    let raw = wire_message(1, &config);
+    for bytes in [
+        raw.clone(),
+        [wire_frame(0, &raw), wire_frame(128, b"grpc-status: 0\r\n")].concat(),
+    ] {
+        let snapshot = crate::grok::parse_billing(&bytes, "fixture", 1_800_000_100).unwrap();
+        assert_eq!(snapshot.resets[0].resets_at, 1_800_000_001); // Passed reset stays elapsed.
+        assert_eq!(snapshot.resets[0].used_percent, Some(0.0));
+        assert_eq!(snapshot.resets[0].window_minutes, None);
+        assert!(snapshot.membership_date.is_none());
+    }
+}
+#[test]
+fn grok_period_bounds_define_duration_instead_of_time_remaining() {
+    let start = 1_800_000_000;
+    let end = start + 7 * 86400;
+    let period = [
+        wire_value(1, 1),
+        wire_message(2, &wire_value(1, start)),
+        wire_message(3, &wire_value(1, end)),
+    ]
+    .concat();
+    let raw = wire_message(1, &wire_message(8, &period));
+    let snapshot = crate::grok::parse_billing(&raw, "fixture", start as i64 + 3600).unwrap();
+    assert_eq!(snapshot.resets[0].resets_at, end as i64);
+    assert_eq!(snapshot.resets[0].window_minutes, Some(10080));
+    assert_eq!(snapshot.resets[0].used_percent, None); // Omitted usage is not a published zero.
+}
+#[test]
+fn grok_rejects_opaque_dates_conflicts_and_malformed_frames() {
+    let exact = wire_message(1, &wire_message(5, &wire_value(1, 1_800_000_001)));
+    let conflicting = [
+        exact.clone(),
+        wire_message(1, &wire_message(5, &wire_value(1, 1_800_000_002))),
+    ]
+    .concat();
+    let mut truncated = wire_frame(0, &exact);
+    truncated.pop();
+    for bytes in [
+        vec![],
+        vec![0, 0, 0, 0, 255],
+        truncated,
+        conflicting,
+        wire_message(1, &wire_message(13, &wire_value(1, 1_800_000_001))),
+        wire_message(
+            1,
+            &wire_message(5, &[8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2]),
+        ),
+        vec![0; ACCOUNT_RESPONSE_LIMIT + 1],
+    ] {
+        assert!(crate::grok::parse_billing(&bytes, "fixture", 1_700_000_000).is_err());
+    }
+}
+#[test]
+fn grok_grpc_errors_override_even_valid_data_and_do_not_echo_tokens() {
+    let good = wire_frame(
+        0,
+        &wire_message(1, &wire_message(5, &wire_value(1, 1_800_000_001))),
+    );
+    for (status, login) in [("16", true), ("14", false), ("7", false)] {
+        let bytes = [
+            good.clone(),
+            wire_frame(
+                128,
+                format!("grpc-status: {status}\r\ngrpc-message: fixture-secret\r\n").as_bytes(),
+            ),
+        ]
+        .concat();
+        let error = crate::grok::parse_billing(&bytes, "fixture", 1_700_000_000)
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error.contains("NeedsLogin"), login);
+        assert!(!error.contains("fixture-secret"));
+    }
+}
+#[test]
+fn grok_credentials_select_known_scope_without_ambiguous_accounts() {
+    let v = json!({"https://auth.x.ai::fixture":{"key":"oidc","email":"fixture"},
+        "https://accounts.x.ai/sign-in":{"key":"legacy"},"unrelated":{"key":"wrong"}});
+    assert_eq!(crate::grok::credentials(&v).unwrap().0, "oidc");
+    let broken = json!({"https://auth.x.ai::fixture":{"key":""},"https://accounts.x.ai/sign-in":{"key":"legacy"}});
+    assert_eq!(crate::grok::credentials(&broken).unwrap().0, "legacy");
+    for v in [
+        json!({"unrelated":{"key":"wrong"}}),
+        json!({"https://auth.x.ai::a":{"key":"a"},"https://auth.x.ai::b":{"key":"b"}}),
+        json!({"https://auth.x.ai::a":{"key":"a\r\nextra"}}),
+    ] {
+        assert!(crate::grok::credentials(&v).is_err());
+    }
+}
+#[test]
+fn quota_refresh_preserves_membership_only_for_same_account() {
+    let db = store();
+    let mut a = AccountSnapshot {
+        provider: "Grok".into(),
+        account: "fixture".into(),
+        membership_date: moment("2027-01-01"),
+        membership_kind: "renewal".into(),
+        ..Default::default()
+    };
+    db.account(&a).unwrap();
+    a.membership_date = None;
+    db.account(&a).unwrap();
+    assert!(db.accounts().unwrap()[0].membership_date.is_some());
+    a.account = "different".into();
+    db.account(&a).unwrap();
+    assert!(db.accounts().unwrap()[0].membership_date.is_none());
+}
+#[test]
+fn chat_selection_requires_an_actual_group_and_chooses_platform_defaults() {
+    use crate::chat_setup;
+    assert!(chat_setup::selected(None, &[]).is_err());
+    assert!(chat_setup::selected(Some(("course", 0)), &[]).is_err());
+    assert!(chat_setup::selected(Some(("group", 5)), &[]).is_err());
+    let paths = Paths {
+        root: "E:/fixture/calendar-data".into(),
+    };
+    let mut group = Group {
+        provider: "qq".into(),
+        account: "12345".into(),
+        conversation_id: "6789".into(),
+        name: "fixture".into(),
+        executable: "E:/fixture/connectors/wx.exe".into(),
+        profile: paths.profile("wechat"),
+        sha256: "previous".into(),
+        attachment_roots: vec![],
+        enabled: true,
+    };
+    chat_setup::defaults(
+        &mut group,
+        &paths,
+        std::path::Path::new("E:/fixture/Calendar.exe"),
+    );
+    assert_eq!(
+        group.executable,
+        std::path::Path::new("E:/fixture/connectors/qq.exe")
+    );
+    assert!(group.sha256.is_empty());
+    assert_eq!(group.profile, paths.profile("qq-12345"));
+    assert_eq!(
+        chat_setup::selected(Some(("group", 0)), &[group])
+            .unwrap()
+            .account,
+        "12345"
+    );
+}
+#[test]
+fn chat_setup_distinguishes_success_missing_dependencies_and_permission_denial() {
+    use crate::chat_setup::interpret;
+    assert!(interpret(
+        "qq",
+        "123",
+        true,
+        0,
+        br#"{"status":"ready","account":"123"}"#,
+        b""
+    )
+    .is_ok());
+    assert!(interpret(
+        "qq",
+        "123",
+        true,
+        0,
+        br#"{"status":"ready","account":"456"}"#,
+        b""
+    )
+    .is_err());
+    for status in [
+        "decrypt_setup_required",
+        "database_not_found",
+        "consent_required",
+        "ready_legacy_cache",
+    ] {
+        let result = serde_json::to_vec(&json!({"status":status})).unwrap();
+        assert!(interpret("qq", "123", false, 1, &result, b"fixture-secret").is_err());
+    }
+    assert!(interpret("wechat", "wxid_a", true, 0, "初始化完成".as_bytes(), b"").is_ok());
+    let e = interpret(
+        "wechat",
+        "wxid_a",
+        false,
+        1,
+        b"",
+        b"OpenProcess fixture-secret",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("管理员"));
+    assert!(!e.contains("fixture-secret"));
+    assert!(interpret(
+        "wechat",
+        "wxid_a",
+        true,
+        0,
+        "没有匹配此账户数据库的密钥".as_bytes(),
+        b""
+    )
+    .is_err());
+    assert!(interpret("wechat", "wxid_a", true, 0, b"", b"").is_err());
+}
+#[test]
+fn serif_theme_is_backward_compatible() {
+    let mut settings = serde_json::to_value(Settings::defaults()).unwrap();
+    settings["theme"]
+        .as_object_mut()
+        .unwrap()
+        .remove("font_family");
+    settings["theme"]
+        .as_object_mut()
+        .unwrap()
+        .remove("font_weight");
+    let parsed: Settings = serde_json::from_value(settings).unwrap();
+    assert_eq!(parsed.theme.font_family, "Noto Serif SC");
+    assert_eq!(parsed.theme.font_weight, 700);
+}
