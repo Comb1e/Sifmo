@@ -312,21 +312,39 @@ fn same_names_do_not_change_scope() {
     b.name = "已改名".into();
     assert_eq!(a.scope(), b.scope());
 }
-#[test]
-fn fuzzy_wechat_group_names_are_invalid() {
-    let mut s = Settings::defaults();
-    s.groups.push(Group {
+fn wechat_group(id: &str) -> Group {
+    Group {
         provider: "wechat".into(),
-        account: "me".into(),
-        conversation_id: "课程群".into(),
+        account: "wxid_fixture".into(),
+        conversation_id: id.into(),
         name: "课程群".into(),
         executable: "wx.exe".into(),
-        profile: "x".into(),
+        profile: "profile".into(),
         sha256: String::new(),
         attachment_roots: vec![],
         enabled: true,
-    });
-    assert!(s.validate().is_err());
+    }
+}
+#[test]
+fn wechat_group_names_match_the_chat_list_exactly() {
+    assert!(valid_wechat_group("课程群"));
+    assert!(valid_wechat_group("123@chatroom"));
+    for invalid in [
+        "",
+        " 课程群",
+        "课程群 ",
+        "课*",
+        "a/b",
+        "12 3@chatroom",
+        "*@chatroom",
+    ] {
+        assert!(!valid_wechat_group(invalid), "{invalid}");
+    }
+    let mut settings = Settings::defaults();
+    settings.groups.push(wechat_group("课程群"));
+    assert!(settings.validate().is_ok());
+    settings.groups[0].conversation_id = "课*".into();
+    assert!(settings.validate().is_err());
 }
 #[test]
 fn official_domain_filter_rejects_lookalikes() {
@@ -883,4 +901,245 @@ fn serif_theme_is_backward_compatible() {
     let parsed: Settings = serde_json::from_value(settings).unwrap();
     assert_eq!(parsed.theme.font_family, "Noto Serif SC");
     assert_eq!(parsed.theme.font_weight, 700);
+}
+#[test]
+fn wechat_history_accepts_only_the_named_group() {
+    use crate::connectors::{cli_failure, confirm_wechat_group};
+    use crate::process::Captured;
+    let mut group = wechat_group("课程群");
+    let ok = json!({"chat":"课程群","username":"123@chatroom","is_group":true,"messages":[]});
+    assert!(confirm_wechat_group(&group, &ok).is_ok());
+    let spaced = json!({"chat":" 课程群 ","username":"999@chatroom","messages":[]});
+    assert!(confirm_wechat_group(&group, &spaced).is_ok());
+    let other = json!({"chat":"其他群","username":"123@chatroom","is_group":true});
+    assert!(confirm_wechat_group(&group, &other).is_err());
+    let private = json!({"chat":"课程群","username":"wxid_a","is_group":false});
+    assert!(confirm_wechat_group(&group, &private).is_err());
+    group.conversation_id = "123@chatroom".into();
+    let by_id = json!({"chat":"课程群","username":"123@chatroom","is_group":true});
+    assert!(confirm_wechat_group(&group, &by_id).is_ok());
+    let wrong_id = json!({"chat":"课程群","username":"999@chatroom","is_group":true});
+    assert!(confirm_wechat_group(&group, &wrong_id).is_err());
+    let missing = cli_failure(
+        &wechat_group("课程群"),
+        &Captured {
+            success: false,
+            code: 1,
+            stdout: vec![],
+            stderr: "找不到联系人: 课程群 secret".into(),
+        },
+    );
+    assert!(missing.contains("完全一致"));
+    assert!(!missing.contains("secret"));
+    let denied = cli_failure(
+        &wechat_group("课程群"),
+        &Captured {
+            success: false,
+            code: 5,
+            stdout: vec![],
+            stderr: b"OpenProcess secret".to_vec(),
+        },
+    );
+    assert!(denied.contains("管理员"));
+    assert!(!denied.contains("secret"));
+    let qq = cli_failure(
+        &Group {
+            provider: "qq".into(),
+            ..wechat_group("1")
+        },
+        &Captured {
+            success: false,
+            code: 7,
+            stdout: vec![],
+            stderr: b"secret".to_vec(),
+        },
+    );
+    assert!(qq.contains("退出码 7"));
+    assert!(!qq.contains("secret"));
+}
+#[test]
+fn qq_blank_path_binds_only_the_named_account_database() {
+    use crate::chat_setup::{bind_qq_database, load, save, Setup};
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("qq-bind-fixture");
+    let _ = std::fs::remove_dir_all(&root);
+    let db = |account: &str, folder: &str| {
+        let path = root
+            .join(folder)
+            .join("Tencent Files")
+            .join(account)
+            .join("nt_qq")
+            .join("nt_db")
+            .join("nt_msg.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not-a-database").unwrap();
+        path
+    };
+    let mine = db("2144267145", "outside-documents");
+    let other = db("2576131468", "outside-documents");
+    let profile = root.join("profile");
+    let group = Group {
+        provider: "qq".into(),
+        account: "2144267145".into(),
+        conversation_id: "10001".into(),
+        name: "fixture".into(),
+        executable: "qq.exe".into(),
+        profile: profile.clone(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    };
+    let roots = [root.join("outside-documents").join("Tencent Files")];
+    let bound = bind_qq_database(&group, &roots).unwrap();
+    assert_eq!(bound, mine);
+    assert_eq!(load(&group).unwrap().database, mine.to_string_lossy());
+    let mut missing = group.clone();
+    missing.account = "000".into();
+    missing.profile = root.join("missing-profile");
+    let message = bind_qq_database(&missing, &roots).unwrap_err().to_string();
+    assert!(message.contains("2576131468"));
+    assert!(message.contains("2144267145"));
+    assert!(!message.contains("not-a-database"));
+    let duplicate = db("2144267145", "second");
+    let mut ambiguous = group.clone();
+    ambiguous.profile = root.join("ambiguous-profile");
+    let both = [roots[0].clone(), root.join("second").join("Tencent Files")];
+    assert!(bind_qq_database(&ambiguous, &both)
+        .unwrap_err()
+        .to_string()
+        .contains("多个"));
+    assert_ne!(duplicate, other);
+    let mut mismatched = group.clone();
+    mismatched.profile = root.join("mismatch-profile");
+    save(
+        &mismatched,
+        &Setup {
+            database: other.to_string_lossy().into_owned(),
+            sqlcipher: String::new(),
+            key_script: String::new(),
+        },
+    )
+    .unwrap_err();
+    let _ = std::fs::remove_dir_all(&root);
+}
+#[test]
+fn completion_orders_open_items_before_finished_ones_by_deadline() {
+    let mut open_late = event("", "");
+    open_late.id = "late".into();
+    open_late.deadline = moment("2026-11-20");
+    open_late.title = "晚".into();
+    let mut open_early = event("", "");
+    open_early.id = "early".into();
+    open_early.deadline = moment("2026-11-01");
+    open_early.title = "早".into();
+    let mut open_missing = event("", "");
+    open_missing.id = "missing".into();
+    open_missing.title = "缺".into();
+    let mut done_early = event("", "");
+    done_early.id = "done".into();
+    done_early.status = "completed".into();
+    done_early.deadline = moment("2026-10-01");
+    done_early.title = "完成".into();
+    let mut rows = [done_early, open_missing, open_late, open_early];
+    rows.sort_by_key(Event::completion_rank);
+    assert_eq!(
+        rows.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["early", "late", "missing", "done"]
+    );
+}
+fn mooc_event(title: &str, category: Category) -> Event {
+    let mut event = event("", "");
+    event.title = title.into();
+    event.category = category;
+    event.source_ids = vec!["mooc:course:1".into()];
+    event
+}
+#[test]
+fn one_mooc_attempt_completes_only_the_matching_assessment() {
+    use crate::connectors::{apply_mooc_completion, attempts_for_event};
+    let chapter = r#"[{"title":"综合测验","pathTitle":"第四章 综合测验","attempts":{"usedTryCount":1,"tryCount":3}},{"title":"综合测验","pathTitle":"第三章 综合测验","attempts":{"usedTryCount":0}}]
+
+第四章 综合测验
+已作答1次
+第三章 综合测验
+未作答"#;
+    assert_eq!(attempts_for_event("第四章综合测验", chapter), Some(1));
+    let untouched = r#"[{"title":"综合测验","pathTitle":"第四章 综合测验","attempts":{"tryCount":3}},{"title":"综合测验","pathTitle":"第三章 综合测验","attempts":{"usedTryCount":5}}]
+
+第四章 综合测验
+可作答 3 次
+第三章 综合测验
+已作答5次"#;
+    assert_eq!(attempts_for_event("第四章综合测验", untouched), None);
+    let earlier_attempt = r#"[{"title":"综合测验","pathTitle":"第四章 综合测验","attempts":{"usedTryCount":0}},{"title":"综合测验","pathTitle":"第三章 综合测验","attempts":{"usedTryCount":5}}]
+
+第四章 综合测验
+未作答"#;
+    assert_eq!(
+        attempts_for_event("第四章综合测验", earlier_attempt),
+        Some(0)
+    );
+    assert_eq!(
+        attempts_for_event("第四章综合测验", "第四章综合测验\n未作答\n可作答 3 次"),
+        Some(0)
+    );
+    assert_eq!(
+        attempts_for_event("第四章综合测验", "第四章综合测验\n已作答"),
+        Some(1)
+    );
+    assert_eq!(
+        attempts_for_event(
+            "第四章综合测验",
+            "[{\"title\":\"综合测验\",\"pathTitle\":\"第四章 综合测验\",\"attempts\":{\"usedTryCount\":0}}]\n\n第四章 综合测验\n已提交"
+        ),
+        Some(1)
+    );
+    let mut events = vec![
+        mooc_event("第四章综合测验", Category::MoocQuiz),
+        mooc_event("其他作业", Category::LabReport),
+    ];
+    events[1].category = Category::LabReport;
+    events[1].source_ids = vec!["mooc:course:1".into()];
+    let mut manual = mooc_event("第四章综合测验", Category::MoocQuiz);
+    manual.id = "manual".into();
+    manual.manually_edited = true;
+    events.push(manual);
+    let source = item("mooc:course:1", chapter);
+    apply_mooc_completion(&mut events, std::slice::from_ref(&source));
+    assert_eq!(events[0].status, "completed");
+    assert!(!events[0].uncertain);
+    assert_eq!(events[1].status, "active");
+    assert_eq!(events[2].status, "active");
+    let mut review = mooc_event("第四章综合测验", Category::Exam);
+    review.status = "review".into();
+    review.uncertain = true;
+    apply_mooc_completion(
+        std::slice::from_mut(&mut review),
+        std::slice::from_ref(&source),
+    );
+    assert_eq!(review.status, "completed");
+    assert!(!review.uncertain);
+    let zero = item("mooc:course:1", "第四章综合测验\n尚未作答");
+    let mut open = mooc_event("第四章综合测验", Category::PeerReview);
+    apply_mooc_completion(std::slice::from_mut(&mut open), std::slice::from_ref(&zero));
+    assert_eq!(open.status, "active");
+}
+#[test]
+fn generated_completion_does_not_override_a_manual_event() {
+    let db = store();
+    let mut event = mooc_event("第四章综合测验", Category::MoocQuiz);
+    event.manually_edited = true;
+    db.save_event(&event).unwrap();
+    event.manually_edited = false;
+    event.status = "completed".into();
+    assert!(!db.save_generated(&event).unwrap());
+    assert_eq!(db.events().unwrap()[0].status, "active");
+    event.manually_edited = false;
+    event.status = "active".into();
+    db.save_event(&event).unwrap();
+    event.status = "completed".into();
+    assert!(db.save_generated(&event).unwrap());
+    assert_eq!(db.events().unwrap()[0].status, "completed");
 }

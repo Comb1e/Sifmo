@@ -41,7 +41,7 @@ impl Connector for Chat<'_> {
         let date = since.to_string();
         let until = Utc::now().timestamp();
         // Bundled patches enforce exact account + group identity before the history query.
-        let environment = [
+        let mut environment = vec![
             (
                 "CALENDAR_CONNECTOR_HOME",
                 g.profile.to_string_lossy().into_owned(),
@@ -71,7 +71,7 @@ impl Connector for Chat<'_> {
                 offset.to_string(),
                 "--json".into(),
             ];
-            let output = crate::process::bounded(
+            let output = crate::process::capture(
                 &g.executable,
                 &args,
                 &g.profile,
@@ -80,7 +80,22 @@ impl Connector for Chat<'_> {
                 Timeout::from_secs(60),
                 s.max_response_bytes,
             )?;
-            let value: Value = serde_json::from_slice(&output).context("CLI 输出不是 JSON")?;
+            if !output.success {
+                bail!("{}", cli_failure(g, &output));
+            }
+            let value: Value =
+                serde_json::from_slice(&output.stdout).context("CLI 输出不是 JSON")?;
+            if g.provider == "wechat" {
+                confirm_wechat_group(g, &value)?;
+                if let Some(username) = value["username"].as_str() {
+                    if !environment
+                        .iter()
+                        .any(|(key, _)| *key == "CALENDAR_GROUP_USERNAME")
+                    {
+                        environment.push(("CALENDAR_GROUP_USERNAME", username.to_string()));
+                    }
+                }
+            }
             let messages = history_messages(&value)?;
             if value["meta"]["status"]
                 .as_str()
@@ -132,6 +147,47 @@ impl Connector for Chat<'_> {
             items.extend(wechat_images(g, s, &environment, since, until)?);
         }
         Ok(Collected { items, checkpoint })
+    }
+}
+pub(crate) fn cli_failure(g: &Group, output: &crate::process::Captured) -> String {
+    if g.provider != "wechat" {
+        return format!(
+            "NeedsSetup: 连接器退出码 {}，请完成本地初始化或重新登录",
+            output.code
+        );
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = if stderr.contains("找不到联系人") {
+        "没有找到与所填名称完全一致的唯一微信群"
+    } else if stderr.contains("OpenProcess")
+        || stderr.contains("管理员")
+        || stderr.contains("Access is denied")
+    {
+        "Windows 拒绝读取微信进程；请以管理员身份只重试初始化"
+    } else {
+        "连接器未能读取该群，请确认已初始化并且名称与聊天列表完全一致"
+    };
+    format!("NeedsSetup: {detail}")
+}
+pub(crate) fn confirm_wechat_group(group: &Group, value: &Value) -> Result<()> {
+    let expected = group.conversation_id.as_str();
+    let username = value["username"].as_str().unwrap_or("");
+    let grouped = value
+        .get("is_group")
+        .is_none_or(|flag| flag.as_bool() != Some(false));
+    let matched = if expected.ends_with("@chatroom") {
+        username == expected && grouped
+    } else {
+        value["chat"]
+            .as_str()
+            .is_some_and(|chat| chat.trim() == expected)
+            && username.ends_with("@chatroom")
+            && grouped
+    };
+    if matched {
+        Ok(())
+    } else {
+        bail!("NeedsSetup: 没有找到与所填名称完全一致的唯一微信群")
     }
 }
 pub fn history_messages(value: &Value) -> Result<&Vec<Value>> {
@@ -494,6 +550,205 @@ pub fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+pub(crate) fn apply_mooc_completion(events: &mut [Event], items: &[SourceItem]) {
+    for event in events {
+        if event.manually_edited
+            || !matches!(event.status.as_str(), "active" | "review")
+            || !event.source_ids.iter().any(|id| id.starts_with("mooc:"))
+            || !matches!(
+                event.category,
+                Category::MoocQuiz
+                    | Category::MoocAssignment
+                    | Category::Exam
+                    | Category::PeerReview
+            )
+        {
+            continue;
+        }
+        let mut known = None;
+        for item in items
+            .iter()
+            .filter(|item| event.source_ids.iter().any(|id| id == &item.id))
+        {
+            if let Some(attempts) = attempts_for_event(&event.title, &item.text) {
+                known = Some(known.map_or(attempts, |current: u32| current.max(attempts)));
+            }
+        }
+        if known.is_some_and(|attempts| attempts >= 1) {
+            event.status = "completed".into();
+            event.uncertain = false;
+        }
+    }
+}
+pub(crate) fn attempts_for_event(title: &str, text: &str) -> Option<u32> {
+    let (rows, page) = split_mooc_text(text);
+    let mut best_len = 0usize;
+    let mut hits: Vec<(Option<u32>, String)> = Vec::new();
+    let mut anchors = Vec::new();
+    if let Some(rows) = &rows {
+        for row in rows {
+            let attempts = used_attempts(row);
+            for key in ["pathTitle", "title"] {
+                let needle = row.get(key).and_then(Value::as_str).unwrap_or("").trim();
+                if needle.is_empty() {
+                    continue;
+                }
+                anchors.push(needle.to_string());
+                if !loose_contains(title, needle) {
+                    continue;
+                }
+                let len = loose_len(needle);
+                if len > best_len {
+                    best_len = len;
+                    hits.clear();
+                    hits.push((attempts, needle.to_string()));
+                } else if len == best_len {
+                    hits.push((attempts, needle.to_string()));
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        if rows.as_ref().is_some_and(|rows| !rows.is_empty()) || title.trim().is_empty() {
+            return None;
+        }
+        return page_attempts(page, title.trim(), &[]);
+    }
+    let mut combined = None;
+    for (json_attempts, needle) in &hits {
+        let others: Vec<&str> = anchors
+            .iter()
+            .map(String::as_str)
+            .filter(|anchor| anchor.trim() != needle.as_str())
+            .collect();
+        let page_attempts = page_attempts(page, needle, &others);
+        let attempts = match (json_attempts, page_attempts) {
+            (Some(left), Some(right)) => Some((*left).max(right)),
+            (Some(left), None) => Some(*left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        };
+        if let Some(attempts) = attempts {
+            combined = Some(combined.map_or(attempts, |current: u32| current.max(attempts)));
+        }
+    }
+    combined
+}
+fn split_mooc_text(text: &str) -> (Option<Vec<Value>>, &str) {
+    let (head, page) = text.split_once("\n\n").unwrap_or((text, ""));
+    let head = head.trim();
+    if head.starts_with('[') {
+        if let Ok(rows) = serde_json::from_str::<Vec<Value>>(head) {
+            return (Some(rows), page);
+        }
+    }
+    (None, text)
+}
+fn used_attempts(row: &Value) -> Option<u32> {
+    const KEYS: [&str; 7] = [
+        "usedTryCount",
+        "usedTimes",
+        "submitCount",
+        "userSubmitCount",
+        "answerFormCount",
+        "finishedTimes",
+        "userTryCount",
+    ];
+    let source = if row.get("attempts").is_some() {
+        &row["attempts"]
+    } else {
+        row
+    };
+    let mut best = None;
+    for key in KEYS {
+        let Some(value) = source.get(key) else {
+            continue;
+        };
+        let parsed = value
+            .as_u64()
+            .map(|n| n.min(u64::from(u32::MAX)) as u32)
+            .or_else(|| value.as_i64().filter(|n| *n >= 0).map(|n| n as u32))
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()));
+        if let Some(attempts) = parsed {
+            best = Some(best.map_or(attempts, |current: u32| current.max(attempts)));
+        }
+    }
+    best
+}
+fn loose_contains(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    !needle.is_empty()
+        && (haystack.contains(needle) || {
+            let folded = fold_space(haystack);
+            let probe = fold_space(needle);
+            !probe.is_empty() && folded.contains(&probe)
+        })
+}
+fn loose_len(needle: &str) -> usize {
+    needle.trim().chars().filter(|c| !c.is_whitespace()).count()
+}
+fn fold_space(value: &str) -> String {
+    value.chars().filter(|c| !c.is_whitespace()).collect()
+}
+fn find_span(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(start) = haystack.find(needle) {
+        return Some((start, start + needle.len()));
+    }
+    let pattern = needle
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| regex::escape(&c.to_string()))
+        .collect::<Vec<_>>()
+        .join(r"\s*");
+    if pattern.is_empty() {
+        return None;
+    }
+    regex::Regex::new(&pattern)
+        .ok()?
+        .find(haystack)
+        .map(|found| (found.start(), found.end()))
+}
+fn page_attempts(page: &str, needle: &str, others: &[&str]) -> Option<u32> {
+    let (_, end) = find_span(page, needle)?;
+    let rest = page.get(end..)?;
+    let limit = rest
+        .char_indices()
+        .nth(80)
+        .map(|(index, _)| end + index)
+        .unwrap_or(page.len());
+    let mut stop = limit;
+    for other in others {
+        if let Some((start, _)) = find_span(rest, other) {
+            stop = stop.min(end + start);
+        }
+    }
+    attempts_in_page(page.get(end..stop).unwrap_or(""))
+}
+fn attempts_in_page(window: &str) -> Option<u32> {
+    let numbered =
+        regex::Regex::new(r"(?:已作答|作答次数|提交次数|有效提交)\s*[:：]?\s*(\d+)\s*次?").ok()?;
+    let mut best = None;
+    for matched in numbered.captures_iter(window) {
+        if let Ok(attempts) = matched[1].parse::<u32>() {
+            best = Some(best.map_or(attempts, |current: u32| current.max(attempts)));
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    if window.contains("未作答") || window.contains("尚未作答") {
+        return Some(0);
+    }
+    if window.contains("已作答") || window.contains("已提交") || window.contains("查看答卷")
+    {
+        return Some(1);
+    }
+    None
+}
 pub fn course(paths: &Paths, c: &Course) -> Result<Collected> {
     if !c.enabled {
         bail!("课程未选中，不读取课程内容");

@@ -58,6 +58,12 @@ pub fn initialize(group: &Group) -> Result<String> {
         bail!("NeedsSetup: 请先验证 CLI（升级连接器后需重新验证）");
     }
     fs::create_dir_all(&group.profile)?;
+    let located = if group.provider == "qq" {
+        bind_qq_database(group, &qq_search_roots())?;
+        true
+    } else {
+        false
+    };
     let args = if group.provider == "qq" {
         vec![
             "init".into(),
@@ -84,14 +90,131 @@ pub fn initialize(group: &Group) -> Result<String> {
         Duration::from_secs(180),
         ACCOUNT_RESPONSE_LIMIT,
     )?;
-    interpret(
+    let result = interpret(
         &group.provider,
         &group.account,
         output.success,
         output.code,
         &output.stdout,
         &output.stderr,
-    )
+    );
+    match result {
+        Ok(message) => Ok(message),
+        Err(error) if located => bail!(
+            "{error}。数据库已按 QQ 号定位；请保持 QQ 登录，并在「连接器配置」填写 sqlcipher.exe 与密钥脚本"
+        ),
+        Err(error) => Err(error),
+    }
+}
+pub fn qq_account_from_db(path: &Path) -> Option<String> {
+    path.ancestors()
+        .nth(3)
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .filter(|uin| !uin.is_empty() && uin.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+}
+pub fn find_qq_databases(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    for root in roots {
+        let Ok(accounts) = fs::read_dir(root) else {
+            continue;
+        };
+        for account in accounts.flatten() {
+            let db = account.path().join("nt_qq").join("nt_db").join("nt_msg.db");
+            if db.is_file() {
+                if let Some(id) = qq_account_from_db(&db) {
+                    found.push((id, db));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+pub fn qq_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        roots.push(profile.join("Documents").join("Tencent Files"));
+        roots.push(
+            profile
+                .join("OneDrive")
+                .join("Documents")
+                .join("Tencent Files"),
+        );
+    }
+    for letter in 'C'..='Z' {
+        let drive = PathBuf::from(format!("{letter}:\\"));
+        if !drive.is_dir() {
+            continue;
+        }
+        if let Ok(children) = fs::read_dir(&drive) {
+            for child in children.flatten() {
+                let path = child.path();
+                if path.is_dir() {
+                    let nested = path.join("Tencent Files");
+                    if nested.is_dir() {
+                        roots.push(nested);
+                    }
+                }
+            }
+        }
+        let direct = drive.join("Tencent Files");
+        if direct.is_dir() {
+            roots.push(direct);
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+pub fn bind_qq_database(group: &Group, roots: &[PathBuf]) -> Result<PathBuf> {
+    let mut setup = load(group)?;
+    if !setup.database.is_empty() {
+        let path = PathBuf::from(&setup.database);
+        if !path.is_file() {
+            bail!("指定的 nt_msg.db 不存在：{}", setup.database);
+        }
+        if qq_account_from_db(&path).as_deref() != Some(group.account.as_str()) {
+            bail!(
+                "nt_msg.db 路径与 QQ 号不一致。请使用 …\\{}\\nt_qq\\nt_db\\nt_msg.db",
+                group.account
+            );
+        }
+        return Ok(path);
+    }
+    let found = find_qq_databases(roots);
+    let mine: Vec<_> = found
+        .iter()
+        .filter(|(id, _)| id == &group.account)
+        .collect();
+    match mine.len() {
+        1 => {
+            setup.database = mine[0].1.to_string_lossy().into_owned();
+            save(group, &setup)?;
+            Ok(mine[0].1.clone())
+        }
+        0 => {
+            let others: Vec<_> = found.iter().map(|(id, _)| id.as_str()).collect();
+            if others.is_empty() {
+                bail!(
+                    "未找到 QQ 号 {} 的 nt_msg.db。已查找文档目录和各磁盘浅层的 Tencent Files。请在「连接器配置」填写 nt_msg.db 的完整路径",
+                    group.account
+                );
+            }
+            bail!(
+                "未找到 QQ 号 {} 的 nt_msg.db。本机已有这些账号的数据库：{}。请核对 QQ 号，或在「连接器配置」填写完整路径",
+                group.account,
+                others.join("、")
+            );
+        }
+        _ => bail!(
+            "QQ 号 {} 对应多个 nt_msg.db，请在「连接器配置」指定其中一个完整路径",
+            group.account
+        ),
+    }
 }
 
 pub(crate) fn interpret(

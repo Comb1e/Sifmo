@@ -55,6 +55,42 @@ test('malformed response never returns a partial catalogue', async () => {
   assert.ok(result.error);
   assert.equal(result.courses.length, 0);
 });
+test('course outline records a used attempt and chapter path without opening the quiz', async () => {
+  const outline = fs.readFileSync('assets/mooc.js', 'utf8');
+  const context = vm.createContext({
+    window: {__calendarCsrf: 'fixture'},
+    document: {
+      title: '课程',
+      body: {innerText: '个人中心 我的课程 测验与作业'},
+      querySelectorAll: () => []
+    },
+    location: {href: 'https://www.icourse163.org/learn/ABC?tid=99'},
+    URL,
+    fetch: async (url, options) => {
+      assert.equal(url, '/web/j/courseBean.getLastLearnedMocTermDto.rpc?csrfKey=fixture');
+      assert.equal(options.method, 'POST');
+      assert.deepEqual(JSON.parse(options.body), {termId: 99});
+      return {ok: true, json: async () => ({code: 0, result: {chapters: [
+        {name: '第四章', lessons: [{name: '综合测验', contentType: 2, test: {usedTryCount: 1, tryCount: 3, questions: [{title: '秘密试题'}]}}]},
+        {name: '第三章', lessons: [{name: '综合测验', contentType: 2, test: {usedTryCount: 0}}]}
+      ]}})};
+    }
+  });
+  let result;
+  for (let i = 0; i < 20; i++) {
+    result = vm.runInContext(outline, context);
+    if (result.ready) break;
+    await new Promise(setImmediate);
+  }
+  assert.equal(result.ready, true);
+  assert.equal(result.login, false);
+  const rows = JSON.parse(result.text.split('\n\n')[0]);
+  assert.deepEqual(rows.map(row => [row.pathTitle, row.attempts.usedTryCount, row.attempts.tryCount]), [
+    ['第四章 综合测验', 1, undefined],
+    ['第三章 综合测验', 0, undefined]
+  ]);
+  assert.equal(result.text.includes('秘密试题'), false);
+});
 test('repeating pagination fails within the bound', async () => {
   for (const pages of [2, 99]) {
     const {result, calls} = await collect(() => payload([row(1, 10)], pages));

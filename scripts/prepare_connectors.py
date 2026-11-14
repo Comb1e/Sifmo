@@ -40,7 +40,7 @@ def prepare(provider):
         let args: Vec<String> = std::env::args().collect();
         let wanted = if "PROVIDER" == "qq" { format!("group:{}", expected) } else { expected.clone() };
         let extract_ok = if "PROVIDER" == "wechat" && args.get(1).map(String::as_str) == Some("extract") {
-            args.get(2).and_then(|s| crate::attachment::AttachmentId::decode(s).ok()).is_some_and(|id| id.chat == expected)
+            args.get(2).and_then(|s| crate::attachment::AttachmentId::decode(s).ok()).is_some_and(|id| id.chat == expected || std::env::var("CALENDAR_GROUP_USERNAME").ok().as_deref() == Some(id.chat.as_str()))
         } else { false };
         if !extract_ok && (!["history", "attachments"].contains(&args.get(1).map(String::as_str).unwrap_or("")) || args.get(2) != Some(&wanted)) {
             eprintln!("Calendar scope denied: exact history query required"); std::process::exit(4);
@@ -66,7 +66,13 @@ def prepare(provider):
         query = dest / "src" / "daemon" / "query.rs"
         replace(query, "fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {", '''fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {
     if std::env::var("CALENDAR_CONNECTOR_HOME").is_ok() {
-        return std::env::var("CALENDAR_GROUP_ID").ok().filter(|expected| expected == chat_name && expected.ends_with("@chatroom"));
+        let Ok(expected) = std::env::var("CALENDAR_GROUP_ID") else { return None; };
+        if chat_name != expected { return None; }
+        if expected.ends_with("@chatroom") { return Some(expected); }
+        let mut matches: Vec<&String> = names.map.iter().filter(|(uname, display)| uname.ends_with("@chatroom") && display.trim() == expected).map(|(uname, _)| uname).collect();
+        matches.sort();
+        matches.dedup();
+        return (matches.len() == 1).then(|| matches[0].clone());
     }''')
         # Numeric timestamps eliminate host-timezone ambiguity, and stable tie breaks protect paging.
         history = dest / "src" / "cli" / "history.rs"

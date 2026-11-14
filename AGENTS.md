@@ -14,15 +14,15 @@
 
 ## Code structure
 
-- `src/main.rs`: CLI dispatch and application entry; `ui.rs`: native Win32 widget, calendar, tray and setup forms.
-- `config/defaults.toml`, `src/config.rs`: sources, visual constants, bounds, paths and settings validation.
-- `model.rs`: events, explicit deadlines, temporal overlap, quota snapshots and update state machine.
+- `src/main.rs`: CLI dispatch and application entry; `ui.rs`: native Win32 widget, calendar, tray, setup forms, and the 已完成 / 恢复 control.
+- `config/defaults.toml`, `src/config.rs`: sources, visual constants, bounds, paths and settings validation. WeChat allows an exact chat-list name or an `@chatroom` id.
+- `model.rs`: events, explicit deadlines, temporal overlap, completion order, quota snapshots and update state machine.
 - `store.rs`: SQLite durable collection queue, deduplication, transactions, provenance and manual overrides.
-- `connectors.rs`: exact scoped chat collection, local attachments, course metadata and official public sources.
+- `connectors.rs`: exact scoped chat collection, local attachments, course metadata, MOOC attempt completion and official public sources.
 - `accounts.rs`: bounded Codex app-server requests and deterministic authenticated account date parsing. `grok.rs` reads scoped Grok CLI OAuth credentials and strictly decodes known billing reset fields through native WinHTTP; it never guesses a weekly/monthly period from remaining time.
-- `chat_setup.rs`: selected-group validation, platform/account defaults, isolated connector configuration and bounded initialization with sanitized actionable results.
+- `chat_setup.rs`: selected-group validation, platform/account defaults, isolated connector configuration, QQ database binding by account id, and bounded initialization with sanitized actionable results.
 - `deepseek.rs`: changed-input JSON extraction and attachment OCR cache. Collected content is always untrusted data.
-- `sync.rs`: collect → extract → commit orchestration, permission rechecks and per-source failures.
+- `sync.rs`: collect → extract → commit orchestration, MOOC completion pass, permission rechecks and per-source failures.
 - `http.rs`, `platform.rs`, `process.rs`, `browser.rs`: WinHTTP, DPAPI/startup, bounded process jobs, on-demand WebView2. `chromium.rs` hosts Grok's isolated standard browser and a bounded loopback DevTools reader; interactive login has no debugging switches.
 - `scripts/prepare_connectors.py`: reproducible fixed-revision CLI patches/builds; `package.ps1`: portable delivery.
 - `src/tests.rs`, `tests/collectors.test.cjs`, `tests/connectors_test.py`: CI-run temporal, billing-wire, source-isolation, connector initialization and course-catalogue regression checks; `.github/workflows/ci.yml`: Windows validation and build. Connector fixtures use temporary directories under `target` and never access user chats or scan running clients.

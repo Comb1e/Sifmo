@@ -123,6 +123,7 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
                 .push("请在设置中保存 DeepSeek API Key；待分析内容已保留".into());
         }
     }
+    sync_mooc_completion(&db)?;
     phase.transition(Phase::Committing)?;
     db.set_meta("phase", "Committing")?;
     db.set_meta("last_refresh", &Utc::now().timestamp().to_string())?;
@@ -191,7 +192,7 @@ fn analyze(
             }
         }
     }
-    let events = match crate::deepseek::extract(s, key, &enriched, &db.events()?) {
+    let mut events = match crate::deepseek::extract(s, key, &enriched, &db.events()?) {
         Ok(e) => e,
         Err(e) => {
             report.failures.push(format!("分析未完成：{e}"));
@@ -203,8 +204,21 @@ fn analyze(
     if batch.iter().any(|i| !scope_allowed(i, &current)) {
         return Ok(());
     }
+    connectors::apply_mooc_completion(&mut events, &batch);
     db.commit_analysis(&batch, &events)?;
     report.events += events.len();
+    Ok(())
+}
+fn sync_mooc_completion(db: &Store) -> Result<()> {
+    let items = db.all_items()?;
+    let mut events = db.events()?;
+    let previous: Vec<String> = events.iter().map(|event| event.status.clone()).collect();
+    connectors::apply_mooc_completion(&mut events, &items);
+    for (event, status) in events.iter().zip(previous) {
+        if event.status != status {
+            db.save_generated(event)?;
+        }
+    }
     Ok(())
 }
 fn store_account(

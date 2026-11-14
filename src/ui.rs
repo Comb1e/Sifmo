@@ -70,6 +70,7 @@ enum Action {
     Command(u32),
     Day(NaiveDate),
     Edit(String),
+    Complete(String),
 }
 #[derive(Clone)]
 struct Hit {
@@ -239,6 +240,49 @@ unsafe fn button(
         s,
     );
     hits.push(Hit { rect: r, action });
+}
+unsafe fn chip(dc: HDC, label: &str, r: RECT, s: f32, theme: &Theme) {
+    let brush = CreateSolidBrush(color("#EEF3FE"));
+    let pen = CreatePen(PS_SOLID, (s.max(1.0)) as i32, color(&theme.blue));
+    let old_brush = SelectObject(dc, brush.into());
+    let old_pen = SelectObject(dc, pen.into());
+    let _ = RoundRect(
+        dc,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        (10.0 * s) as i32,
+        (10.0 * s) as i32,
+    );
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    let _ = DeleteObject(brush.into());
+    let _ = DeleteObject(pen.into());
+    text(
+        dc,
+        label,
+        RECT {
+            left: r.left + (8.0 * s) as i32,
+            top: r.top + (5.0 * s) as i32,
+            ..r
+        },
+        11,
+        color(&theme.blue),
+        true,
+        s,
+    );
+}
+fn visible_hit(r: RECT, top: i32, bottom: i32) -> Option<RECT> {
+    if r.bottom <= top || r.top >= bottom {
+        None
+    } else {
+        Some(RECT {
+            top: r.top.max(top),
+            bottom: r.bottom.min(bottom),
+            ..r
+        })
+    }
 }
 unsafe fn app() -> &'static mut App {
     &mut *APP
@@ -511,6 +555,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         Ok(())
                     }
                     Action::Edit(id) => show_event(Some(id)),
+                    Action::Complete(id) => mark_completed(&id),
                 };
                 if let Err(e) = result {
                     notify(hwnd, &e.to_string());
@@ -917,13 +962,13 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         .iter()
         .filter(|e| {
             a.settings.event_visible(e)
-                && e.status == "active"
+                && matches!(e.status.as_str(), "active" | "completed")
                 && e.overlaps(from, until, chrono_tz::Asia::Shanghai)
                 && !matches!(e.category, Category::QuotaReset | Category::Membership)
         })
         .cloned()
         .collect();
-    upcoming.sort_by_key(|e| (e.category.label().to_string(), e.sort_time()));
+    upcoming.sort_by_key(Event::completion_rank);
     let area_top = y;
     let footer = (client.bottom as f32 / s) as i32 - 43;
     let _ = IntersectClipRect(
@@ -933,12 +978,10 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         client.right,
         (footer as f32 * s) as i32,
     );
-    let categories = upcoming
-        .iter()
-        .map(|e| e.category.label())
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    let content_height = upcoming.len() as i32 * 149 + categories as i32 * 27;
+    let has_done = upcoming.iter().any(|e| e.status == "completed");
+    let headers = i32::from(has_done)
+        + i32::from(has_done && upcoming.iter().any(|e| e.status != "completed"));
+    let content_height = upcoming.len() as i32 * 149 + headers * 28;
     a.scroll = a.scroll.min((content_height - (footer - area_top)).max(0));
     y -= a.scroll;
     if upcoming.is_empty() {
@@ -962,26 +1005,40 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             s,
         );
     }
-    let mut category = String::new();
+    let mut section = "";
+    let view_top = (area_top as f32 * s) as i32;
+    let view_bottom = (footer as f32 * s) as i32;
     for event in &upcoming {
-        if category != event.category.label() {
-            category = event.category.label().into();
+        let name = if event.status == "completed" {
+            "已完成"
+        } else {
+            "未完成"
+        };
+        if has_done && section != name {
+            section = name;
             text(
                 dc,
-                &category,
-                rect(24, y, width - 48, 23, s),
+                name,
+                rect(24, y, width - 48, 24, s),
                 11,
                 color(&t.lavender),
                 true,
                 s,
             );
-            y += 27;
+            y += 28;
         }
         rounded(dc, rect(16, y, width - 32, 137, s), color(&t.card), s);
+        let action_label = if event.status == "completed" {
+            "恢复"
+        } else {
+            "已完成"
+        };
+        let chip_rect = rect(width - 104, y + 14, 76, 28, s);
+        chip(dc, action_label, chip_rect, s, &t);
         text(
             dc,
             &event.title,
-            rect(29, y + 12, width - 58, 43, s),
+            rect(29, y + 12, width - 150, 43, s),
             14,
             color(&t.text),
             true,
@@ -1018,14 +1075,16 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             s,
         );
         let r = rect(16, y, width - 32, 137, s);
-        if r.bottom > (area_top as f32 * s) as i32 && r.top < (footer as f32 * s) as i32 {
+        if let Some(hit) = visible_hit(r, view_top, view_bottom) {
             hits.push(Hit {
-                rect: RECT {
-                    top: r.top.max((area_top as f32 * s) as i32),
-                    bottom: r.bottom.min((footer as f32 * s) as i32),
-                    ..r
-                },
+                rect: hit,
                 action: Action::Edit(event.id.clone()),
+            });
+        }
+        if let Some(hit) = visible_hit(chip_rect, view_top, view_bottom) {
+            hits.push(Hit {
+                rect: hit,
+                action: Action::Complete(event.id.clone()),
             });
         }
         y += 149;
@@ -1207,6 +1266,11 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         })
         .cloned()
         .collect();
+    let mut relevant = relevant;
+    relevant.sort_by_key(Event::completion_rank);
+    let has_done = relevant.iter().any(|e| e.status == "completed");
+    let headers = i32::from(has_done)
+        + i32::from(has_done && relevant.iter().any(|e| e.status != "completed"));
     let _ = IntersectClipRect(
         dc,
         (x as f32 * s) as i32,
@@ -1216,7 +1280,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     );
     a.agenda_scroll = a
         .agenda_scroll
-        .min((relevant.len() as i32 * 192 - (height - 140)).max(0));
+        .min((relevant.len() as i32 * 192 + headers * 28 - (height - 140)).max(0));
     let mut y = 128 - a.agenda_scroll;
     if relevant.is_empty() {
         text(
@@ -1229,9 +1293,44 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             s,
         );
     }
+    let mut section = "";
+    let view_top = (126.0 * s) as i32;
     for event in relevant {
+        let name = if event.status == "completed" {
+            "已完成"
+        } else {
+            "未完成"
+        };
+        if has_done && section != name {
+            section = name;
+            text(
+                dc,
+                name,
+                rect(x, y, w, 24, s),
+                12,
+                color(&t.lavender),
+                true,
+                s,
+            );
+            y += 28;
+        }
         let r = rect(x, y, w, 180, s);
         rounded(dc, r, color(&t.card), s);
+        let toggleable = matches!(event.status.as_str(), "active" | "review" | "completed");
+        let chip_rect = rect(x + w - 90, y + 12, 76, 28, s);
+        if toggleable {
+            chip(
+                dc,
+                if event.status == "completed" {
+                    "恢复"
+                } else {
+                    "已完成"
+                },
+                chip_rect,
+                s,
+                &t,
+            );
+        }
         text(
             dc,
             &format!(
@@ -1244,7 +1343,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
                     _ => "进行中",
                 }
             ),
-            rect(x + 14, y + 11, w - 28, 22, s),
+            rect(x + 14, y + 14, w - if toggleable { 110 } else { 28 }, 22, s),
             10,
             color(&t.lavender),
             true,
@@ -1284,13 +1383,20 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             true,
             s,
         );
-        hits.push(Hit {
-            rect: RECT {
-                top: r.top.max((126.0 * s) as i32),
-                ..r
-            },
-            action: Action::Edit(event.id),
-        });
+        if let Some(hit) = visible_hit(r, view_top, client.bottom) {
+            hits.push(Hit {
+                rect: hit,
+                action: Action::Edit(event.id.clone()),
+            });
+        }
+        if toggleable {
+            if let Some(hit) = visible_hit(chip_rect, view_top, client.bottom) {
+                hits.push(Hit {
+                    rect: hit,
+                    action: Action::Complete(event.id),
+                });
+            }
+        }
         y += 192;
     }
     SelectClipRgn(dc, None);
@@ -1632,7 +1738,7 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
     }
     let note = match a.settings_section {
         0 => "API Key 由 Windows 保护。更换快捷键后立即生效。",
-        1 => "只读取已授权的精确账户和群。显示名称可修改，不参与匹配。",
+        1 => "微信按群名精确匹配，不模糊搜索；QQ 仍用数字群号。显示名称不参与匹配。",
         2 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
         3 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
         _ => "优先读取官方来源。来源异常时保留已保存的事件。",
@@ -2222,7 +2328,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
             let (_, index) = selection.unwrap();
             app().settings.groups[index].sha256 = digest;
             app().settings.save(&app().paths)?;
-            notify(hwnd, "CLI 已验证。请确认账户目录与群 ID 后初始化。");
+            notify(hwnd, "CLI 已验证。请确认账户与微信群名或 QQ 群号后初始化。");
         }
         INITIALIZE_CLI => initialize_selected()?,
         DATA_DIR => {
@@ -2498,7 +2604,7 @@ unsafe fn show_group(index: Option<usize>) -> Result<()> {
     let g = index.map(|i| a.settings.groups[i].clone());
     let get = |f: fn(&Group) -> String| g.as_ref().map(f).unwrap_or_default();
     show_form(
-        "日历 · 精确授权群",
+        "日历 · 授权群",
         FormAction::Group(index),
         vec![
             Field::choice(
@@ -2511,7 +2617,7 @@ unsafe fn show_group(index: Option<usize>) -> Result<()> {
                 get(|g| g.account.clone()),
             ),
             Field::new(
-                "精确群 ID（QQ 群号；微信 ID 以 @chatroom 结尾）",
+                "QQ 群号 / 微信群名（与聊天列表中的名称完全一致）",
                 get(|g| g.conversation_id.clone()),
             ),
             Field::new("显示名称", get(|g| g.name.clone())),
@@ -2635,6 +2741,27 @@ unsafe fn show_account(provider: &str) -> Result<()> {
             ),
         ],
     )
+}
+unsafe fn mark_completed(id: &str) -> Result<()> {
+    let a = app();
+    let mut event = a
+        .events
+        .iter()
+        .find(|event| event.id == id)
+        .context("事件已变更，请刷新")?
+        .clone();
+    if event.status == "completed" {
+        event.status = "active".into();
+    } else {
+        event.status = "completed".into();
+        event.uncertain = false;
+    }
+    event.manually_edited = true;
+    a.db.save_event(&event)?;
+    a.events = a.db.events()?;
+    invalidate(a.widget);
+    invalidate(a.calendar);
+    Ok(())
 }
 unsafe fn show_event(id: Option<String>) -> Result<()> {
     let a = app();
@@ -2814,11 +2941,16 @@ unsafe fn save_form() -> Result<()> {
         }
         FormAction::Group(index) => {
             let old = index.map(|i| a.settings.groups[i].clone());
+            let conversation_id = values[2].trim().to_string();
+            let mut name = values[3].trim().to_string();
+            if values[0] == "wechat" && name.is_empty() {
+                name = conversation_id.clone();
+            }
             let mut group = Group {
                 provider: values[0].clone(),
-                account: values[1].clone(),
-                conversation_id: values[2].clone(),
-                name: values[3].clone(),
+                account: values[1].trim().to_string(),
+                conversation_id,
+                name,
                 executable: PathBuf::from(&values[4]),
                 profile: PathBuf::from(&values[5]),
                 sha256: old

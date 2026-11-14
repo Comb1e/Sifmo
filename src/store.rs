@@ -71,6 +71,16 @@ impl Store {
             .map(|b| Ok(serde_json::from_str(&b)?))
             .collect()
     }
+    pub fn all_items(&self) -> Result<Vec<SourceItem>> {
+        let mut q = self.db.prepare("SELECT body FROM items ORDER BY rowid")?;
+        let bodies = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        bodies
+            .into_iter()
+            .map(|b| Ok(serde_json::from_str(&b)?))
+            .collect()
+    }
     pub fn events(&self) -> Result<Vec<Event>> {
         let mut q = self.db.prepare("SELECT body FROM events")?;
         let bodies = q
@@ -98,6 +108,14 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+    pub fn save_generated(&self, event: &Event) -> Result<bool> {
+        event.validate()?;
+        let changed = self.db.execute(
+            "UPDATE events SET body=? WHERE id=? AND manual=0",
+            params![serde_json::to_string(event)?, event.id],
+        )?;
+        Ok(changed > 0)
     }
     pub fn commit_analysis(&mut self, items: &[SourceItem], events: &[Event]) -> Result<()> {
         for e in events {

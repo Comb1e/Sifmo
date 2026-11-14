@@ -286,8 +286,8 @@ impl Settings {
             {
                 bail!("群绑定重复");
             }
-            if g.provider == "wechat" && !g.conversation_id.ends_with("@chatroom") {
-                bail!("微信必须使用精确 @chatroom 群 ID");
+            if g.provider == "wechat" && !valid_wechat_group(&g.conversation_id) {
+                bail!("微信请填写与聊天列表完全一致的群名，或精确的 @chatroom 群 ID");
             }
         }
         for c in &self.courses {
@@ -302,6 +302,22 @@ impl Settings {
         }
         Ok(())
     }
+}
+pub fn valid_wechat_group(id: &str) -> bool {
+    if id.is_empty()
+        || id != id.trim()
+        || id.chars().count() > 80
+        || id.contains(['*', '%', '?', '/', '\\'])
+        || id.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    if let Some(prefix) = id.strip_suffix("@chatroom") {
+        return !prefix.is_empty() && !prefix.chars().any(|c| c.is_whitespace());
+    }
+    id.chars().any(|c| !c.is_whitespace())
+}
+impl Settings {
     pub fn save(&self, paths: &Paths) -> Result<()> {
         self.validate()?;
         let tmp = paths.root.join("settings.pending");

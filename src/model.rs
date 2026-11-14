@@ -205,6 +205,20 @@ impl Event {
             .and_then(|m| m.timestamp(tz).ok())
             .unwrap_or(i64::MAX)
     }
+    /// Incomplete items precede completed ones. Each group orders by deadline, earliest first.
+    pub fn completion_rank(&self) -> (u8, i64, String) {
+        let tz = self.timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
+        let deadline = self
+            .deadline
+            .as_ref()
+            .and_then(|m| m.timestamp(tz).ok())
+            .unwrap_or(i64::MAX);
+        (
+            u8::from(self.status == "completed"),
+            deadline,
+            self.title.clone(),
+        )
+    }
     pub fn deadline_label(&self, zone: Tz) -> String {
         self.deadline
             .as_ref()
