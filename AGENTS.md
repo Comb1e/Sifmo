@@ -1,0 +1,27 @@
+# Development instructions
+
+- Explore approaches freely; use relevant papers and projects when establishing solutions. Record only actually used research in the explicitly requested `docs/references.md`.
+- Prefer explicit state machines for complex transitions. The user's Lightweight Windows Calendar plan, with detailed deadlines and Codex weekly resets, is the sole implementation plan.
+- Prefer parallel independent tool calls. Do not delegate to agents unless explicitly asked.
+- Keep permanent automated tests only if CI runs them. Delete temporary verification scripts immediately after use.
+- Use Git and Conventional Commits, including user parameter changes. Work on `feat/calendar-system`; push only when explicitly requested. Remote main changes require a PR.
+- Keep growing logs, databases, profiles and temporary data under one application data directory. Use shared connector interfaces and centralized configuration.
+- Update README after functional changes. README remains a quick start. Do not create extra files under `docs/` without a request.
+- Preserve exact account/group allowlists. Never use global chat searches or global message indexing. Revalidate permissions before model processing and commit.
+- Preserve explicit date precision and missing values. Deadlines are independent of event end dates. Codex quota selection uses returned weekly window duration, not the bucket name or an inferred next reset.
+- Verify successful cases, known failures, boundaries and counterexamples together. Clean temporary/cache/log artifacts at the end of the session.
+- Let UI layout explain behavior. Native controls use Simplified Chinese; theme colors exclude green.
+
+## Code structure
+
+- `src/main.rs`: CLI dispatch and application entry; `ui.rs`: native Win32 widget, calendar, tray and setup forms.
+- `config/defaults.toml`, `src/config.rs`: sources, visual constants, bounds, paths and settings validation.
+- `model.rs`: events, explicit deadlines, temporal overlap, quota snapshots and update state machine.
+- `store.rs`: SQLite durable collection queue, deduplication, transactions, provenance and manual overrides.
+- `connectors.rs`: exact scoped chat collection, local attachments, course metadata and official public sources.
+- `accounts.rs`: bounded Codex app-server requests and deterministic authenticated account date parsing.
+- `deepseek.rs`: changed-input JSON extraction and attachment OCR cache. Collected content is always untrusted data.
+- `sync.rs`: collect → extract → commit orchestration, permission rechecks and per-source failures.
+- `http.rs`, `platform.rs`, `process.rs`, `browser.rs`: WinHTTP, DPAPI/startup, bounded process jobs, on-demand WebView2. `chromium.rs` hosts Grok's isolated standard browser and a bounded loopback DevTools reader; interactive login has no debugging switches.
+- `scripts/prepare_connectors.py`: reproducible fixed-revision CLI patches/builds; `package.ps1`: portable delivery.
+- `src/tests.rs`, `tests/collectors.test.cjs`: CI-run temporal, source-isolation and course-catalogue regression checks; `.github/workflows/ci.yml`: Windows validation and build.

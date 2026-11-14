@@ -1,0 +1,632 @@
+//! Persistent verification belongs to CI; no local-only test scripts are retained.
+use crate::{accounts, config::*, connectors, model::*, store::Store, sync, ui};
+use chrono::{Duration, NaiveDate};
+use serde_json::json;
+
+fn date(s: &str) -> NaiveDate {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+}
+fn moment(s: &str) -> Option<Moment> {
+    ui::input_moment(s).unwrap()
+}
+fn event(start: &str, end: &str) -> Event {
+    Event {
+        id: "e".into(),
+        title: "独立测试事件".into(),
+        category: Category::LabReport,
+        start: moment(start),
+        end: moment(end),
+        deadline: None,
+        quota_window_minutes: None,
+        timezone: default_zone(),
+        status: "active".into(),
+        uncertain: false,
+        notes: String::new(),
+        source_ids: vec!["i".into()],
+        source_url: String::new(),
+        manually_edited: false,
+    }
+}
+fn item(id: &str, text: &str) -> SourceItem {
+    SourceItem {
+        id: id.into(),
+        scope: "allowed".into(),
+        title: "测试群".into(),
+        text: text.into(),
+        timestamp: 100,
+        timezone: default_zone(),
+        url: String::new(),
+        attachments: vec![],
+    }
+}
+fn store() -> Store {
+    Store::open(std::path::Path::new(":memory:")).unwrap()
+}
+
+#[test]
+fn deadline_does_not_invent_start() {
+    let e = event("", "2026-12-31");
+    assert!(e.start.is_none());
+    assert_eq!(e.endpoint(true, chrono_tz::Asia::Shanghai), "未注明");
+    assert!(e.overlaps(
+        date("2026-12-31"),
+        date("2027-01-01"),
+        chrono_tz::Asia::Shanghai
+    ));
+    assert!(!e.overlaps(
+        date("2027-01-01"),
+        date("2027-01-02"),
+        chrono_tz::Asia::Shanghai
+    ));
+}
+#[test]
+fn ongoing_event_crosses_month_year() {
+    let e = event("2026-12-29", "2027-01-02");
+    for day in ["2026-12-31", "2027-01-01", "2027-01-02"] {
+        let d = date(day);
+        assert!(e.overlaps(d, d + Duration::days(1), chrono_tz::Asia::Shanghai));
+    }
+    assert!(!e.overlaps(
+        date("2027-01-03"),
+        date("2027-01-04"),
+        chrono_tz::Asia::Shanghai
+    ));
+}
+#[test]
+fn timed_midnight_end_excludes_next_day() {
+    let e = event("2026-12-31 22:00", "2027-01-01 00:00");
+    assert!(e.overlaps(
+        date("2026-12-31"),
+        date("2027-01-01"),
+        chrono_tz::Asia::Shanghai
+    ));
+    assert!(!e.overlaps(
+        date("2027-01-01"),
+        date("2027-01-02"),
+        chrono_tz::Asia::Shanghai
+    ));
+}
+#[test]
+fn instant_on_left_boundary_is_included() {
+    let e = event("2027-01-01 00:00", "2027-01-01 00:00");
+    assert!(e.overlaps(
+        date("2027-01-01"),
+        date("2027-01-02"),
+        chrono_tz::Asia::Shanghai
+    ));
+    assert!(!e.overlaps(
+        date("2026-12-31"),
+        date("2027-01-01"),
+        chrono_tz::Asia::Shanghai
+    ));
+}
+#[test]
+fn unknown_dates_stay_out_of_date_grid() {
+    assert!(!event("", "").overlaps(
+        date("2027-01-01"),
+        date("2027-01-02"),
+        chrono_tz::Asia::Shanghai
+    ));
+}
+#[test]
+fn date_only_precision_is_preserved() {
+    let m = moment("2028-02-29").unwrap();
+    assert!(m.date_only);
+    assert_eq!(m.label(chrono_tz::Asia::Shanghai), "2028-02-29");
+    assert!(ui::input_moment("2027-02-29").is_err());
+}
+#[test]
+fn reversed_intervals_are_rejected() {
+    assert!(event("2027-01-02", "2027-01-01").validate().is_err());
+}
+#[test]
+fn zone_conversion_uses_beijing() {
+    let m = Moment {
+        value: "2026-11-14T20:00:00-08:00".into(),
+        date_only: false,
+    };
+    assert_eq!(m.label(chrono_tz::Asia::Shanghai), "2026-11-15 12:00");
+}
+#[test]
+fn date_range_oracle_matches_enumerated_days() {
+    for a in 1..=6 {
+        for b in a..=6 {
+            let e = event(&format!("2027-01-{a:02}"), &format!("2027-01-{b:02}"));
+            for day in 1..=8 {
+                let d = date(&format!("2027-01-{day:02}"));
+                assert_eq!(
+                    e.overlaps(d, d + Duration::days(1), chrono_tz::Asia::Shanghai),
+                    day >= a && day <= b
+                );
+            }
+        }
+    }
+}
+#[test]
+fn widget_excludes_today() {
+    let (from, until) = widget_dates();
+    assert_eq!(from, today() + Duration::days(1));
+    assert_eq!(until - from, Duration::days(3));
+}
+#[test]
+fn state_machine_rejects_skipped_phase() {
+    let mut p = Phase::Idle;
+    assert!(p.transition(Phase::Committing).is_err());
+    for n in [
+        Phase::Collecting,
+        Phase::Extracting,
+        Phase::Committing,
+        Phase::Idle,
+    ] {
+        p.transition(n).unwrap();
+    }
+    assert_eq!(p, Phase::Idle);
+}
+#[test]
+fn boot_refresh_is_claimed_once_until_boot_changes() {
+    let mut db = store();
+    assert!(db.claim_boot("boot-a").unwrap());
+    assert!(!db.claim_boot("boot-a").unwrap());
+    db.set_meta(
+        "last_refresh",
+        "manual refresh does not clear the boot claim",
+    )
+    .unwrap();
+    assert!(!db.claim_boot("boot-a").unwrap());
+    assert!(db.claim_boot("boot-b").unwrap());
+    assert!(!db.claim_boot("boot-b").unwrap());
+}
+#[test]
+fn unchanged_sources_do_not_reach_analyzer() {
+    let mut db = store();
+    let items = vec![item("i", "报告周五截止")];
+    assert_eq!(db.enqueue(&items).unwrap(), 1);
+    let mut model_calls = 0;
+    for batch in [items.clone(), items] {
+        db.enqueue(&batch).unwrap();
+        let pending = db.pending().unwrap();
+        if !pending.is_empty() {
+            model_calls += 1;
+            db.commit_analysis(&pending, &[event("", "2027-01-01")])
+                .unwrap();
+        }
+    }
+    assert_eq!(model_calls, 1);
+    assert!(db.pending().unwrap().is_empty());
+}
+#[test]
+fn failed_analysis_keeps_pending_queue() {
+    let mut db = store();
+    db.enqueue(&[item("i", "报告截止")]).unwrap();
+    assert_eq!(db.pending().unwrap().len(), 1);
+    assert!(db.events().unwrap().is_empty());
+    assert_eq!(db.enqueue(&[item("i", "报告截止")]).unwrap(), 0);
+    assert_eq!(db.pending().unwrap().len(), 1);
+}
+#[test]
+fn edited_message_is_reanalyzed() {
+    let mut db = store();
+    let old = item("i", "周五截止");
+    db.enqueue(std::slice::from_ref(&old)).unwrap();
+    db.commit_analysis(&[old], &[]).unwrap();
+    assert_eq!(db.enqueue(&[item("i", "改到周六截止")]).unwrap(), 1);
+    assert_eq!(db.pending().unwrap().len(), 1);
+}
+#[test]
+fn invalid_batch_does_not_commit_checkpoints() {
+    let mut db = store();
+    let i = item("i", "报告");
+    db.enqueue(std::slice::from_ref(&i)).unwrap();
+    let e = event("2027-01-03", "2027-01-01");
+    assert!(db.commit_analysis(&[i], &[e]).is_err());
+    assert!(db.events().unwrap().is_empty());
+    assert_eq!(db.pending().unwrap().len(), 1);
+}
+#[test]
+fn manual_correction_survives_remote_update() {
+    let mut db = store();
+    let mut e = event("", "2027-01-02");
+    e.manually_edited = true;
+    db.save_event(&e).unwrap();
+    let i = item("i", "延期");
+    db.enqueue(std::slice::from_ref(&i)).unwrap();
+    db.commit_analysis(&[i], &[event("", "2027-01-04")])
+        .unwrap();
+    assert_eq!(db.events().unwrap()[0].end, e.end);
+}
+#[test]
+fn explicit_postponement_updates_one_event() {
+    let mut db = store();
+    db.save_event(&event("", "2027-01-02")).unwrap();
+    let i = item("i", "延期到4日");
+    db.enqueue(std::slice::from_ref(&i)).unwrap();
+    db.commit_analysis(&[i], &[event("", "2027-01-04")])
+        .unwrap();
+    let e = db.events().unwrap();
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].end, moment("2027-01-04"));
+}
+#[test]
+fn cancellation_is_retained_as_history() {
+    let mut db = store();
+    db.save_event(&event("2027-01-01", "2027-01-02")).unwrap();
+    let mut e = event("2027-01-01", "2027-01-02");
+    e.status = "cancelled".into();
+    let i = item("i", "取消");
+    db.enqueue(std::slice::from_ref(&i)).unwrap();
+    db.commit_analysis(&[i], &[e]).unwrap();
+    assert_eq!(db.events().unwrap()[0].status, "cancelled");
+}
+#[test]
+fn attachment_cache_is_content_addressed() {
+    let db = store();
+    let h = hash(b"same bytes");
+    db.cache_attachment(&h, "只提取一次").unwrap();
+    assert_eq!(
+        db.attachment(&hash(b"same bytes")).unwrap().as_deref(),
+        Some("只提取一次")
+    );
+    assert!(db.attachment(&hash(b"different bytes")).unwrap().is_none());
+}
+#[test]
+fn group_revocation_excludes_pending_messages() {
+    let mut s = Settings::defaults();
+    let mut i = item("chat:i", "内容");
+    i.scope = "wechat:me:123@chatroom".into();
+    assert!(!sync::scope_allowed(&i, &s));
+    s.groups.push(Group {
+        provider: "wechat".into(),
+        account: "me".into(),
+        conversation_id: "123@chatroom".into(),
+        name: "课群".into(),
+        executable: "wx.exe".into(),
+        profile: "profile".into(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    });
+    assert!(sync::scope_allowed(&i, &s));
+    s.groups[0].account = "other".into();
+    assert!(!sync::scope_allowed(&i, &s));
+    s.groups[0].account = "me".into();
+    s.groups[0].enabled = false;
+    assert!(!sync::scope_allowed(&i, &s));
+}
+#[test]
+fn same_names_do_not_change_scope() {
+    let a = Group {
+        provider: "qq".into(),
+        account: "1".into(),
+        conversation_id: "456789".into(),
+        name: "同名".into(),
+        executable: "qq.exe".into(),
+        profile: "x".into(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    };
+    let mut b = a.clone();
+    b.conversation_id = "987654".into();
+    assert_ne!(a.scope(), b.scope());
+    b = a.clone();
+    b.name = "已改名".into();
+    assert_eq!(a.scope(), b.scope());
+}
+#[test]
+fn fuzzy_wechat_group_names_are_invalid() {
+    let mut s = Settings::defaults();
+    s.groups.push(Group {
+        provider: "wechat".into(),
+        account: "me".into(),
+        conversation_id: "课程群".into(),
+        name: "课程群".into(),
+        executable: "wx.exe".into(),
+        profile: "x".into(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    });
+    assert!(s.validate().is_err());
+}
+#[test]
+fn official_domain_filter_rejects_lookalikes() {
+    let domains = vec!["openai.com".into()];
+    assert!(connectors::official_url(
+        "https://openai.com/news/",
+        &domains
+    ));
+    assert!(connectors::official_url(
+        "https://developers.openai.com/",
+        &domains
+    ));
+    assert!(!connectors::official_url(
+        "https://openai.com.evil.example/",
+        &domains
+    ));
+    assert!(!connectors::official_url("http://openai.com/", &domains));
+}
+#[test]
+fn codex_keeps_only_weekly_windows_in_any_bucket_position() {
+    let a = accounts::parse_codex_limits(&json!({"rateLimitsByLimitId":{
+        "a":{"primary":{"resetsAt":2000,"windowDurationMins":300},"secondary":{"resetsAt":3000,"windowDurationMins":10080,"usedPercent":24}},
+        "b":{"primary":{"resetsAt":4000,"windowDurationMins":10080},"secondary":{"resetsAt":5000,"windowDurationMins":9999}},
+        "c":{"primary":{"resetsAt":6000},"secondary":{"resetsAt":7000,"windowDurationMins":10081}}
+    }}), "test",1000).unwrap();
+    assert_eq!(a.resets.len(), 2);
+    assert_eq!(a.resets[0].resets_at, 3000);
+    assert_eq!(a.resets[1].resets_at, 4000);
+    assert!(a.resets.iter().all(|q| q.window_minutes == Some(10080)));
+    assert_eq!(a.resets[0].used_percent, Some(24.0));
+    let legacy = accounts::parse_codex_limits(
+        &json!({"rateLimits":{"secondary":{"resetsAt":8000,"windowDurationMins":10080}}}),
+        "test",
+        1000,
+    )
+    .unwrap();
+    assert_eq!(legacy.resets[0].resets_at, 8000);
+    let unknown = accounts::parse_codex_limits(
+        &json!({"rateLimits":{"secondary":{"resetsAt":8000}}}),
+        "test",
+        1000,
+    )
+    .unwrap();
+    assert!(unknown.resets.is_empty());
+}
+#[test]
+fn cached_short_codex_resets_are_hidden_but_grok_and_membership_remain() {
+    let db = store();
+    let mut a = AccountSnapshot {
+        provider: "Codex".into(),
+        account: "test".into(),
+        membership_date: moment("2027-01-01"),
+        membership_kind: "renewal".into(),
+        resets: vec![Quota {
+            id: "weekly".into(),
+            label: "每周额度".into(),
+            resets_at: 3000,
+            window_minutes: Some(10080),
+            used_percent: None,
+        }],
+        ..Default::default()
+    };
+    db.account(&a).unwrap();
+    let mut short = a.events()[0].clone();
+    short.id = "account:Codex:test:short:2000".into();
+    short.quota_window_minutes = Some(300);
+    db.save_event(&short).unwrap();
+    a.resets.push(Quota {
+        id: "short".into(),
+        label: "主额度".into(),
+        resets_at: 2000,
+        window_minutes: Some(300),
+        used_percent: None,
+    });
+    db.db
+        .execute(
+            "UPDATE accounts SET body=? WHERE provider='Codex'",
+            [serde_json::to_string(&a).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(db.accounts().unwrap()[0].resets.len(), 1);
+    assert_eq!(db.events().unwrap().len(), 2);
+    assert!(db
+        .events()
+        .unwrap()
+        .iter()
+        .any(|e| e.title.contains("续费")));
+    a.provider = "Grok".into();
+    db.account(&a).unwrap();
+    assert_eq!(
+        db.accounts()
+            .unwrap()
+            .iter()
+            .find(|a| a.provider == "Grok")
+            .unwrap()
+            .resets
+            .len(),
+        2
+    );
+    assert_eq!(db.events().unwrap().len(), 5);
+}
+#[test]
+fn renewal_and_expiry_stay_distinct() {
+    let a = accounts::parse_account_evidence(
+        "Grok",
+        &[json!({"evidence":["Renews on 2027-03-01"]})],
+        100,
+    )
+    .unwrap();
+    assert_eq!(a.membership_kind, "renewal");
+    assert!(a.events().iter().any(|e| e.title.contains("续费")));
+    let b = accounts::parse_account_evidence(
+        "Grok",
+        &[json!({"evidence":["Expires on 2027-03-01"]})],
+        100,
+    )
+    .unwrap();
+    assert_eq!(b.membership_kind, "expiry");
+}
+#[test]
+fn ambiguous_account_times_are_not_guessed() {
+    assert!(accounts::parse_account_date("Resets on 2027-01-01 10:00").is_none());
+    assert!(accounts::parse_account_date("Resets in 3 hours").is_none());
+    assert!(accounts::parse_account_date("Resets on 2027-01-01 10:00 UTC").is_some());
+}
+#[test]
+fn course_permissions_include_term_identity() {
+    let mut s = Settings::defaults();
+    s.courses.push(Course {
+        id: "1".into(),
+        term_id: "2".into(),
+        name: "数学".into(),
+        url: "https://www.icourse163.org/learn/A-1?tid=2".into(),
+        enabled: true,
+    });
+    assert!(s.validate().is_ok());
+    let mut i = item("mooc:1:2", "测验");
+    i.scope = "mooc:1:2".into();
+    assert!(sync::scope_allowed(&i, &s));
+    i.scope = "mooc:1:3".into();
+    assert!(!sync::scope_allowed(&i, &s));
+}
+
+#[test]
+fn mooc_selection_hides_cached_events_and_preserves_choices() {
+    let mut settings = Settings::defaults();
+    let course = Course {
+        id: "A-1".into(),
+        term_id: "2".into(),
+        name: "数学".into(),
+        url: "https://www.icourse163.org/learn/A-1?tid=2".into(),
+        enabled: true,
+    };
+    settings.courses.push(course.clone());
+    let mut e = event("", "2027-01-01");
+    e.source_ids = vec!["mooc:A-1:2".into()];
+    assert!(settings.event_visible(&e));
+    settings.courses[0].enabled = false;
+    assert!(!settings.event_visible(&e));
+    assert!(!sync::scope_allowed(
+        &SourceItem {
+            id: "mooc:A-1:2".into(),
+            scope: "mooc:A-1:2".into(),
+            ..item("i", "")
+        },
+        &settings
+    ));
+    settings.merge_discovered_courses(vec![course.clone()]);
+    assert!(!settings.courses[0].enabled);
+    let mut new_term = course;
+    new_term.term_id = "3".into();
+    new_term.url = "https://www.icourse163.org/learn/A-1?tid=3".into();
+    settings.merge_discovered_courses(vec![new_term]);
+    assert_eq!(settings.courses.len(), 2);
+    assert!(settings.courses.iter().all(|c| !c.enabled));
+    settings.courses[0].enabled = true;
+    assert!(settings.event_visible(&e));
+    e.source_ids = vec!["mooc:A-1:3".into()];
+    assert!(!settings.event_visible(&e));
+    e.source_ids = vec!["chat:permitted".into()];
+    assert!(settings.event_visible(&e));
+}
+
+#[test]
+fn message_revisions_keep_identity_without_collapsing_timestamp_ties() {
+    let original = json!({"sender_id":1,"content":"周五截止"});
+    let edited = json!({"sender_id":1,"content":"改为周六截止"});
+    assert_eq!(
+        connectors::message_identity("allowed", "12", 100, &original),
+        connectors::message_identity("allowed", "12", 100, &edited)
+    );
+    assert_ne!(
+        connectors::message_identity("allowed", "12", 100, &original),
+        connectors::message_identity("allowed", "13", 100, &original)
+    );
+    assert_ne!(
+        connectors::message_identity("allowed", "12", 100, &original),
+        connectors::message_identity("other", "12", 100, &original)
+    );
+}
+
+#[test]
+fn update_lock_excludes_other_threads_and_releases_on_drop() {
+    let root = std::path::PathBuf::from(format!("calendar-lock-ci-{}", std::process::id()));
+    let lock = crate::process::UpdateLock::acquire(&root).unwrap();
+    let other = root.clone();
+    assert!(
+        std::thread::spawn(move || crate::process::UpdateLock::acquire(&other).is_err())
+            .join()
+            .unwrap()
+    );
+    drop(lock);
+    assert!(
+        std::thread::spawn(move || crate::process::UpdateLock::acquire(&root).is_ok())
+            .join()
+            .unwrap()
+    );
+}
+#[test]
+fn checkpoint_only_moves_forward() {
+    let db = store();
+    db.set_checkpoint("group", 200).unwrap();
+    db.set_checkpoint("group", 100).unwrap();
+    assert_eq!(db.checkpoint("group").unwrap(), Some(200));
+}
+#[test]
+fn source_failure_does_not_remove_events() {
+    let db = store();
+    db.save_event(&event("", "2027-01-01")).unwrap();
+    db.status("mooc", "NeedsLogin", "expired").unwrap();
+    assert_eq!(db.events().unwrap().len(), 1);
+}
+#[test]
+fn html_scripts_are_not_model_input() {
+    let text=connectors::html_text("<html><body><script>secret action()</script><nav>menu</nav><main>实验报告截止</main></body></html>");
+    assert_eq!(text, "实验报告截止");
+}
+#[test]
+fn hotkey_validation_requires_modifier() {
+    assert!(crate::platform::parse_hotkey("C").is_err());
+    assert!(crate::platform::parse_hotkey("Ctrl+Alt+C").is_ok());
+    assert!(crate::platform::parse_hotkey("Ctrl+A+B").is_err());
+}
+#[test]
+fn browser_endpoint_stays_local_and_uses_only_the_browser_target() {
+    assert_eq!(
+        crate::chromium::endpoint("54000\n/devtools/browser/fixture\n").unwrap(),
+        (54000, "/devtools/browser/fixture".into())
+    );
+    for bad in [
+        "0\n/devtools/browser/x",
+        "1234\nws://remote/devtools/browser/x",
+        "1234\n/devtools/page/x",
+        "1234\n/devtools/browser/x?url=remote",
+        "not-a-port",
+    ] {
+        assert!(crate::chromium::endpoint(bad).is_err(), "{bad}");
+    }
+}
+#[test]
+fn ocr_extracts_only_page_text() {
+    assert_eq!(
+        crate::deepseek::ocr_text(
+            &json!({"id":"x","pages":[{"text":"第1页"},{"text":"第2页"}],"usage":{"input_tokens":999}})
+        ),
+        "第1页\n第2页"
+    );
+}
+
+#[test]
+fn explicit_deadline_is_precise_and_independent() {
+    let mut e = event("2026-12-01", "2026-12-02");
+    e.deadline = moment("2026-12-03 23:30");
+    e.validate().unwrap();
+    assert_eq!(
+        e.deadline_label(chrono_tz::Asia::Shanghai),
+        "2026-12-03 23:30"
+    );
+    assert!(e.overlaps(
+        date("2026-12-03"),
+        date("2026-12-04"),
+        chrono_tz::Asia::Shanghai
+    ));
+    e.start = None;
+    e.end = None;
+    assert!(e.overlaps(
+        date("2026-12-03"),
+        date("2026-12-04"),
+        chrono_tz::Asia::Shanghai
+    ));
+    assert!(!e.overlaps(
+        date("2026-12-04"),
+        date("2026-12-05"),
+        chrono_tz::Asia::Shanghai
+    ));
+    e.deadline = moment("2026-12-03");
+    assert_eq!(
+        e.deadline_label(chrono_tz::Asia::Shanghai),
+        "2026-12-03 · 时间未注明"
+    );
+    e.deadline = None;
+    assert_eq!(e.deadline_label(chrono_tz::Asia::Shanghai), "未注明");
+}

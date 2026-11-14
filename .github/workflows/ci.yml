@@ -1,0 +1,22 @@
+name: Windows checks
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: node --test tests/collectors.test.cjs
+      - run: cargo build --release --locked
+      - run: python scripts/prepare_connectors.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calendar-windows
+          path: |
+            target/release/calendar.exe
+            dist/connectors/

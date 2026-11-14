@@ -1,0 +1,197 @@
+"""Build audited, pinned CLI adapters. Python is a build tool, never an app runtime."""
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BUILD = ROOT / ".build" / "connectors"
+OUT = ROOT / "dist" / "connectors"
+LOCK = json.loads((ROOT / "config" / "connectors.lock.json").read_text())
+
+
+def run(args, cwd=None):
+    subprocess.run(args, cwd=cwd, check=True)
+
+
+def replace(path, old, new):
+    text = path.read_text(encoding="utf-8")
+    if old not in text:
+        raise RuntimeError(f"Pinned patch no longer matches: {path.name}: {old[:60]}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def prepare(provider):
+    spec = LOCK[provider]
+    dest = BUILD / provider
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not (dest / ".git").exists():
+        run(["git", "clone", "--filter=blob:none", "--no-checkout", spec["repository"], str(dest)])
+    run(["git", "checkout", "--force", spec["revision"]], dest)
+    # Restore exactly the pinned files on repeated builds; do not touch untracked/user paths.
+    run(["git", "restore", "--source=" + spec["revision"], "--worktree", "."], dest)
+    main = dest / "src" / "main.rs"
+    gate = r'''
+    if std::env::args().any(|arg| arg == "--calendar-contract") {
+        println!("{}", r#"CONTRACT"#); return;
+    }
+    if let Some(expected) = std::env::var("CALENDAR_GROUP_ID").ok().filter(|_| std::env::var("WX_DAEMON_MODE").is_err()) {
+        let args: Vec<String> = std::env::args().collect();
+        let wanted = if "PROVIDER" == "qq" { format!("group:{}", expected) } else { expected.clone() };
+        let extract_ok = if "PROVIDER" == "wechat" && args.get(1).map(String::as_str) == Some("extract") {
+            args.get(2).and_then(|s| crate::attachment::AttachmentId::decode(s).ok()).is_some_and(|id| id.chat == expected)
+        } else { false };
+        if !extract_ok && (!["history", "attachments"].contains(&args.get(1).map(String::as_str).unwrap_or("")) || args.get(2) != Some(&wanted)) {
+            eprintln!("Calendar scope denied: exact history query required"); std::process::exit(4);
+        }
+    }
+'''.replace("CONTRACT", json.dumps({"provider": provider, "revision": spec["revision"], "scoped": True})).replace("PROVIDER", provider)
+    if provider == "qq":
+        # The QQ crate has no WeChat AttachmentId type: eliminate that branch before compiling.
+        start = gate.index("        let extract_ok =")
+        end = gate.index("        if !extract_ok", start)
+        gate = gate[:start] + "        let extract_ok = false;\n" + gate[end:]
+    replace(main, "fn main() {", "fn main() {\n" + gate)
+    if provider == "wechat":
+        config = dest / "src" / "config.rs"
+        replace(config, "pub fn cli_dir() -> PathBuf {", "pub fn cli_dir() -> PathBuf {\n    if let Ok(root) = std::env::var(\"CALENDAR_CONNECTOR_HOME\") { return PathBuf::from(root); }")
+        replace(config, "fn find_config_file() -> Result<PathBuf> {", "fn find_config_file() -> Result<PathBuf> {\n    if let Ok(root) = std::env::var(\"CALENDAR_CONNECTOR_HOME\") { return Ok(PathBuf::from(root).join(\"config.json\")); }")
+        replace(config, "    Ok(Config {", '''    if let Ok(account) = std::env::var("CALENDAR_ACCOUNT") {
+        if !db_dir.components().any(|p| p.as_os_str().to_string_lossy() == account) {
+            anyhow::bail!("Calendar account binding does not match db_dir");
+        }
+    }
+    Ok(Config {''')
+        query = dest / "src" / "daemon" / "query.rs"
+        replace(query, "fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {", '''fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {
+    if std::env::var("CALENDAR_CONNECTOR_HOME").is_ok() {
+        return std::env::var("CALENDAR_GROUP_ID").ok().filter(|expected| expected == chat_name && expected.ends_with("@chatroom"));
+    }''')
+        # Numeric timestamps eliminate host-timezone ambiguity, and stable tie breaks protect paging.
+        history = dest / "src" / "cli" / "history.rs"
+        replace(history, "pub fn parse_time(s: &str) -> Result<i64> {", "pub fn parse_time(s: &str) -> Result<i64> {\n    if let Ok(t) = s.parse::<i64>() { return Ok(t); }")
+        text = query.read_text(encoding="utf-8")
+        text = text.replace("ORDER BY create_time DESC", "ORDER BY create_time DESC, local_id DESC")
+        text = text.replace("all_rows.sort_by_key(|r| std::cmp::Reverse(r.6));", "all_rows.sort_by_key(|r| std::cmp::Reverse((r.6, r.0, r.7)));")
+        text = text.replace('all_msgs.sort_by_key(|m| std::cmp::Reverse(m["timestamp"].as_i64().unwrap_or(0)));', 'all_msgs.sort_by_key(|m| std::cmp::Reverse((m["timestamp"].as_i64().unwrap_or(0), m["local_id"].as_i64().unwrap_or(0))));')
+        query.write_text(text, encoding="utf-8")
+        init = dest / "src" / "cli" / "init.rs"
+        replace(init, "let db_dir = config::auto_detect_db_dir()", "let db_dir = config::auto_detect_db_dir()")
+        replace(config, "pub fn auto_detect_db_dir() -> Option<PathBuf> {", '''pub fn auto_detect_db_dir() -> Option<PathBuf> {
+    if let Ok(account) = std::env::var("CALENDAR_ACCOUNT") {
+        // Select only the configured account; do not silently choose whichever account is newest.
+        let home = dirs::document_dir()?;
+        let roots = [home.join("xwechat_files"), home.join("WeChat Files")];
+        for root in roots { let path = root.join(&account).join("db_storage"); if path.is_dir() { return Some(path); } }
+        if let Ok(cfg) = load_config() { if cfg.db_dir.is_dir() { return Some(cfg.db_dir); } }
+        return None;
+    }''')
+        # Protect the local decryption-key file at rest; decrypt only in the bounded helper.
+        cargo = dest / "Cargo.toml"
+        replace(cargo, '    "Win32_UI_Shell",', '    "Win32_UI_Shell",\n    "Win32_Security_Cryptography",')
+        replace(init, "std::fs::write(&keys_file_path, serde_json::to_string_pretty(&keys_json)?)", "config::calendar_write_keys(&keys_file_path, &serde_json::to_string_pretty(&keys_json)?)")
+        daemon = dest / "src" / "daemon" / "mod.rs"
+        replace(daemon, "tokio::fs::read_to_string(&cfg.keys_file)\n        .await", "config::calendar_read_keys(&cfg.keys_file)")
+        with config.open("a", encoding="utf-8") as file:
+            file.write(r'''
+#[cfg(windows)]
+pub fn calendar_write_keys(path: &Path, text: &str) -> Result<()> {
+    use windows::{core::PCWSTR, Win32::{Security::Cryptography::*, Foundation::*}};
+    if std::env::var("CALENDAR_CONNECTOR_HOME").is_err() { std::fs::write(path,text)?; return Ok(()); }
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB { cbData:text.len() as u32, pbData:text.as_ptr() as *mut _ };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)?;
+        let mut bytes = b"CalendarDPAPI1".to_vec();
+        bytes.extend_from_slice(std::slice::from_raw_parts(output.pbData,output.cbData as usize));
+        let _ = LocalFree(HLOCAL(output.pbData as *mut _));
+        std::fs::write(path,bytes)?;
+    }
+    Ok(())
+}
+#[cfg(windows)]
+pub fn calendar_read_keys(path: &Path) -> Result<String> {
+    use windows::Win32::{Security::Cryptography::*, Foundation::*};
+    let bytes = std::fs::read(path)?;
+    if !bytes.starts_with(b"CalendarDPAPI1") {
+        let text = String::from_utf8(bytes)?;
+        calendar_write_keys(path,&text)?;
+        return Ok(text);
+    }
+    unsafe {
+        let data = &bytes[b"CalendarDPAPI1".len()..];
+        let input = CRYPT_INTEGER_BLOB { cbData:data.len() as u32, pbData:data.as_ptr() as *mut _ };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        CryptUnprotectData(&input,None,None,None,None,CRYPTPROTECT_UI_FORBIDDEN,&mut output)?;
+        let text = String::from_utf8(std::slice::from_raw_parts(output.pbData,output.cbData as usize).to_vec());
+        std::ptr::write_bytes(output.pbData,0,output.cbData as usize);
+        let _ = LocalFree(HLOCAL(output.pbData as *mut _));
+        Ok(text?)
+    }
+}
+''')
+        for relative in ["src/daemon/server.rs", "src/cli/transport.rs"]:
+            file = dest / relative
+            text = file.read_text(encoding="utf-8")
+            text = text.replace('"wx-cli-daemon".to_ns_name::<GenericNamespaced>()?', 'crate::config::calendar_pipe_name().to_ns_name::<GenericNamespaced>()?')
+            file.write_text(text, encoding="utf-8")
+        with config.open("a", encoding="utf-8") as file:
+            file.write('''\n#[cfg(windows)]
+pub fn calendar_pipe_name() -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    cli_dir().to_string_lossy().to_lowercase().hash(&mut hash);
+    format!("calendar-wx-{:x}", hash.finish())
+}\n''')
+    else:
+        config = dest / "src" / "config.rs"
+        replace(config, "pub fn config_dir() -> Result<PathBuf> {", "pub fn config_dir() -> Result<PathBuf> {\n    if let Ok(root) = std::env::var(\"CALENDAR_CONNECTOR_HOME\") { let root=PathBuf::from(root); std::fs::create_dir_all(&root)?; return Ok(root); }")
+        db = dest / "src" / "db.rs"
+        replace(db, "pub fn decrypted_db_path(raw_db: &Path) -> PathBuf {", '''pub fn decrypted_db_path(raw_db: &Path) -> PathBuf {
+    if let Ok(root) = std::env::var("CALENDAR_CONNECTOR_HOME") {
+        return PathBuf::from(root).join("decrypted").join("nt_msg_decrypted.db");
+    }''')
+        replace(db, "pub fn detect_db_path() -> Result<PathBuf> {", '''pub fn detect_db_path() -> Result<PathBuf> {
+    if let Ok(account) = std::env::var("CALENDAR_ACCOUNT") {
+        let cfg = crate::config::get_config()?;
+        let path = cfg.db_path.as_ref().ok_or_else(|| anyhow::anyhow!("Calendar account needs initialization"))?;
+        if !path.components().any(|p| p.as_os_str().to_string_lossy() == account) {
+            anyhow::bail!("Calendar account binding does not match configured database");
+        }
+        let decrypted = decrypted_db_path(path);
+        if decrypted.exists() && decrypted_copy_is_current(path, &decrypted) { return Ok(decrypted); }
+        return Ok(path.clone());
+    }''')
+        text = db.read_text(encoding="utf-8").replace("ORDER BY {TIMESTAMP} DESC", "ORDER BY {TIMESTAMP} DESC, {MSG_ID} DESC")
+        # QQ's column constants differ across versions. Pin the verified id constant.
+        db.write_text(text, encoding="utf-8")
+        # Calendar never indexes all conversations. Eliminate DuckDB and its DLL entirely.
+        cargo = dest / "Cargo.toml"
+        text = cargo.read_text(encoding="utf-8")
+        text = "\n".join(line for line in text.splitlines() if not line.startswith("duckdb =")) + "\n"
+        cargo.write_text(text, encoding="utf-8")
+        (dest / "src" / "db_index.rs").write_text('''use anyhow::{bail, Result};
+use serde::Serialize;
+use std::path::PathBuf;
+#[derive(Serialize)]
+pub struct SearchResult { pub chat_name:String, pub chat_id:String, pub sender_name:String, pub content:String, pub time_str:String }
+pub fn search(_keyword:&str,_chat:Option<&str>,_limit:usize)->Result<Vec<SearchResult>> {bail!("Calendar disables global indexing")}
+pub fn import_all(_path:&PathBuf,_cache:&crate::cache::ContactCache)->Result<usize> {bail!("Calendar disables global indexing")}
+pub fn get_path()->Result<PathBuf> {bail!("Calendar disables global indexing")}
+''', encoding="utf-8")
+    if "--prepare-only" not in sys.argv:
+        run(["cargo", "build", "--release"], dest)
+        OUT.mkdir(parents=True, exist_ok=True)
+        binary = dest / "target" / "release" / spec["binary"]
+        output = OUT / spec["binary"]
+        output.write_bytes(binary.read_bytes())
+        manifest = dict(spec, provider=provider, sha256=hashlib.sha256(output.read_bytes()).hexdigest())
+        output.with_suffix(".manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        (OUT / (provider + "-LICENSE.txt")).write_bytes((dest / "LICENSE").read_bytes())
+
+
+if __name__ == "__main__":
+    providers = [p for p in sys.argv[1:] if p in LOCK] or list(LOCK)
+    for provider in providers:
+        prepare(provider)

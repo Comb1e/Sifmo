@@ -1,0 +1,192 @@
+use crate::model::*;
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+pub struct Store {
+    pub db: Connection,
+}
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,scope TEXT NOT NULL,hash TEXT NOT NULL,body TEXT NOT NULL,analyzed INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,body TEXT NOT NULL,manual INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS source_status(scope TEXT PRIMARY KEY,state TEXT NOT NULL,message TEXT NOT NULL,updated INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS checkpoints(scope TEXT PRIMARY KEY,stamp INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS accounts(provider TEXT PRIMARY KEY,body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS attachment_cache(hash TEXT PRIMARY KEY,text TEXT NOT NULL);
+            PRAGMA user_version=1;")?;
+        Ok(Self { db })
+    }
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO meta VALUES(?,?)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+    pub fn claim_boot(&mut self, boot: &str) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key='processed_boot'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if previous.as_deref() == Some(boot) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES('processed_boot',?)",
+            [boot],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+    pub fn enqueue(&mut self, items: &[SourceItem]) -> Result<usize> {
+        let tx = self.db.transaction()?;
+        let mut changed = 0;
+        for item in items {
+            let hash = item.fingerprint();
+            changed+=tx.execute("INSERT INTO items(id,scope,hash,body,analyzed) VALUES(?,?,?,?,0)
+                ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,body=excluded.body,analyzed=0 WHERE items.hash<>excluded.hash",
+                params![item.id,item.scope,hash,serde_json::to_string(item)?])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+    pub fn pending(&self) -> Result<Vec<SourceItem>> {
+        let mut q = self
+            .db
+            .prepare("SELECT body FROM items WHERE analyzed=0 ORDER BY rowid")?;
+        let bodies = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        bodies
+            .into_iter()
+            .map(|b| Ok(serde_json::from_str(&b)?))
+            .collect()
+    }
+    pub fn events(&self) -> Result<Vec<Event>> {
+        let mut q = self.db.prepare("SELECT body FROM events")?;
+        let bodies = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut events: Vec<Event> = bodies
+            .into_iter()
+            .map(|b| serde_json::from_str(&b))
+            .collect::<std::result::Result<_, _>>()?;
+        events.retain(|e| {
+            !e.id.starts_with("account:Codex:")
+                || e.quota_window_minutes == Some(crate::config::CODEX_WEEKLY_WINDOW_MINUTES)
+        });
+        events.sort_by_key(Event::sort_time);
+        Ok(events)
+    }
+    pub fn save_event(&self, event: &Event) -> Result<()> {
+        event.validate()?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO events VALUES(?,?,?)",
+            params![
+                event.id,
+                serde_json::to_string(event)?,
+                event.manually_edited
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn commit_analysis(&mut self, items: &[SourceItem], events: &[Event]) -> Result<()> {
+        for e in events {
+            e.validate()?;
+        }
+        let tx = self.db.transaction()?;
+        for e in events {
+            tx.execute("INSERT INTO events VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE events.manual=0",params![e.id,serde_json::to_string(e)?])?;
+        }
+        for i in items {
+            tx.execute(
+                "UPDATE items SET analyzed=1 WHERE id=? AND hash=?",
+                params![i.id, i.fingerprint()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn checkpoint(&self, scope: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT stamp FROM checkpoints WHERE scope=?",
+                [scope],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn set_checkpoint(&self, scope: &str, stamp: i64) -> Result<()> {
+        self.db.execute("INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET stamp=MAX(stamp,excluded.stamp)",params![scope,stamp])?;
+        Ok(())
+    }
+    pub fn status(&self, scope: &str, state: &str, message: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO source_status VALUES(?,?,?,?)",
+            params![scope, state, message, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+    pub fn statuses(&self) -> Result<Vec<(String, String, String)>> {
+        let mut q = self
+            .db
+            .prepare("SELECT scope,state,message FROM source_status ORDER BY scope")?;
+        let rows = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+    pub fn account(&self, a: &AccountSnapshot) -> Result<()> {
+        let mut a = a.clone();
+        a.apply_reset_preference();
+        self.db.execute(
+            "INSERT OR REPLACE INTO accounts VALUES(?,?)",
+            params![a.provider, serde_json::to_string(&a)?],
+        )?;
+        for e in a.events() {
+            self.save_event(&e)?;
+        }
+        Ok(())
+    }
+    pub fn accounts(&self) -> Result<Vec<AccountSnapshot>> {
+        let mut q = self
+            .db
+            .prepare("SELECT body FROM accounts ORDER BY provider")?;
+        let bodies = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        bodies
+            .into_iter()
+            .map(|b| {
+                let mut account: AccountSnapshot = serde_json::from_str(&b)?;
+                account.apply_reset_preference();
+                Ok(account)
+            })
+            .collect()
+    }
+    pub fn attachment(&self, h: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT text FROM attachment_cache WHERE hash=?", [h], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+    pub fn cache_attachment(&self, h: &str, text: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO attachment_cache VALUES(?,?)",
+            params![h, text],
+        )?;
+        Ok(())
+    }
+}

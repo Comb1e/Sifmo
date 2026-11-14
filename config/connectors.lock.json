@@ -1,0 +1,4 @@
+{
+  "qq": {"repository":"https://github.com/2233admin/qqcli-rs", "revision":"abf7816b2d11ea4b1a025a0b6c32cb4b3ad5439a", "binary":"qq.exe"},
+  "wechat": {"repository":"https://github.com/erbanku/weixin-cli", "revision":"08af894594b4afd468e23e17dbd783f15403f13b", "binary":"wx.exe"}
+}

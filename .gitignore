@@ -1,0 +1,9 @@
+/target/
+/dist/
+/.build/
+*.pdb
+*.log
+*.db
+*.sqlite*
+*.protected
+/test-results/

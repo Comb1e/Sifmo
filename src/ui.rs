@@ -1,0 +1,3010 @@
+use crate::{
+    config::*,
+    model::*,
+    platform::{self, wide},
+    store::Store,
+};
+use anyhow::{bail, Context, Result};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
+use std::{collections::HashMap, path::PathBuf};
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{LibraryLoader::*, Threading::*},
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+const FINISHED: u32 = WM_APP + 1;
+const TRAY: u32 = WM_APP + 2;
+const SHOW: u32 = 101;
+const MONTH: u32 = 102;
+const REFRESH: u32 = 103;
+const SETTINGS: u32 = 104;
+const QUIT: u32 = 105;
+const GENERAL: u32 = 201;
+const ADD_GROUP: u32 = 202;
+const ADD_COURSE: u32 = 203;
+const EDIT_SOURCE: u32 = 204;
+const TOGGLE_SOURCE: u32 = 205;
+const LOGIN_MOOC: u32 = 206;
+const LOGIN_GROK: u32 = 207;
+const ACCOUNT_CODEX: u32 = 208;
+const ACCOUNT_GROK: u32 = 209;
+const VALIDATE_CLI: u32 = 210;
+const INITIALIZE_CLI: u32 = 211;
+const DATA_DIR: u32 = 212;
+const BILLING: u32 = 213;
+const COURSE_PICKER: u32 = 214;
+const DISCOVER_COURSES: u32 = 215;
+const SAVE_COURSES: u32 = 216;
+const REFRESH_CODEX: u32 = 217;
+const VERIFY_API: u32 = 218;
+const REFRESH_GROK: u32 = 219;
+const SOURCE_SECTION: u32 = 230;
+const SOURCE_DONE: u32 = WM_APP + 3;
+const SAVE: u32 = 301;
+const CANCEL: u32 = 302;
+const NEW_EVENT: u32 = 401;
+const REVIEW: u32 = 402;
+const BACK: u32 = 501;
+const NEXT: u32 = 502;
+const TODAY: u32 = 503;
+
+fn source_work_scope(kind: u32) -> &'static str {
+    match kind {
+        DISCOVER_COURSES | LOGIN_MOOC => "MOOC",
+        LOGIN_GROK | REFRESH_GROK => "Grok",
+        VERIFY_API => "DeepSeek",
+        _ => "Codex",
+    }
+}
+
+#[derive(Clone)]
+enum Action {
+    Command(u32),
+    Day(NaiveDate),
+    Edit(String),
+}
+#[derive(Clone)]
+struct Hit {
+    rect: RECT,
+    action: Action,
+}
+#[derive(Clone)]
+enum FormAction {
+    General,
+    Group(Option<usize>),
+    Course(Option<usize>),
+    Account(String),
+    Event(Option<String>),
+}
+struct Field {
+    label: String,
+    value: String,
+    secret: bool,
+    multi: bool,
+    choices: Vec<(String, String)>,
+}
+impl Field {
+    fn new(label: &str, value: impl ToString) -> Self {
+        Self {
+            label: label.into(),
+            value: value.to_string(),
+            secret: false,
+            multi: false,
+            choices: vec![],
+        }
+    }
+    fn choice(label: &str, value: impl ToString, options: &[(&str, &str)]) -> Self {
+        let mut f = Self::new(label, value);
+        f.choices = options
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        f
+    }
+}
+struct Form {
+    action: FormAction,
+    controls: Vec<HWND>,
+    choices: Vec<Vec<(String, String)>>,
+}
+struct App {
+    paths: Paths,
+    settings: Settings,
+    db: Store,
+    widget: HWND,
+    calendar: HWND,
+    settings_window: HWND,
+    form_window: HWND,
+    form: Option<Form>,
+    events: Vec<Event>,
+    accounts: Vec<AccountSnapshot>,
+    hits: HashMap<isize, Vec<Hit>>,
+    selected: NaiveDate,
+    month: NaiveDate,
+    scroll: i32,
+    agenda_scroll: i32,
+    review: bool,
+    busy: bool,
+    message: String,
+    instance: HINSTANCE,
+    source_list: HWND,
+    source_keys: Vec<(String, usize)>,
+    control_fonts: HashMap<u32, HFONT>,
+    settings_section: usize,
+    settings_buttons: Vec<(u32, HWND)>,
+    course_window: HWND,
+    course_list: HWND,
+    course_rows: Vec<usize>,
+}
+static mut APP: *mut App = std::ptr::null_mut();
+fn color(hex: &str) -> COLORREF {
+    let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+    COLORREF(((rgb & 255) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 255))
+}
+unsafe fn dpi(hwnd: HWND) -> f32 {
+    GetDpiForWindow(hwnd).max(96) as f32 / 96.0
+}
+fn rect(x: i32, y: i32, w: i32, h: i32, s: f32) -> RECT {
+    RECT {
+        left: (x as f32 * s) as i32,
+        top: (y as f32 * s) as i32,
+        right: ((x + w) as f32 * s) as i32,
+        bottom: ((y + h) as f32 * s) as i32,
+    }
+}
+unsafe fn fill(dc: HDC, r: RECT, c: COLORREF) {
+    let b = CreateSolidBrush(c);
+    FillRect(dc, &r, b);
+    let _ = DeleteObject(b.into());
+}
+unsafe fn rounded(dc: HDC, r: RECT, c: COLORREF, s: f32) {
+    let b = CreateSolidBrush(c);
+    let old = SelectObject(dc, b.into());
+    let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    let _ = RoundRect(
+        dc,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        (14.0 * s) as i32,
+        (14.0 * s) as i32,
+    );
+    SelectObject(dc, old);
+    SelectObject(dc, pen);
+    let _ = DeleteObject(b.into());
+}
+unsafe fn text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, scale: f32) {
+    let font = CreateFontW(
+        -(size as f32 * scale) as i32,
+        0,
+        0,
+        0,
+        if bold { 600 } else { 400 },
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH.0 as u32,
+        w!("Microsoft YaHei"),
+    );
+    let old = SelectObject(dc, font.into());
+    let _ = SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, c);
+    let mut r = r;
+    let mut chars = s.encode_utf16().collect::<Vec<_>>();
+    DrawTextW(
+        dc,
+        &mut chars,
+        &mut r,
+        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    SelectObject(dc, old);
+    let _ = DeleteObject(font.into());
+}
+unsafe fn button(
+    dc: HDC,
+    label: &str,
+    r: RECT,
+    action: Action,
+    hits: &mut Vec<Hit>,
+    s: f32,
+    theme: &Theme,
+) {
+    rounded(dc, r, color("#EEF3FF"), s);
+    text(
+        dc,
+        label,
+        RECT {
+            left: r.left + (10.0 * s) as i32,
+            top: r.top + (7.0 * s) as i32,
+            ..r
+        },
+        12,
+        color(&theme.blue),
+        true,
+        s,
+    );
+    hits.push(Hit { rect: r, action });
+}
+unsafe fn app() -> &'static mut App {
+    &mut *APP
+}
+#[allow(non_snake_case)]
+unsafe fn SendMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    windows::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, msg, Some(w), Some(l))
+}
+unsafe fn invalidate(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+unsafe fn notify(hwnd: HWND, msg: &str) {
+    let _ = MessageBoxW(
+        Some(hwnd),
+        PCWSTR(wide(msg).as_ptr()),
+        w!("日历"),
+        MB_OK | MB_ICONINFORMATION,
+    );
+}
+
+pub fn run(paths: Paths, settings: Settings) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mutex_name = wide(&format!(
+            "Local\\LightCalendar-{}",
+            &hash(paths.root.to_string_lossy().as_bytes())[..16]
+        ));
+        let mutex = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(hwnd) = FindWindowW(w!("LightCalendarWidget"), None) {
+                let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(SHOW as usize), LPARAM(0));
+            }
+            let _ = CloseHandle(mutex);
+            return Ok(());
+        }
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let db = Store::open(&paths.db())?;
+        let events = db.events()?;
+        let accounts = db.accounts()?;
+        let state = Box::new(App {
+            paths,
+            settings,
+            db,
+            widget: HWND::default(),
+            calendar: HWND::default(),
+            settings_window: HWND::default(),
+            form_window: HWND::default(),
+            form: None,
+            events,
+            accounts,
+            hits: HashMap::new(),
+            selected: today(),
+            month: today().with_day(1).unwrap(),
+            scroll: 0,
+            agenda_scroll: 0,
+            review: false,
+            busy: false,
+            message: "尚未更新".into(),
+            instance,
+            source_list: HWND::default(),
+            source_keys: vec![],
+            control_fonts: HashMap::new(),
+            settings_section: 0,
+            settings_buttons: vec![],
+            course_window: HWND::default(),
+            course_list: HWND::default(),
+            course_rows: vec![],
+        });
+        APP = Box::into_raw(state);
+        for class in [
+            "LightCalendarWidget",
+            "LightCalendarMonth",
+            "LightCalendarSettings",
+            "LightCalendarForm",
+            "LightCalendarCourses",
+        ] {
+            let class_name = wide(class);
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                return Err(windows::core::Error::from_thread().into());
+            }
+        }
+        let a = app();
+        let mut work = RECT::default();
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )?;
+        let scale = GetDpiForSystem() as f32 / 96.0;
+        let demo = std::env::args().any(|a| a == "--demo");
+        a.widget = create_window(
+            "LightCalendarWidget",
+            "日历",
+            WS_POPUP | WS_BORDER,
+            WINDOW_EX_STYLE(
+                (if demo {
+                    WS_EX_APPWINDOW
+                } else {
+                    WS_EX_TOOLWINDOW
+                })
+                .0 | WS_EX_TOPMOST.0,
+            ),
+            work.left + 12,
+            work.top + 12,
+            (a.settings.widget_width as f32 * scale) as i32,
+            ((a.settings.widget_height as f32 * scale) as i32).min(work.bottom - work.top - 24),
+            None,
+        )?;
+        let corner = 2i32;
+        let _ = DwmSetWindowAttribute(
+            a.widget,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            4,
+        );
+        let (modifiers, key) = platform::parse_hotkey(&a.settings.hotkey)?;
+        if RegisterHotKey(Some(a.widget), 1, modifiers, key).is_err() {
+            a.message = "快捷键已被占用，请在设置中修改".into();
+        }
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: a.widget,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY,
+            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            ..Default::default()
+        };
+        let tip = wide("日历 · 双击打开月历");
+        icon.szTip[..tip.len()].copy_from_slice(&tip);
+        let _ = Shell_NotifyIconW(NIM_ADD, &icon);
+        let _ = ShowWindow(a.widget, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            a.widget,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        schedule_timer(a.widget);
+        if demo {
+            show_calendar()?;
+        } else if !a.settings.configured {
+            show_settings()?;
+            show_general()?;
+        } else {
+            platform::startup(a.settings.startup)?;
+            let boot = platform::boot_identity();
+            if a.db.claim_boot(&boot)? {
+                start_refresh();
+            }
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if !app().form_window.0.is_null() && IsDialogMessageW(app().form_window, &msg).as_bool()
+            {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let a = Box::from_raw(APP);
+        APP = std::ptr::null_mut();
+        let _ = UnregisterHotKey(Some(a.widget), 1);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
+        let _ = a.paths.clean_tmp();
+        for font in a.control_fonts.values() {
+            let _ = DeleteObject((*font).into());
+        }
+        let _ = CloseHandle(mutex);
+        Ok(())
+    }
+}
+unsafe fn schedule_timer(hwnd: HWND) {
+    let now = Utc::now().timestamp_millis();
+    let millis = (60000 - now.rem_euclid(60000)) as u32;
+    SetTimer(Some(hwnd), 1, millis, None);
+}
+unsafe fn create_window(
+    class: &str,
+    title: &str,
+    style: WINDOW_STYLE,
+    ex: WINDOW_EX_STYLE,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: Option<HWND>,
+) -> Result<HWND> {
+    let hwnd = CreateWindowExW(
+        ex,
+        PCWSTR(wide(class).as_ptr()),
+        PCWSTR(wide(title).as_ptr()),
+        style,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        None,
+        Some(app().instance),
+        None,
+    )?;
+    let caption = color("#FFFFFF");
+    let foreground = color("#263247");
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_COLOR,
+        &caption as *const _ as *const _,
+        4,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_TEXT_COLOR,
+        &foreground as *const _ as *const _,
+        4,
+    );
+    Ok(hwnd)
+}
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if APP.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    match msg {
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DRAWITEM => {
+            let item = &*(l.0 as *const DRAWITEMSTRUCT);
+            if item.CtlType == ODT_BUTTON {
+                draw_control_button(item);
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        WM_LBUTTONUP => {
+            let x = l.0 as u16 as i16 as i32;
+            let y = (l.0 >> 16) as u16 as i16 as i32;
+            let action = app()
+                .hits
+                .get(&(hwnd.0 as isize))
+                .and_then(|hits| {
+                    hits.iter().rev().find(|h| {
+                        x >= h.rect.left && x < h.rect.right && y >= h.rect.top && y < h.rect.bottom
+                    })
+                })
+                .map(|h| h.action.clone());
+            if let Some(action) = action {
+                let result = match action {
+                    Action::Command(id) => command(hwnd, id),
+                    Action::Day(date) => {
+                        app().selected = date;
+                        app().agenda_scroll = 0;
+                        invalidate(hwnd);
+                        Ok(())
+                    }
+                    Action::Edit(id) => show_event(Some(id)),
+                };
+                if let Err(e) = result {
+                    notify(hwnd, &e.to_string());
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (w.0 >> 16) as u16 as i16 as i32;
+            let a = app();
+            if hwnd == a.widget {
+                a.scroll = (a.scroll - delta / 4).max(0);
+            } else if hwnd == a.calendar {
+                a.agenda_scroll = (a.agenda_scroll - delta / 4).max(0);
+            }
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (w.0 & 0xffff) as u32;
+            if id == 700 && (w.0 >> 16) as u32 == LBN_DBLCLK {
+                let _ = edit_selected_source();
+            } else if let Err(e) = command(hwnd, id) {
+                notify(hwnd, &e.to_string());
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            toggle();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if hwnd == app().widget {
+                schedule_timer(hwnd);
+                if IsWindowVisible(hwnd).as_bool() {
+                    invalidate(hwnd);
+                }
+                if IsWindowVisible(app().calendar).as_bool() {
+                    invalidate(app().calendar);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let r = *(l.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        SOURCE_DONE => {
+            app().busy = false;
+            if !app().course_list.0.is_null() {
+                let _ = EnableWindow(app().course_list, true);
+            }
+            if let Ok(settings) = Settings::load(&app().paths) {
+                app().settings = settings;
+            }
+            if let Ok(accounts) = app().db.accounts() {
+                app().accounts = accounts;
+            }
+            if let Ok(events) = app().db.events() {
+                app().events = events;
+            }
+            app().message = if w.0 == 0 {
+                "已更新"
+            } else {
+                "读取未完成，查看来源状态"
+            }
+            .into();
+            refresh_source_list();
+            refresh_course_list();
+            if w.0 != 0 {
+                let scope = source_work_scope(l.0 as u32);
+                if let Ok(statuses) = app().db.statuses() {
+                    if let Some((_, _, message)) = statuses.iter().find(|(s, _, _)| s == scope) {
+                        notify(app().settings_window, message);
+                    }
+                }
+            }
+            invalidate(app().settings_window);
+            invalidate(app().widget);
+            invalidate(app().calendar);
+            LRESULT(0)
+        }
+        FINISHED => {
+            let a = app();
+            a.busy = false;
+            if let Ok(db) = Store::open(&a.paths.db()) {
+                a.events = db.events().unwrap_or_default();
+                a.accounts = db.accounts().unwrap_or_default();
+                a.db = db;
+            }
+            a.message = if w.0 == 0 {
+                "已更新".into()
+            } else {
+                "更新未完成 · 查看来源状态".into()
+            };
+            invalidate(a.widget);
+            invalidate(a.calendar);
+            refresh_source_list();
+            LRESULT(0)
+        }
+        TRAY => {
+            if l.0 as u32 == WM_LBUTTONDBLCLK {
+                let _ = show_calendar();
+            } else if l.0 as u32 == WM_RBUTTONUP {
+                if let Ok(menu) = CreatePopupMenu() {
+                    for (id, label) in [
+                        (SHOW, "显示 / 隐藏"),
+                        (MONTH, "打开月历"),
+                        (REFRESH, "立即刷新"),
+                        (SETTINGS, "设置与来源"),
+                        (QUIT, "退出"),
+                    ] {
+                        let _ =
+                            AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(wide(label).as_ptr()));
+                    }
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = TrackPopupMenu(menu, TPM_LEFTALIGN, p.x, p.y, None, hwnd, None);
+                    let _ = DestroyMenu(menu);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if hwnd == app().form_window {
+                app().form_window = HWND::default();
+                app().form = None;
+                let _ = DestroyWindow(hwnd);
+            } else {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if hwnd == app().widget {
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let dc = HDC(w.0 as *mut _);
+            SetTextColor(dc, color("#263247"));
+            SetBkColor(dc, color("#FFFFFF"));
+            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+unsafe fn toggle() {
+    let a = app();
+    let show = if IsWindowVisible(a.widget).as_bool() {
+        SW_HIDE
+    } else {
+        SW_SHOWNOACTIVATE
+    };
+    let _ = ShowWindow(a.widget, show);
+}
+unsafe fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    let buffer = CreateCompatibleDC(Some(dc));
+    let bitmap = CreateCompatibleBitmap(dc, client.right.max(1), client.bottom.max(1));
+    let old = SelectObject(buffer, bitmap.into());
+    let s = dpi(hwnd);
+    fill(buffer, client, color(&app().settings.theme.background));
+    let mut hits = Vec::new();
+    if hwnd == app().widget {
+        paint_widget(buffer, client, s, &mut hits);
+    } else if hwnd == app().calendar {
+        paint_calendar(buffer, client, s, &mut hits);
+    } else if hwnd == app().settings_window {
+        paint_settings(buffer, client, s, &mut hits);
+    }
+    app().hits.insert(hwnd.0 as isize, hits);
+    let _ = BitBlt(
+        dc,
+        0,
+        0,
+        client.right,
+        client.bottom,
+        Some(buffer),
+        0,
+        0,
+        SRCCOPY,
+    );
+    SelectObject(buffer, old);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(buffer);
+    let _ = EndPaint(hwnd, &ps);
+}
+unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
+    let a = app();
+    let t = a.settings.theme.clone();
+    let width = (client.right as f32 / s) as i32;
+    text(
+        dc,
+        "日程",
+        rect(22, 18, 100, 40, s),
+        27,
+        color(&t.text),
+        true,
+        s,
+    );
+    button(
+        dc,
+        "月历",
+        rect(width - 184, 23, 48, 31, s),
+        Action::Command(MONTH),
+        hits,
+        s,
+        &t,
+    );
+    button(
+        dc,
+        if a.busy { "更新中" } else { "刷新" },
+        rect(width - 130, 23, 54, 31, s),
+        Action::Command(REFRESH),
+        hits,
+        s,
+        &t,
+    );
+    button(
+        dc,
+        "设置",
+        rect(width - 70, 23, 48, 31, s),
+        Action::Command(SETTINGS),
+        hits,
+        s,
+        &t,
+    );
+    text(
+        dc,
+        &format!("北京时间  ·  {}", today().format("%m月%d日")),
+        rect(23, 62, width - 44, 23, s),
+        11,
+        color(&t.muted),
+        false,
+        s,
+    );
+    let mut y = 96;
+    rounded(
+        dc,
+        rect(
+            16,
+            y,
+            width - 32,
+            if a.accounts.is_empty() {
+                78
+            } else {
+                (a.accounts.len() as i32 * 102) + 30
+            },
+            s,
+        ),
+        color(&t.card),
+        s,
+    );
+    text(
+        dc,
+        "账户",
+        rect(29, y + 11, width - 58, 22, s),
+        12,
+        color(&t.muted),
+        true,
+        s,
+    );
+    y += 36;
+    if a.accounts.is_empty() {
+        text(
+            dc,
+            "连接 Codex / Grok 或添加账户日期",
+            rect(29, y, width - 58, 36, s),
+            12,
+            color(&t.muted),
+            false,
+            s,
+        );
+        y += 42;
+    } else {
+        for account in &a.accounts {
+            text(
+                dc,
+                &format!(
+                    "{}{}",
+                    account.provider,
+                    if account.stale {
+                        " · 数据待更新"
+                    } else {
+                        ""
+                    }
+                ),
+                rect(29, y, width - 58, 22, s),
+                14,
+                color(&t.text),
+                true,
+                s,
+            );
+            y += 25;
+            let reset = account
+                .resets
+                .iter()
+                .filter(|q| q.resets_at > Utc::now().timestamp())
+                .min_by_key(|q| q.resets_at)
+                .or_else(|| account.resets.last());
+            let line = reset
+                .map(|q| {
+                    format!(
+                        "{} {}{}",
+                        if q.resets_at <= Utc::now().timestamp() {
+                            if account.provider == "Codex" {
+                                "每周重置已过"
+                            } else {
+                                "重置已过"
+                            }
+                        } else if account.provider == "Codex" {
+                            "下次每周重置"
+                        } else {
+                            "下次重置"
+                        },
+                        Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai),
+                        if account.resets.len() > 1 { "  +" } else { "" }
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if account.provider == "Codex" {
+                        "下次每周重置  未注明"
+                    } else {
+                        "下次重置  未注明"
+                    }
+                    .into()
+                });
+            text(
+                dc,
+                &line,
+                rect(29, y, width - 58, 32, s),
+                11,
+                color(&t.blue),
+                false,
+                s,
+            );
+            y += 24;
+            text(
+                dc,
+                &format!(
+                    "会员{}  {}",
+                    if account.membership_kind == "renewal" {
+                        "续费"
+                    } else {
+                        "到期"
+                    },
+                    account
+                        .membership_date
+                        .as_ref()
+                        .map(|m| m.label(chrono_tz::Asia::Shanghai))
+                        .unwrap_or_else(|| "未注明".into())
+                ),
+                rect(29, y, width - 58, 32, s),
+                11,
+                color(&t.muted),
+                false,
+                s,
+            );
+            y += 53;
+        }
+    }
+    y += 14;
+    let (from, until) = widget_dates();
+    text(
+        dc,
+        &format!(
+            "明天起三天  {} — {}",
+            from.format("%m.%d"),
+            (until - Duration::days(1)).format("%m.%d")
+        ),
+        rect(23, y, width - 46, 28, s),
+        14,
+        color(&t.text),
+        true,
+        s,
+    );
+    y += 38;
+    let mut upcoming: Vec<Event> = a
+        .events
+        .iter()
+        .filter(|e| {
+            a.settings.event_visible(e)
+                && e.status == "active"
+                && e.overlaps(from, until, chrono_tz::Asia::Shanghai)
+                && !matches!(e.category, Category::QuotaReset | Category::Membership)
+        })
+        .cloned()
+        .collect();
+    upcoming.sort_by_key(|e| (e.category.label().to_string(), e.sort_time()));
+    let area_top = y;
+    let footer = (client.bottom as f32 / s) as i32 - 43;
+    let _ = IntersectClipRect(
+        dc,
+        0,
+        (area_top as f32 * s) as i32,
+        client.right,
+        (footer as f32 * s) as i32,
+    );
+    let categories = upcoming
+        .iter()
+        .map(|e| e.category.label())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let content_height = upcoming.len() as i32 * 149 + categories as i32 * 27;
+    a.scroll = a.scroll.min((content_height - (footer - area_top)).max(0));
+    y -= a.scroll;
+    if upcoming.is_empty() {
+        rounded(dc, rect(16, y, width - 32, 115, s), color(&t.card), s);
+        text(
+            dc,
+            "这三天暂无事件",
+            rect(30, y + 22, width - 60, 28, s),
+            16,
+            color(&t.text),
+            true,
+            s,
+        );
+        text(
+            dc,
+            "打开月历查看今天和其他日期",
+            rect(30, y + 57, width - 60, 26, s),
+            12,
+            color(&t.muted),
+            false,
+            s,
+        );
+    }
+    let mut category = String::new();
+    for event in &upcoming {
+        if category != event.category.label() {
+            category = event.category.label().into();
+            text(
+                dc,
+                &category,
+                rect(24, y, width - 48, 23, s),
+                11,
+                color(&t.lavender),
+                true,
+                s,
+            );
+            y += 27;
+        }
+        rounded(dc, rect(16, y, width - 32, 137, s), color(&t.card), s);
+        text(
+            dc,
+            &event.title,
+            rect(29, y + 12, width - 58, 43, s),
+            14,
+            color(&t.text),
+            true,
+            s,
+        );
+        text(
+            dc,
+            &format!("开始  {}", event.endpoint(true, chrono_tz::Asia::Shanghai)),
+            rect(29, y + 60, width - 58, 20, s),
+            11,
+            color(&t.muted),
+            false,
+            s,
+        );
+        text(
+            dc,
+            &format!("结束  {}", event.endpoint(false, chrono_tz::Asia::Shanghai)),
+            rect(29, y + 82, width - 58, 20, s),
+            11,
+            color(&t.blue),
+            false,
+            s,
+        );
+        text(
+            dc,
+            &format!(
+                "截止时间  {}",
+                event.deadline_label(chrono_tz::Asia::Shanghai)
+            ),
+            rect(29, y + 106, width - 58, 24, s),
+            11,
+            color(&t.lavender),
+            true,
+            s,
+        );
+        let r = rect(16, y, width - 32, 137, s);
+        if r.bottom > (area_top as f32 * s) as i32 && r.top < (footer as f32 * s) as i32 {
+            hits.push(Hit {
+                rect: RECT {
+                    top: r.top.max((area_top as f32 * s) as i32),
+                    bottom: r.bottom.min((footer as f32 * s) as i32),
+                    ..r
+                },
+                action: Action::Edit(event.id.clone()),
+            });
+        }
+        y += 149;
+    }
+    SelectClipRgn(dc, None);
+    fill(dc, rect(0, footer, width, 43, s), color(&t.background));
+    text(
+        dc,
+        &format!("{}  ·  {}", a.message, a.settings.hotkey),
+        rect(23, footer + 13, width - 46, 23, s),
+        10,
+        color(&t.muted),
+        false,
+        s,
+    );
+}
+unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
+    let a = app();
+    let t = a.settings.theme.clone();
+    let width = (client.right as f32 / s) as i32;
+    let height = (client.bottom as f32 / s) as i32;
+    text(
+        dc,
+        &a.month.format("%Y 年 %m 月").to_string(),
+        rect(26, 22, 310, 42, s),
+        27,
+        color(&t.text),
+        true,
+        s,
+    );
+    button(
+        dc,
+        "‹",
+        rect(342, 25, 36, 32, s),
+        Action::Command(BACK),
+        hits,
+        s,
+        &t,
+    );
+    button(
+        dc,
+        "›",
+        rect(385, 25, 36, 32, s),
+        Action::Command(NEXT),
+        hits,
+        s,
+        &t,
+    );
+    button(
+        dc,
+        "今天",
+        rect(435, 25, 54, 32, s),
+        Action::Command(TODAY),
+        hits,
+        s,
+        &t,
+    );
+    button(
+        dc,
+        "添加事件",
+        rect(width - 237, 25, 83, 32, s),
+        Action::Command(NEW_EVENT),
+        hits,
+        s,
+        &t,
+    );
+    button(
+        dc,
+        "待确认",
+        rect(width - 146, 25, 70, 32, s),
+        Action::Command(REVIEW),
+        hits,
+        s,
+        &t,
+    );
+    let grid_width = (width * 55 / 100).max(490);
+    let cell = (grid_width - 48) / 7;
+    let cell_h = ((height - 136) / 6).max(67);
+    for (i, day) in ["一", "二", "三", "四", "五", "六", "日"]
+        .iter()
+        .enumerate()
+    {
+        text(
+            dc,
+            day,
+            rect(31 + i as i32 * cell, 83, cell, 24, s),
+            12,
+            color(&t.muted),
+            true,
+            s,
+        );
+    }
+    let first = a.month - Duration::days(a.month.weekday().num_days_from_monday() as i64);
+    for i in 0..42 {
+        let day = first + Duration::days(i);
+        let x = 24 + (i % 7) as i32 * cell;
+        let y = 115 + (i / 7) as i32 * cell_h;
+        let r = rect(x, y, cell - 5, cell_h - 5, s);
+        rounded(
+            dc,
+            r,
+            color(if day == a.selected {
+                "#E8EEFC"
+            } else {
+                "#FFFFFF"
+            }),
+            s,
+        );
+        text(
+            dc,
+            &day.day().to_string(),
+            rect(x + 10, y + 9, cell - 18, 28, s),
+            16,
+            color(if day.month() != a.month.month() {
+                &t.muted
+            } else {
+                &t.text
+            }),
+            day == today(),
+            s,
+        );
+        let count = a
+            .events
+            .iter()
+            .filter(|e| {
+                a.settings.event_visible(e)
+                    && e.status != "dismissed"
+                    && e.status != "cancelled"
+                    && e.overlaps(day, day + Duration::days(1), chrono_tz::Asia::Shanghai)
+            })
+            .count();
+        if count > 0 {
+            text(
+                dc,
+                &format!("{count} 项"),
+                rect(x + 10, y + 39, cell - 18, 22, s),
+                10,
+                color(&t.blue),
+                false,
+                s,
+            );
+        }
+        hits.push(Hit {
+            rect: r,
+            action: Action::Day(day),
+        });
+    }
+    let x = grid_width + 15;
+    let w = width - x - 24;
+    text(
+        dc,
+        &if a.review {
+            "待确认与未注明日期".into()
+        } else {
+            a.selected.format("%m 月 %d 日 · 日程").to_string()
+        },
+        rect(x, 84, w, 35, s),
+        20,
+        color(&t.text),
+        true,
+        s,
+    );
+    let relevant: Vec<Event> = a
+        .events
+        .iter()
+        .filter(|e| {
+            a.settings.event_visible(e)
+                && e.status != "dismissed"
+                && if a.review {
+                    e.status == "review"
+                        || (e.start.is_none() && e.end.is_none() && e.deadline.is_none())
+                } else {
+                    e.overlaps(
+                        a.selected,
+                        a.selected + Duration::days(1),
+                        chrono_tz::Asia::Shanghai,
+                    )
+                }
+        })
+        .cloned()
+        .collect();
+    let _ = IntersectClipRect(
+        dc,
+        (x as f32 * s) as i32,
+        (126.0 * s) as i32,
+        client.right,
+        client.bottom,
+    );
+    a.agenda_scroll = a
+        .agenda_scroll
+        .min((relevant.len() as i32 * 192 - (height - 140)).max(0));
+    let mut y = 128 - a.agenda_scroll;
+    if relevant.is_empty() {
+        text(
+            dc,
+            "暂无事件",
+            rect(x + 12, y + 25, w - 24, 40, s),
+            15,
+            color(&t.muted),
+            false,
+            s,
+        );
+    }
+    for event in relevant {
+        let r = rect(x, y, w, 180, s);
+        rounded(dc, r, color(&t.card), s);
+        text(
+            dc,
+            &format!(
+                "{}  ·  {}",
+                event.category.label(),
+                match event.status.as_str() {
+                    "completed" => "已完成",
+                    "cancelled" => "已取消",
+                    "review" => "待确认",
+                    _ => "进行中",
+                }
+            ),
+            rect(x + 14, y + 11, w - 28, 22, s),
+            10,
+            color(&t.lavender),
+            true,
+            s,
+        );
+        text(
+            dc,
+            &event.title,
+            rect(x + 14, y + 37, w - 28, 40, s),
+            15,
+            color(&t.text),
+            true,
+            s,
+        );
+        text(
+            dc,
+            &format!(
+                "开始  {}\n结束  {}",
+                event.endpoint(true, chrono_tz::Asia::Shanghai),
+                event.endpoint(false, chrono_tz::Asia::Shanghai)
+            ),
+            rect(x + 14, y + 84, w - 28, 49, s),
+            12,
+            color(&t.muted),
+            false,
+            s,
+        );
+        text(
+            dc,
+            &format!(
+                "截止时间  {}",
+                event.deadline_label(chrono_tz::Asia::Shanghai)
+            ),
+            rect(x + 14, y + 141, w - 28, 28, s),
+            12,
+            color(&t.lavender),
+            true,
+            s,
+        );
+        hits.push(Hit {
+            rect: RECT {
+                top: r.top.max((126.0 * s) as i32),
+                ..r
+            },
+            action: Action::Edit(event.id),
+        });
+        y += 192;
+    }
+    SelectClipRgn(dc, None);
+}
+unsafe fn start_refresh() {
+    let a = app();
+    if a.busy {
+        return;
+    }
+    a.busy = true;
+    a.message = "正在收集更新…".into();
+    invalidate(a.widget);
+    let paths = a.paths.clone();
+    let settings = a.settings.clone();
+    let hwnd = a.widget.0 as isize;
+    std::thread::spawn(move || {
+        let result = crate::sync::refresh(&paths, &settings);
+        if result.is_err() {
+            platform::log(&paths, "refresh aborted; cached data retained");
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                FINISHED,
+                WPARAM(usize::from(
+                    result.as_ref().is_err() || result.is_ok_and(|r| !r.failures.is_empty()),
+                )),
+                LPARAM(0),
+            );
+        }
+    });
+}
+unsafe fn show_calendar() -> Result<()> {
+    let a = app();
+    if a.calendar.0.is_null() {
+        a.calendar = create_window(
+            "LightCalendarMonth",
+            "日历 · 月历与事件",
+            WS_OVERLAPPEDWINDOW,
+            WINDOW_EX_STYLE::default(),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1120,
+            820,
+            None,
+        )?;
+    }
+    let _ = ShowWindow(a.calendar, SW_SHOW);
+    let _ = SetForegroundWindow(a.calendar);
+    invalidate(a.calendar);
+    Ok(())
+}
+unsafe fn control(
+    parent: HWND,
+    class: &str,
+    label: &str,
+    id: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    style: WINDOW_STYLE,
+) -> Result<HWND> {
+    let s = dpi(parent);
+    let h = if class == "BUTTON" {
+        h.max(app().settings.theme.buttons.height)
+    } else {
+        h
+    };
+    let r = rect(x, y, w, h, s);
+    let is_button = class == "BUTTON";
+    let style = if is_button {
+        WINDOW_STYLE((style.0 & !0xf) | BS_OWNERDRAW as u32)
+    } else {
+        style
+    };
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        PCWSTR(wide(class).as_ptr()),
+        PCWSTR(wide(label).as_ptr()),
+        WS_CHILD | WS_VISIBLE | style,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        Some(parent),
+        Some(HMENU(id as *mut _)),
+        Some(app().instance),
+        None,
+    )?;
+    let key = (s * 96.0) as u32;
+    let font = *app().control_fonts.entry(key).or_insert_with(|| {
+        CreateFontW(
+            -(13.0 * s) as i32,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32,
+            w!("Microsoft YaHei"),
+        )
+    });
+    SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    if is_button {
+        SetWindowSubclass(hwnd, Some(control_button_proc), 1, 0).ok()?;
+    }
+    Ok(hwnd)
+}
+unsafe extern "system" fn control_button_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                ..Default::default()
+            };
+            let _ = TrackMouseEvent(&mut tracking);
+            invalidate(hwnd);
+        }
+        WM_MOUSELEAVE | WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE => invalidate(hwnd),
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(control_button_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+unsafe fn draw_control_button(item: &DRAWITEMSTRUCT) {
+    let theme = app().settings.theme.clone();
+    let s = dpi(item.hwndItem);
+    let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+    let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
+    let primary = matches!(
+        item.CtlID,
+        SAVE | SAVE_COURSES
+            | DISCOVER_COURSES
+            | GENERAL
+            | ADD_GROUP
+            | COURSE_PICKER
+            | REFRESH_CODEX
+    );
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let _ = ScreenToClient(item.hwndItem, &mut cursor);
+    let hover = cursor.x >= 0
+        && cursor.y >= 0
+        && cursor.x < item.rcItem.right
+        && cursor.y < item.rcItem.bottom;
+    fill(item.hDC, item.rcItem, color(&theme.background));
+    let background = if disabled {
+        &theme.border
+    } else if primary {
+        if pressed {
+            &theme.buttons.primary_pressed
+        } else if hover {
+            &theme.buttons.primary_hover
+        } else {
+            &theme.blue
+        }
+    } else if pressed {
+        &theme.buttons.pressed
+    } else if hover {
+        &theme.buttons.hover
+    } else {
+        &theme.card
+    };
+    let border = if focus {
+        &theme.blue
+    } else if primary {
+        background
+    } else {
+        &theme.border
+    };
+    let brush = CreateSolidBrush(color(background));
+    let pen = CreatePen(
+        PS_SOLID,
+        (if focus { 2.0 } else { 1.0 } * s).round().max(1.0) as i32,
+        color(border),
+    );
+    let old_brush = SelectObject(item.hDC, brush.into());
+    let old_pen = SelectObject(item.hDC, pen.into());
+    let radius = (theme.buttons.radius as f32 * 2.0 * s) as i32;
+    let r = item.rcItem;
+    let _ = RoundRect(
+        item.hDC,
+        r.left + 1,
+        r.top + 1,
+        r.right - 1,
+        r.bottom - 1,
+        radius,
+        radius,
+    );
+    SelectObject(item.hDC, old_pen);
+    SelectObject(item.hDC, old_brush);
+    let _ = DeleteObject(pen.into());
+    let _ = DeleteObject(brush.into());
+    let mut label = vec![0u16; GetWindowTextLengthW(item.hwndItem).max(0) as usize + 1];
+    let count = GetWindowTextW(item.hwndItem, &mut label);
+    let font = SendMessageW(item.hwndItem, WM_GETFONT, WPARAM(0), LPARAM(0));
+    let old_font = SelectObject(item.hDC, HGDIOBJ(font.0 as *mut _));
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(
+        item.hDC,
+        color(if disabled {
+            &theme.muted
+        } else if primary {
+            &theme.card
+        } else {
+            &theme.text
+        }),
+    );
+    let mut label_rect = r;
+    label_rect.left += (12.0 * s) as i32;
+    label_rect.right -= (12.0 * s) as i32;
+    let _ = DrawTextW(
+        item.hDC,
+        &mut label[..count as usize],
+        &mut label_rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    SelectObject(item.hDC, old_font);
+}
+const SECTIONS: [&str; 5] = ["常规与 API", "聊天群", "MOOC 课程", "账户日期", "公开活动"];
+fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
+    match section {
+        0 => &[
+            (GENERAL, "编辑 API 与快捷键"),
+            (VERIFY_API, "验证 API"),
+            (DATA_DIR, "打开数据目录"),
+        ],
+        1 => &[
+            (ADD_GROUP, "添加授权群"),
+            (EDIT_SOURCE, "编辑群"),
+            (TOGGLE_SOURCE, "启用 / 停用"),
+            (VALIDATE_CLI, "验证连接器"),
+            (INITIALIZE_CLI, "初始化账户"),
+        ],
+        2 => &[
+            (COURSE_PICKER, "选择提醒课程"),
+            (LOGIN_MOOC, "连接 MOOC"),
+            (ADD_COURSE, "添加课程链接"),
+            (EDIT_SOURCE, "编辑课程"),
+            (TOGGLE_SOURCE, "提醒 / 静音"),
+        ],
+        3 => &[
+            (REFRESH_CODEX, "读取 Codex 每周额度"),
+            (ACCOUNT_CODEX, "Codex 手动日期"),
+            (BILLING, "连接订阅页面"),
+            (LOGIN_GROK, "浏览器登录 Grok"),
+            (REFRESH_GROK, "读取 Grok 账户日期"),
+            (ACCOUNT_GROK, "Grok 手动日期"),
+            (TOGGLE_SOURCE, "自动读取 / 停用"),
+        ],
+        _ => &[
+            (TOGGLE_SOURCE, "启用 / 停用来源"),
+            (DATA_DIR, "编辑来源配置"),
+        ],
+    }
+}
+unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
+    let a = app();
+    let t = a.settings.theme.clone();
+    rounded(dc, rect(14, 20, 178, 630, s), color(&t.card), s);
+    text(
+        dc,
+        "设置",
+        rect(32, 35, 140, 45, s),
+        26,
+        color(&t.text),
+        true,
+        s,
+    );
+    for (i, label) in SECTIONS.iter().enumerate() {
+        let r = rect(25, 100 + i as i32 * 57, 155, 42, s);
+        if i == a.settings_section {
+            rounded(dc, r, color("#EEF3FF"), s);
+        }
+        text(
+            dc,
+            label,
+            rect(39, 110 + i as i32 * 57, 134, 27, s),
+            14,
+            color(if i == a.settings_section {
+                &t.blue
+            } else {
+                &t.muted
+            }),
+            i == a.settings_section,
+            s,
+        );
+        hits.push(Hit {
+            rect: r,
+            action: Action::Command(SOURCE_SECTION + i as u32),
+        });
+    }
+    text(
+        dc,
+        SECTIONS[a.settings_section],
+        rect(220, 30, 690, 40, s),
+        25,
+        color(&t.text),
+        true,
+        s,
+    );
+    if a.settings_section == 0 {
+        rounded(dc, rect(220, 190, 705, 330, s), color(&t.card), s);
+        let details = format!("DeepSeek\n{}  ·  {}\n\n显示 / 隐藏\n{}\n\n启动与数据\n{}  ·  首次回溯 {} 天\n北京时间 · 数据保存在本机",
+            a.settings.deepseek.model,a.settings.deepseek.base_url,a.settings.hotkey,
+            if a.settings.startup{"随登录启动"}else{"手动启动"},a.settings.backfill_days);
+        text(
+            dc,
+            &details,
+            rect(242, 211, 658, 292, s),
+            15,
+            color(&t.text),
+            false,
+            s,
+        );
+    }
+    let note = match a.settings_section {
+        0 => "API Key 由 Windows 保护。更换快捷键后立即生效。",
+        1 => "只读取已授权的精确账户和群。显示名称可修改，不参与匹配。",
+        2 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
+        3 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
+        _ => "优先读取官方来源。来源异常时保留已保存的事件。",
+    };
+    text(
+        dc,
+        note,
+        rect(222, 574, 700, 57, s),
+        12,
+        color(&t.muted),
+        false,
+        s,
+    );
+    text(
+        dc,
+        if a.busy {
+            "正在读取，请稍候…"
+        } else {
+            &a.message
+        },
+        rect(222, 637, 700, 30, s),
+        11,
+        color(&t.blue),
+        false,
+        s,
+    );
+}
+unsafe fn show_settings() -> Result<()> {
+    if app().settings_window.0.is_null() {
+        let h = create_window(
+            "LightCalendarSettings",
+            "日历 · 设置与来源",
+            WS_OVERLAPPEDWINDOW,
+            WINDOW_EX_STYLE::default(),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            980,
+            735,
+            None,
+        )?;
+        app().settings_window = h;
+        app().source_list = control(
+            h,
+            "LISTBOX",
+            "",
+            700,
+            220,
+            190,
+            705,
+            366,
+            WS_BORDER | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(LBS_NOTIFY as u32),
+        )?;
+    }
+    set_settings_section(app().settings_section)?;
+    let _ = ShowWindow(app().settings_window, SW_SHOW);
+    let _ = SetForegroundWindow(app().settings_window);
+    Ok(())
+}
+unsafe fn set_settings_section(section: usize) -> Result<()> {
+    app().settings_section = section.min(SECTIONS.len() - 1);
+    let old = std::mem::take(&mut app().settings_buttons);
+    for (_, h) in old {
+        let _ = DestroyWindow(h);
+    }
+    for (i, (id, label)) in section_commands(app().settings_section).iter().enumerate() {
+        let h = control(
+            app().settings_window,
+            "BUTTON",
+            label,
+            *id,
+            220 + (i % 3) as i32 * 240,
+            88 + (i / 3) as i32 * 48,
+            225,
+            app().settings.theme.buttons.height,
+            WS_TABSTOP,
+        )?;
+        app().settings_buttons.push((*id, h));
+    }
+    let _ = ShowWindow(
+        app().source_list,
+        if app().settings_section == 0 {
+            SW_HIDE
+        } else {
+            SW_SHOW
+        },
+    );
+    let rows = section_commands(app().settings_section).len().div_ceil(3) as i32;
+    let top = 88 + rows * 48 + 18;
+    let r = rect(220, top, 705, 556 - top, dpi(app().settings_window));
+    let _ = SetWindowPos(
+        app().source_list,
+        None,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    refresh_source_list();
+    invalidate(app().settings_window);
+    Ok(())
+}
+unsafe fn show_course_picker() -> Result<()> {
+    if app().course_window.0.is_null() {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        })
+        .ok()?;
+        let h = create_window(
+            "LightCalendarCourses",
+            "日历 · 选择 MOOC 提醒课程",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            WS_EX_DLGMODALFRAME,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            840,
+            630,
+            Some(app().settings_window),
+        )?;
+        app().course_window = h;
+        control(
+            h,
+            "STATIC",
+            "勾选需要提醒的课程学期",
+            0,
+            24,
+            20,
+            760,
+            30,
+            WINDOW_STYLE::default(),
+        )?;
+        control(
+            h,
+            "STATIC",
+            "新发现的课程默认不勾选。未选课程不会采集，已保存的提醒也会隐藏。",
+            0,
+            24,
+            56,
+            760,
+            28,
+            WINDOW_STYLE::default(),
+        )?;
+        control(
+            h,
+            "BUTTON",
+            "登录 MOOC",
+            LOGIN_MOOC,
+            24,
+            96,
+            150,
+            32,
+            WS_TABSTOP,
+        )?;
+        control(
+            h,
+            "BUTTON",
+            "读取我的课程列表",
+            DISCOVER_COURSES,
+            188,
+            96,
+            220,
+            32,
+            WS_TABSTOP,
+        )?;
+        control(
+            h,
+            "BUTTON",
+            "添加课程链接",
+            ADD_COURSE,
+            422,
+            96,
+            170,
+            32,
+            WS_TABSTOP,
+        )?;
+        let list = control(
+            h,
+            "SysListView32",
+            "",
+            702,
+            24,
+            148,
+            775,
+            350,
+            WS_BORDER | WS_TABSTOP | WINDOW_STYLE(LVS_REPORT),
+        )?;
+        app().course_list = list;
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            WPARAM(0),
+            LPARAM((LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize),
+        );
+        for (i, (label, width)) in [("课程", 505), ("教学学期", 235)].into_iter().enumerate()
+        {
+            let mut value = wide(label);
+            let column = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH,
+                cx: (width as f32 * dpi(h)) as i32,
+                pszText: windows::core::PWSTR(value.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                list,
+                LVM_INSERTCOLUMNW,
+                WPARAM(i),
+                LPARAM(&column as *const _ as isize),
+            );
+        }
+        control(
+            h,
+            "BUTTON",
+            "保存选择",
+            SAVE_COURSES,
+            626,
+            522,
+            170,
+            35,
+            WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        )?;
+    }
+    refresh_course_list();
+    let _ = ShowWindow(app().course_window, SW_SHOW);
+    let _ = SetForegroundWindow(app().course_window);
+    Ok(())
+}
+unsafe fn refresh_course_list() {
+    let h = app().course_list;
+    if h.0.is_null() {
+        return;
+    }
+    SendMessageW(h, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+    app().course_rows.clear();
+    let courses = app().settings.courses.clone();
+    for (i, c) in courses.iter().enumerate() {
+        let mut name = wide(&c.name);
+        let item = LVITEMW {
+            mask: LVIF_TEXT,
+            iItem: i as i32,
+            pszText: windows::core::PWSTR(name.as_mut_ptr()),
+            ..Default::default()
+        };
+        SendMessageW(
+            h,
+            LVM_INSERTITEMW,
+            WPARAM(0),
+            LPARAM(&item as *const _ as isize),
+        );
+        let mut term = wide(&c.term_id);
+        let sub = LVITEMW {
+            iSubItem: 1,
+            pszText: windows::core::PWSTR(term.as_mut_ptr()),
+            ..Default::default()
+        };
+        SendMessageW(
+            h,
+            LVM_SETITEMTEXTW,
+            WPARAM(i),
+            LPARAM(&sub as *const _ as isize),
+        );
+        let state = LVITEMW {
+            stateMask: LVIS_STATEIMAGEMASK,
+            state: LIST_VIEW_ITEM_STATE_FLAGS((if c.enabled { 2 } else { 1 }) << 12),
+            ..Default::default()
+        };
+        SendMessageW(
+            h,
+            LVM_SETITEMSTATE,
+            WPARAM(i),
+            LPARAM(&state as *const _ as isize),
+        );
+        app().course_rows.push(i);
+    }
+}
+unsafe fn read_course_selection() -> Settings {
+    let mut settings = app().settings.clone();
+    for (row, index) in app().course_rows.iter().enumerate() {
+        let state = SendMessageW(
+            app().course_list,
+            LVM_GETITEMSTATE,
+            WPARAM(row),
+            LPARAM(LVIS_STATEIMAGEMASK.0 as isize),
+        )
+        .0 as u32;
+        settings.courses[*index].enabled = (state >> 12) == 2;
+    }
+    settings
+}
+unsafe fn save_course_selection() -> Result<()> {
+    let settings = read_course_selection();
+    settings.save(&app().paths)?;
+    app().settings = settings;
+    app().message = "课程选择已保存".into();
+    let _ = ShowWindow(app().course_window, SW_HIDE);
+    refresh_source_list();
+    invalidate(app().widget);
+    invalidate(app().calendar);
+    invalidate(app().settings_window);
+    Ok(())
+}
+unsafe fn start_source_work(kind: u32) {
+    if app().busy {
+        return;
+    }
+    if kind == DISCOVER_COURSES && !app().course_list.0.is_null() {
+        let settings = read_course_selection();
+        if let Err(error) = settings.save(&app().paths) {
+            notify(app().course_window, &error.to_string());
+            return;
+        }
+        app().settings = settings;
+    }
+    app().busy = true;
+    if kind == DISCOVER_COURSES {
+        let _ = EnableWindow(app().course_list, false);
+    }
+    let paths = app().paths.clone();
+    let hwnd = app().widget.0 as isize;
+    std::thread::spawn(move || {
+        let scope = source_work_scope(kind);
+        let result = (|| -> Result<()> {
+            let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+            let mut settings = Settings::load(&paths)?;
+            match kind {
+                DISCOVER_COURSES => {
+                    let courses = crate::connectors::discover_courses(&paths)?;
+                    settings = Settings::load(&paths)?;
+                    settings.merge_discovered_courses(courses);
+                    settings.save(&paths)?;
+                }
+                VERIFY_API => crate::deepseek::check_key(&settings, &platform::unprotect(&paths)?)?,
+                REFRESH_GROK => {
+                    let account = crate::accounts::grok(&paths)?;
+                    Store::open(&paths.db())?.account(&account)?;
+                    settings = Settings::load(&paths)?;
+                    settings.accounts.grok = true;
+                    settings.save(&paths)?;
+                }
+                _ => {
+                    if !settings.accounts.codex_executable.is_file() {
+                        settings.accounts.codex_executable =
+                            crate::accounts::default_codex_executable();
+                    }
+                    let executable = settings.accounts.codex_executable.clone();
+                    let account = crate::accounts::codex(&settings, &paths)?;
+                    Store::open(&paths.db())?.account(&account)?;
+                    settings = Settings::load(&paths)?;
+                    settings.accounts.codex_executable = executable;
+                    settings.accounts.codex = true;
+                    settings.save(&paths)?;
+                }
+            }
+            Store::open(&paths.db())?.status(scope, "Ok", "已完成读取")?;
+            Ok(())
+        })();
+        if let Err(e) = &result {
+            if let Ok(db) = Store::open(&paths.db()) {
+                let _ = db.status(
+                    scope,
+                    if e.to_string().contains("NeedsLogin") {
+                        "NeedsLogin"
+                    } else {
+                        "Failed"
+                    },
+                    &e.to_string(),
+                );
+            }
+        }
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut _)),
+            SOURCE_DONE,
+            WPARAM(usize::from(result.is_err())),
+            LPARAM(kind as isize),
+        );
+    });
+    invalidate(app().settings_window);
+}
+unsafe fn refresh_source_list() {
+    let a = app();
+    if a.source_list.0.is_null() {
+        return;
+    }
+    let selected = SendMessageW(a.source_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+    SendMessageW(a.source_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+    a.source_keys.clear();
+    let statuses = a.db.statuses().unwrap_or_default();
+    let mut entries: Vec<(String, usize, String, String)> = Vec::new();
+    for (i, g) in a.settings.groups.iter().enumerate() {
+        entries.push((
+            "group".into(),
+            i,
+            format!(
+                "{} · {} · {}",
+                if g.enabled { "已授权" } else { "停用" },
+                g.provider,
+                g.name
+            ),
+            g.scope(),
+        ));
+    }
+    for (i, c) in a.settings.courses.iter().enumerate() {
+        entries.push((
+            "course".into(),
+            i,
+            format!(
+                "{} · MOOC · {}",
+                if c.enabled { "已启用" } else { "停用" },
+                c.name
+            ),
+            format!("mooc:{}:{}", c.id, c.term_id),
+        ));
+    }
+    for (i, p) in a.settings.public_sources.iter().enumerate() {
+        entries.push((
+            "public".into(),
+            i,
+            format!("{} · {}", if p.enabled { "已启用" } else { "停用" }, p.name),
+            p.id.clone(),
+        ));
+    }
+    for (provider, enabled) in [
+        ("Codex", a.settings.accounts.codex),
+        ("Grok", a.settings.accounts.grok),
+    ] {
+        entries.push((
+            provider.into(),
+            0,
+            format!(
+                "{} · {}",
+                if enabled {
+                    "已连接"
+                } else {
+                    "未自动连接"
+                },
+                provider
+            ),
+            provider.into(),
+        ));
+    }
+    for (kind, index, label, scope) in entries {
+        let section = match kind.as_str() {
+            "group" => 1,
+            "course" => 2,
+            "Codex" | "Grok" => 3,
+            _ => 4,
+        };
+        if section != a.settings_section {
+            continue;
+        }
+        let status = statuses
+            .iter()
+            .find(|(s, _, _)| s == &scope)
+            .map(|(_, state, message)| {
+                format!(
+                    "  [{}] {message}",
+                    match state.as_str() {
+                        "NeedsLogin" => "请登录",
+                        "NeedsSetup" => "待配置",
+                        "Failed" => "失败",
+                        "Ok" => "已同步",
+                        _ => state,
+                    }
+                )
+            })
+            .unwrap_or_default();
+        let value = wide(&format!("{label}{status}"));
+        SendMessageW(
+            a.source_list,
+            LB_ADDSTRING,
+            WPARAM(0),
+            LPARAM(value.as_ptr() as isize),
+        );
+        a.source_keys.push((kind, index));
+    }
+    SendMessageW(
+        a.source_list,
+        LB_SETCURSEL,
+        WPARAM(selected.max(0) as usize),
+        LPARAM(0),
+    );
+}
+unsafe fn selection() -> Option<(String, usize)> {
+    let a = app();
+    let i = SendMessageW(a.source_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+    if i < 0 {
+        None
+    } else {
+        a.source_keys.get(i as usize).cloned()
+    }
+}
+unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
+    match id {
+        id if (SOURCE_SECTION..SOURCE_SECTION + 5).contains(&id) => {
+            set_settings_section((id - SOURCE_SECTION) as usize)?
+        }
+        COURSE_PICKER => show_course_picker()?,
+        SAVE_COURSES => save_course_selection()?,
+        DISCOVER_COURSES | REFRESH_CODEX | VERIFY_API | REFRESH_GROK => start_source_work(id),
+        SHOW => {
+            let _ = ShowWindow(app().widget, SW_SHOWNOACTIVATE);
+        }
+        MONTH => show_calendar()?,
+        REFRESH => start_refresh(),
+        SETTINGS => show_settings()?,
+        QUIT => {
+            if app().busy {
+                notify(hwnd, "更新仍在进行，完成后可退出。");
+            } else {
+                let _ = DestroyWindow(app().widget);
+            }
+        }
+        GENERAL => show_general()?,
+        ADD_GROUP => show_group(None)?,
+        ADD_COURSE => show_course(None)?,
+        EDIT_SOURCE => edit_selected_source()?,
+        TOGGLE_SOURCE => {
+            if let Some((kind, i)) = selection() {
+                let a = app();
+                match kind.as_str() {
+                    "group" => a.settings.groups[i].enabled = !a.settings.groups[i].enabled,
+                    "course" => a.settings.courses[i].enabled = !a.settings.courses[i].enabled,
+                    "public" => {
+                        a.settings.public_sources[i].enabled = !a.settings.public_sources[i].enabled
+                    }
+                    "Codex" => a.settings.accounts.codex = !a.settings.accounts.codex,
+                    "Grok" => a.settings.accounts.grok = !a.settings.accounts.grok,
+                    _ => {}
+                }
+                a.settings.save(&a.paths)?;
+                refresh_source_list();
+                invalidate(a.widget);
+                invalidate(a.calendar);
+            }
+        }
+        LOGIN_MOOC => login("mooc", "https://www.icourse163.org/"),
+        LOGIN_GROK => login("grok", "https://grok.com/"),
+        BILLING => login(
+            "codex-billing",
+            "https://chatgpt.com/#settings/Subscription",
+        ),
+        ACCOUNT_CODEX => show_account("Codex")?,
+        ACCOUNT_GROK => show_account("Grok")?,
+        VALIDATE_CLI => {
+            if let Some((kind, i)) = selection() {
+                if kind == "group" {
+                    let a = app();
+                    let g = &mut a.settings.groups[i];
+                    let exe = &g.executable;
+                    let output = crate::process::bounded(
+                        exe,
+                        &["--calendar-contract".into()],
+                        &g.profile,
+                        &[],
+                        None,
+                        std::time::Duration::from_secs(10),
+                        65536,
+                    )?;
+                    let contract: serde_json::Value = serde_json::from_slice(&output)?;
+                    let pins: serde_json::Value =
+                        serde_json::from_str(include_str!("../config/connectors.lock.json"))?;
+                    if contract["provider"] != g.provider
+                        || contract["scoped"] != true
+                        || contract["revision"] != pins[&g.provider]["revision"]
+                    {
+                        bail!("该 CLI 未提供日历的精确权限绑定接口，请使用打包的连接器");
+                    }
+                    g.sha256 = hash(std::fs::read(exe)?);
+                    a.settings.save(&a.paths)?;
+                    notify(hwnd, "CLI 已验证。请确认账户目录与群 ID 后初始化。");
+                }
+            }
+        }
+        INITIALIZE_CLI => initialize_selected()?,
+        DATA_DIR => {
+            shell_open(&app().paths.root.to_string_lossy());
+        }
+        SAVE => save_form()?,
+        CANCEL => {
+            if !app().form_window.0.is_null() {
+                let h = app().form_window;
+                app().form_window = HWND::default();
+                app().form = None;
+                let _ = DestroyWindow(h);
+            }
+        }
+        NEW_EVENT => show_event(None)?,
+        REVIEW => {
+            app().review = !app().review;
+            app().agenda_scroll = 0;
+            invalidate(app().calendar);
+        }
+        BACK | NEXT => {
+            let a = app();
+            a.month = if id == NEXT {
+                (a.month + Duration::days(32)).with_day(1).unwrap()
+            } else {
+                (a.month - Duration::days(1)).with_day(1).unwrap()
+            };
+            invalidate(a.calendar);
+        }
+        TODAY => {
+            let a = app();
+            a.selected = today();
+            a.month = today().with_day(1).unwrap();
+            a.review = false;
+            invalidate(a.calendar);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+unsafe fn shell_open(url: &str) {
+    let _ = ShellExecuteW(
+        None,
+        w!("open"),
+        PCWSTR(wide(url).as_ptr()),
+        None,
+        None,
+        SW_SHOWNORMAL,
+    );
+}
+unsafe fn login(profile: &str, url: &str) {
+    if app().busy {
+        notify(app().settings_window, "请先完成当前连接或读取");
+        return;
+    }
+    app().busy = true;
+    let profile = profile.to_string();
+    let url = url.to_string();
+    let paths = app().paths.clone();
+    let hwnd = app().widget.0 as isize;
+    std::thread::spawn(move || {
+        let kind = if profile == "mooc" {
+            LOGIN_MOOC
+        } else if profile == "grok" {
+            LOGIN_GROK
+        } else {
+            BILLING
+        };
+        let scope = source_work_scope(kind);
+        let result = (|| -> Result<()> {
+            let bytes = crate::process::bounded(
+                &std::env::current_exe()?,
+                &["--login".into(), profile, url],
+                &paths.root,
+                &[],
+                None,
+                std::time::Duration::from_secs(660),
+                65536,
+            )?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if let Some(error) = value["error"].as_str() {
+                bail!("{error}");
+            }
+            Store::open(&paths.db())?.status(
+                scope,
+                "NeedsSetup",
+                "连接窗口已关闭；请读取课程列表或账户日期验证登录",
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            if let Ok(db) = Store::open(&paths.db()) {
+                let _ = db.status(scope, "Failed", &format!("登录未完成：{error}"));
+            }
+        }
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut _)),
+            SOURCE_DONE,
+            WPARAM(usize::from(result.is_err())),
+            LPARAM(kind as isize),
+        );
+    });
+    invalidate(app().settings_window);
+}
+unsafe fn edit_selected_source() -> Result<()> {
+    if let Some((kind, i)) = selection() {
+        match kind.as_str() {
+            "group" => show_group(Some(i))?,
+            "course" => show_course(Some(i))?,
+            "Codex" | "Grok" => show_account(&kind)?,
+            "public" => notify(
+                app().settings_window,
+                "可在 settings.toml 修改公开来源；启用 / 停用可直接在此操作。",
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+unsafe fn show_form(title: &str, action: FormAction, fields: Vec<Field>) -> Result<()> {
+    let a = app();
+    if !a.form_window.0.is_null() {
+        let _ = SetForegroundWindow(a.form_window);
+        return Ok(());
+    }
+    let rows = fields
+        .iter()
+        .map(|f| if f.multi { 94 } else { 62 })
+        .sum::<i32>();
+    let h = create_window(
+        "LightCalendarForm",
+        title,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        WS_EX_DLGMODALFRAME,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        760,
+        rows + 135,
+        Some(a.settings_window),
+    )?;
+    a.form_window = h;
+    let mut y = 18;
+    let mut controls = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        control(
+            h,
+            "STATIC",
+            &f.label,
+            0,
+            23,
+            y,
+            690,
+            21,
+            WINDOW_STYLE::default(),
+        )?;
+        y += 24;
+        let style = WS_BORDER
+            | WS_TABSTOP
+            | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
+            | if f.secret {
+                WINDOW_STYLE(ES_PASSWORD as u32)
+            } else {
+                WINDOW_STYLE::default()
+            }
+            | if f.multi {
+                WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32)
+            } else {
+                WINDOW_STYLE::default()
+            };
+        let input = control(
+            h,
+            if f.choices.is_empty() {
+                "EDIT"
+            } else {
+                "COMBOBOX"
+            },
+            &f.value,
+            1000 + i as u32,
+            23,
+            y,
+            690,
+            if !f.choices.is_empty() {
+                260
+            } else if f.multi {
+                62
+            } else {
+                27
+            },
+            if f.choices.is_empty() {
+                style
+            } else {
+                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32)
+            },
+        )?;
+        if f.choices.is_empty() {
+            SendMessageW(input, EM_SETLIMITTEXT, WPARAM(100000), LPARAM(0));
+        } else {
+            let mut selected = 0;
+            for (n, (key, label)) in f.choices.iter().enumerate() {
+                SendMessageW(
+                    input,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide(label).as_ptr() as isize),
+                );
+                if key == &f.value {
+                    selected = n;
+                }
+            }
+            SendMessageW(input, CB_SETCURSEL, WPARAM(selected), LPARAM(0));
+        }
+        controls.push(input);
+        y += if f.multi { 70 } else { 38 };
+    }
+    control(
+        h,
+        "BUTTON",
+        "保存",
+        SAVE,
+        490,
+        y + 5,
+        105,
+        33,
+        WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+    )?;
+    control(h, "BUTTON", "取消", CANCEL, 607, y + 5, 105, 33, WS_TABSTOP)?;
+    a.form = Some(Form {
+        action,
+        controls,
+        choices: fields.into_iter().map(|f| f.choices).collect(),
+    });
+    let _ = ShowWindow(h, SW_SHOW);
+    let _ = SetForegroundWindow(h);
+    if let Some(first) = a.form.as_ref().and_then(|f| f.controls.first()) {
+        let _ = SetFocus(Some(*first));
+    }
+    Ok(())
+}
+unsafe fn show_general() -> Result<()> {
+    let a = app();
+    let s = &a.settings;
+    let mut key = Field::new("DeepSeek API Key（留空保留已保存的 Key）", "");
+    key.secret = true;
+    show_form(
+        "日历 · 常规设置",
+        FormAction::General,
+        vec![
+            key,
+            Field::new("API 地址", &s.deepseek.base_url),
+            Field::new("模型", &s.deepseek.model),
+            Field::new("显示 / 隐藏快捷键", &s.hotkey),
+            Field::new("首次聊天回溯天数", s.backfill_days),
+            Field::choice(
+                "随 Windows 登录启动",
+                if s.startup { "true" } else { "false" },
+                &[("true", "开启"), ("false", "关闭")],
+            ),
+            Field::choice(
+                "自动读取 Codex 每周额度",
+                if s.accounts.codex { "true" } else { "false" },
+                &[("true", "开启"), ("false", "关闭")],
+            ),
+            Field::choice(
+                "自动读取 Grok 账户",
+                if s.accounts.grok { "true" } else { "false" },
+                &[("true", "开启"), ("false", "关闭")],
+            ),
+        ],
+    )
+}
+unsafe fn show_group(index: Option<usize>) -> Result<()> {
+    let a = app();
+    let g = index.map(|i| a.settings.groups[i].clone());
+    let get = |f: fn(&Group) -> String| g.as_ref().map(f).unwrap_or_default();
+    let default_exe = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .join("connectors")
+        .join("wx.exe");
+    show_form(
+        "日历 · 精确授权群",
+        FormAction::Group(index),
+        vec![
+            Field::choice(
+                "平台",
+                g.as_ref().map(|g| g.provider.as_str()).unwrap_or("wechat"),
+                &[("qq", "QQ"), ("wechat", "微信")],
+            ),
+            Field::new(
+                "账户 ID（需与已初始化的账户目录一致）",
+                get(|g| g.account.clone()),
+            ),
+            Field::new(
+                "精确群 ID（QQ 群号；微信 ID 以 @chatroom 结尾）",
+                get(|g| g.conversation_id.clone()),
+            ),
+            Field::new("显示名称", get(|g| g.name.clone())),
+            Field::new(
+                "连接器可执行文件",
+                g.as_ref()
+                    .map(|g| g.executable.clone())
+                    .unwrap_or(default_exe)
+                    .display(),
+            ),
+            Field::new(
+                "该账户的独立连接器配置目录",
+                g.as_ref()
+                    .map(|g| g.profile.clone())
+                    .unwrap_or_else(|| a.paths.profile("wechat"))
+                    .display(),
+            ),
+            Field::new(
+                "允许读取附件的目录（多个目录用 | 分隔）",
+                get(|g| {
+                    g.attachment_roots
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                }),
+            ),
+            Field::new(
+                "启用此群（是 / 否）",
+                if g.as_ref().is_none_or(|g| g.enabled) {
+                    "是"
+                } else {
+                    "否"
+                },
+            ),
+        ],
+    )
+}
+unsafe fn show_course(index: Option<usize>) -> Result<()> {
+    let course = index.map(|i| app().settings.courses[i].clone());
+    show_form(
+        "日历 · 课程提醒",
+        FormAction::Course(index),
+        vec![
+            Field::new(
+                "课程名称",
+                course.as_ref().map(|c| c.name.as_str()).unwrap_or(""),
+            ),
+            Field::new(
+                "课程学习页链接（粘贴包含 tid= 的完整网址）",
+                course.as_ref().map(|c| c.url.as_str()).unwrap_or(""),
+            ),
+            Field::new(
+                "教学学期（链接已有 tid 时可留空）",
+                course.as_ref().map(|c| c.term_id.as_str()).unwrap_or(""),
+            ),
+            Field::choice(
+                "此课程提醒",
+                if course.as_ref().is_none_or(|c| c.enabled) {
+                    "true"
+                } else {
+                    "false"
+                },
+                &[("true", "开启"), ("false", "静音")],
+            ),
+        ],
+    )
+}
+unsafe fn show_account(provider: &str) -> Result<()> {
+    let a = app();
+    let account = a
+        .accounts
+        .iter()
+        .find(|x| x.provider == provider)
+        .cloned()
+        .unwrap_or_else(|| AccountSnapshot {
+            provider: provider.into(),
+            ..Default::default()
+        });
+    show_form(
+        &format!("日历 · {provider} 日期"),
+        FormAction::Account(provider.into()),
+        vec![
+            Field::new("账户备注", &account.account),
+            Field::new(
+                if provider == "Codex" {
+                    "下次每周额度重置（YYYY-MM-DD HH:MM，北京时间；可留空）"
+                } else {
+                    "下次额度重置（YYYY-MM-DD HH:MM，北京时间；可留空）"
+                },
+                account
+                    .resets
+                    .first()
+                    .map(|q| Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai))
+                    .unwrap_or_default(),
+            ),
+            Field::new(
+                "会员续费 / 到期日期（YYYY-MM-DD 或 YYYY-MM-DD HH:MM）",
+                account
+                    .membership_date
+                    .as_ref()
+                    .map(|m| m.label(chrono_tz::Asia::Shanghai))
+                    .unwrap_or_default(),
+            ),
+            Field::choice(
+                "日期含义",
+                if account.membership_kind.is_empty() {
+                    "expiry"
+                } else {
+                    &account.membership_kind
+                },
+                &[("renewal", "自动续费"), ("expiry", "访问权限到期")],
+            ),
+            Field::new(
+                "会员本期开始日期（可留空）",
+                account
+                    .period_start
+                    .as_ref()
+                    .map(|m| m.label(chrono_tz::Asia::Shanghai))
+                    .unwrap_or_default(),
+            ),
+        ],
+    )
+}
+unsafe fn show_event(id: Option<String>) -> Result<()> {
+    let a = app();
+    let event = id
+        .as_ref()
+        .and_then(|id| a.events.iter().find(|e| &e.id == id))
+        .cloned();
+    let get = |f: fn(&Event) -> String| event.as_ref().map(f).unwrap_or_default();
+    let mut notes = Field::new(
+        "备注与来源",
+        get(|e| {
+            format!(
+                "{}{}{}",
+                e.notes,
+                if e.source_url.is_empty() { "" } else { "\r\n" },
+                e.source_url
+            )
+        }),
+    );
+    notes.multi = true;
+    let category = get(|e| {
+        serde_json::to_value(&e.category)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .into()
+    });
+    show_form(
+        "日历 · 事件详情 / 编辑",
+        FormAction::Event(id),
+        vec![
+            Field::new("标题", get(|e| e.title.clone())),
+            Field::choice(
+                "类型",
+                if category.is_empty() {
+                    "other"
+                } else {
+                    &category
+                },
+                &[
+                    ("lab_report", "实验报告"),
+                    ("exam", "考试"),
+                    ("class_change", "课程变动"),
+                    ("mooc_quiz", "MOOC 测验"),
+                    ("mooc_assignment", "MOOC 作业"),
+                    ("peer_review", "MOOC 互评"),
+                    ("model_release", "模型发布"),
+                    ("token_giveaway", "Token 活动"),
+                    ("internship", "实习活动"),
+                    ("quota_reset", "额度重置"),
+                    ("membership", "会员日期"),
+                    ("other", "其他"),
+                ],
+            ),
+            Field::new(
+                "开始（YYYY-MM-DD 或 YYYY-MM-DD HH:MM；可留空）",
+                event
+                    .as_ref()
+                    .and_then(|e| e.start.as_ref())
+                    .map(|m| m.label(chrono_tz::Asia::Shanghai))
+                    .unwrap_or_default(),
+            ),
+            Field::new(
+                "结束（YYYY-MM-DD 或 YYYY-MM-DD HH:MM；可留空）",
+                event
+                    .as_ref()
+                    .and_then(|e| e.end.as_ref())
+                    .map(|m| m.label(chrono_tz::Asia::Shanghai))
+                    .unwrap_or_default(),
+            ),
+            Field::new(
+                "截止时间（YYYY-MM-DD 或 YYYY-MM-DD HH:MM；可留空）",
+                event
+                    .as_ref()
+                    .and_then(|e| e.deadline.as_ref())
+                    .map(|m| m.label(chrono_tz::Asia::Shanghai))
+                    .unwrap_or_default(),
+            ),
+            Field::choice(
+                "状态",
+                event
+                    .as_ref()
+                    .map(|e| e.status.as_str())
+                    .unwrap_or("active"),
+                &[
+                    ("active", "进行中"),
+                    ("completed", "已完成"),
+                    ("dismissed", "不再显示"),
+                    ("cancelled", "已取消"),
+                    ("review", "待确认"),
+                ],
+            ),
+            notes,
+        ],
+    )
+}
+pub fn input_moment(value: &str) -> Result<Option<Moment>> {
+    use chrono::TimeZone;
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d") {
+        return Ok(Some(Moment {
+            value: d.to_string(),
+            date_only: true,
+        }));
+    }
+    if let Some(d) = ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"]
+        .iter()
+        .find_map(|fmt| chrono::NaiveDateTime::parse_from_str(value.trim(), fmt).ok())
+    {
+        return Ok(Some(Moment::instant(
+            chrono_tz::Asia::Shanghai
+                .from_local_datetime(&d)
+                .single()
+                .context("时间无效")?
+                .timestamp(),
+        )));
+    }
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(value.trim()) {
+        return Ok(Some(Moment::instant(d.timestamp())));
+    }
+    bail!("日期格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM")
+}
+unsafe fn get_text(hwnd: HWND) -> String {
+    let n = GetWindowTextLengthW(hwnd);
+    let mut buf = vec![0u16; n as usize + 1];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+fn yes(s: &str) -> bool {
+    ["是", "true", "yes", "1"].contains(&s.trim())
+}
+unsafe fn save_form() -> Result<()> {
+    let a = app();
+    let form = a.form.as_ref().context("没有待保存的表单")?;
+    let values: Vec<String> = form
+        .controls
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let label = get_text(*h).trim().to_string();
+            form.choices[i]
+                .iter()
+                .find(|(_, text)| text == &label)
+                .map(|(key, _)| key.clone())
+                .unwrap_or(label)
+        })
+        .collect();
+    let action = form.action.clone();
+    match action {
+        FormAction::General => {
+            let mut s = a.settings.clone();
+            s.deepseek.base_url = values[1].clone();
+            s.deepseek.model = values[2].clone();
+            s.hotkey = values[3].clone();
+            s.backfill_days = values[4].parse()?;
+            s.startup = yes(&values[5]);
+            s.accounts.codex = yes(&values[6]);
+            s.accounts.grok = yes(&values[7]);
+            s.configured = true;
+            s.validate()?;
+            let (mods, key) = platform::parse_hotkey(&s.hotkey)?;
+            if s.hotkey != a.settings.hotkey {
+                RegisterHotKey(Some(a.widget), 2, mods, key).context("快捷键已被其他应用占用")?;
+                let _ = UnregisterHotKey(Some(a.widget), 1);
+                let _ = UnregisterHotKey(Some(a.widget), 2);
+                RegisterHotKey(Some(a.widget), 1, mods, key)?;
+            }
+            if !values[0].is_empty() {
+                platform::protect(&a.paths, &values[0])?;
+            }
+            platform::startup(s.startup)?;
+            s.save(&a.paths)?;
+            a.settings = s;
+            a.message = "设置已保存 · 可立即刷新".into();
+        }
+        FormAction::Group(index) => {
+            let old = index.map(|i| a.settings.groups[i].clone());
+            let group = Group {
+                provider: values[0].clone(),
+                account: values[1].clone(),
+                conversation_id: values[2].clone(),
+                name: values[3].clone(),
+                executable: PathBuf::from(&values[4]),
+                profile: PathBuf::from(&values[5]),
+                sha256: old
+                    .filter(|g| g.executable == std::path::Path::new(&values[4]))
+                    .map(|g| g.sha256)
+                    .unwrap_or_default(),
+                attachment_roots: values[6]
+                    .split('|')
+                    .filter(|x| !x.trim().is_empty())
+                    .map(|x| PathBuf::from(x.trim()))
+                    .collect(),
+                enabled: yes(&values[7]),
+            };
+            std::fs::create_dir_all(&group.profile)?;
+            let mut s = a.settings.clone();
+            if let Some(i) = index {
+                s.groups[i] = group
+            } else {
+                s.groups.push(group)
+            }
+            s.save(&a.paths)?;
+            a.settings = s;
+        }
+        FormAction::Course(index) => {
+            let url = url::Url::parse(&values[1])?;
+            let id = regex::Regex::new(r"/(?:mooc/|spoc/)?learn/([^/]+)")
+                .unwrap()
+                .captures(url.path())
+                .map(|c| c[1].to_string())
+                .context("请使用课程的学习页链接")?;
+            let term_id = if values[2].is_empty() {
+                url.query_pairs()
+                    .find(|(k, _)| k == "tid")
+                    .map(|(_, v)| v.into_owned())
+                    .context("课程链接缺少教学学期 tid")?
+            } else {
+                values[2].clone()
+            };
+            let course = Course {
+                id,
+                term_id,
+                name: values[0].clone(),
+                url: values[1].clone(),
+                enabled: yes(&values[3]),
+            };
+            let mut settings = a.settings.clone();
+            if let Some(i) = index {
+                settings.courses[i] = course;
+            } else if let Some(existing) = settings
+                .courses
+                .iter_mut()
+                .find(|c| c.id == course.id && c.term_id == course.term_id)
+            {
+                *existing = course;
+            } else {
+                settings.courses.push(course);
+            }
+            settings.save(&a.paths)?;
+            a.settings = settings;
+            refresh_course_list();
+        }
+        FormAction::Account(provider) => {
+            let mut account = a
+                .accounts
+                .iter()
+                .find(|x| x.provider == provider)
+                .cloned()
+                .unwrap_or_default();
+            account.provider = provider;
+            account.account = values[0].clone();
+            account.fetched_at = Utc::now().timestamp();
+            account.stale = false;
+            if let Some(m) = input_moment(&values[1])? {
+                if m.date_only {
+                    bail!("额度重置需填写精确时间，不能将未注明时间的日期解释为零点");
+                }
+                account.resets = vec![Quota {
+                    id: "manual".into(),
+                    label: if account.provider == "Codex" {
+                        "每周额度 · 手动日期"
+                    } else {
+                        "手动日期"
+                    }
+                    .into(),
+                    resets_at: m.timestamp(chrono_tz::Asia::Shanghai)?,
+                    window_minutes: if account.provider == "Codex" {
+                        Some(CODEX_WEEKLY_WINDOW_MINUTES)
+                    } else {
+                        None
+                    },
+                    used_percent: None,
+                }];
+            } else {
+                account.resets.clear();
+            }
+            account.membership_date = input_moment(&values[2])?;
+            account.membership_kind = values[3].clone();
+            if !["renewal", "expiry"].contains(&account.membership_kind.as_str()) {
+                bail!("日期含义应为 renewal 或 expiry");
+            }
+            account.period_start = input_moment(&values[4])?;
+            a.db.account(&account)?;
+            a.accounts = a.db.accounts()?;
+            a.events = a.db.events()?;
+        }
+        FormAction::Event(id) => {
+            let mut event = id
+                .as_ref()
+                .and_then(|id| a.events.iter().find(|e| &e.id == id))
+                .cloned()
+                .unwrap_or_else(|| Event {
+                    id: format!(
+                        "manual:{}",
+                        hash(format!(
+                            "{}:{}",
+                            Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                            values[0]
+                        ))
+                    ),
+                    title: String::new(),
+                    category: Category::Other,
+                    start: None,
+                    end: None,
+                    deadline: None,
+                    quota_window_minutes: None,
+                    timezone: default_zone(),
+                    status: "active".into(),
+                    uncertain: false,
+                    notes: String::new(),
+                    source_ids: vec![],
+                    source_url: String::new(),
+                    manually_edited: true,
+                });
+            event.title = values[0].clone();
+            event.category = serde_json::from_value(serde_json::Value::String(values[1].clone()))
+                .context("未知事件类型")?;
+            event.start = input_moment(&values[2])?;
+            event.end = input_moment(&values[3])?;
+            event.deadline = input_moment(&values[4])?;
+            event.status = values[5].clone();
+            event.notes = values[6].clone();
+            event.manually_edited = true;
+            event.uncertain = event.status == "review";
+            event.validate()?;
+            a.db.save_event(&event)?;
+            a.events = a.db.events()?;
+        }
+    }
+    let h = a.form_window;
+    a.form_window = HWND::default();
+    a.form = None;
+    let _ = DestroyWindow(h);
+    refresh_source_list();
+    invalidate(a.widget);
+    invalidate(a.calendar);
+    Ok(())
+}
+unsafe fn initialize_selected() -> Result<()> {
+    let Some((kind, index)) = selection() else {
+        return Ok(());
+    };
+    if kind != "group" {
+        bail!("请先选择授权群");
+    }
+    let g = app().settings.groups[index].clone();
+    if g.sha256.is_empty() {
+        bail!("请先验证 CLI");
+    }
+    let title="连接器首次初始化会读取你指定账户的本机数据库以建立读取配置。只在此处同意后执行，后续日历仅读取授权群。继续？";
+    if MessageBoxW(
+        Some(app().settings_window),
+        PCWSTR(wide(title).as_ptr()),
+        w!("本机账户初始化"),
+        MB_YESNO | MB_ICONQUESTION,
+    ) != IDYES
+    {
+        return Ok(());
+    }
+    let args = if g.provider == "qq" {
+        vec![
+            "init".into(),
+            "--account".into(),
+            g.account.clone(),
+            "--consent-decrypt".into(),
+            "--json".into(),
+        ]
+    } else {
+        vec!["init".into()]
+    };
+    let output = crate::process::bounded(
+        &g.executable,
+        &args,
+        &g.profile,
+        &[
+            (
+                "CALENDAR_CONNECTOR_HOME",
+                g.profile.to_string_lossy().into_owned(),
+            ),
+            ("CALENDAR_ACCOUNT", g.account.clone()),
+        ],
+        None,
+        std::time::Duration::from_secs(120),
+        1024 * 1024,
+    )?;
+    if output.is_empty() {
+        notify(app().settings_window, "初始化已完成。可立即刷新。");
+    } else {
+        notify(app().settings_window,"初始化命令已完成。若来源状态仍提示配置缺失，请在数据目录中的连接器配置检查数据库路径。");
+    }
+    Ok(())
+}

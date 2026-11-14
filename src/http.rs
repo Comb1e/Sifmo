@@ -1,0 +1,158 @@
+use crate::platform::wide;
+use anyhow::{bail, Context, Result};
+use windows::{core::*, Win32::Networking::WinHttp::*};
+
+struct Internet(*mut std::ffi::c_void);
+impl Drop for Internet {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = WinHttpCloseHandle(self.0);
+        }
+    }
+}
+pub struct Response {
+    pub status: u32,
+    pub bytes: Vec<u8>,
+}
+pub fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout: u32,
+    limit: usize,
+) -> Result<Response> {
+    let u = url::Url::parse(url)?;
+    if u.scheme() != "https" {
+        bail!("仅支持 HTTPS 请求");
+    }
+    let host = wide(u.host_str().context("URL 缺少主机")?);
+    let path = wide(&format!(
+        "{}{}",
+        u.path(),
+        u.query().map(|s| format!("?{s}")).unwrap_or_default()
+    ));
+    unsafe {
+        let session = Internet(WinHttpOpen(
+            w!("LightCalendar/0.1"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            None,
+            None,
+            0,
+        ));
+        if session.0.is_null() {
+            bail!("WinHTTP 初始化失败");
+        }
+        WinHttpSetTimeouts(
+            session.0,
+            10000,
+            10000,
+            timeout as i32 * 1000,
+            timeout as i32 * 1000,
+        )?;
+        let connect = Internet(WinHttpConnect(
+            session.0,
+            PCWSTR(host.as_ptr()),
+            u.port_or_known_default().unwrap_or(443),
+            0,
+        ));
+        if connect.0.is_null() {
+            bail!("HTTP 连接失败");
+        }
+        let req = Internet(WinHttpOpenRequest(
+            connect.0,
+            PCWSTR(wide(method).as_ptr()),
+            PCWSTR(path.as_ptr()),
+            None,
+            None,
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            bail!("HTTP 请求创建失败");
+        }
+        let header_text = wide(
+            &headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}\r\n"))
+                .collect::<String>(),
+        );
+        WinHttpSendRequest(
+            req.0,
+            Some(&header_text[..header_text.len() - 1]),
+            if body.is_empty() {
+                None
+            } else {
+                Some(body.as_ptr() as *const _)
+            },
+            body.len() as u32,
+            body.len() as u32,
+            0,
+        )?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())?;
+        let mut status = 0u32;
+        let mut size = 4;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            None,
+            Some(&mut status as *mut _ as *mut _),
+            &mut size,
+            std::ptr::null_mut(),
+        )?;
+        let mut bytes = Vec::new();
+        loop {
+            let mut avail = 0;
+            WinHttpQueryDataAvailable(req.0, &mut avail)?;
+            if avail == 0 {
+                break;
+            }
+            if bytes.len() + avail as usize > limit {
+                bail!("HTTP 响应超过配置上限");
+            }
+            let offset = bytes.len();
+            bytes.resize(offset + avail as usize, 0);
+            let mut read = 0;
+            WinHttpReadData(
+                req.0,
+                bytes[offset..].as_mut_ptr() as *mut _,
+                avail,
+                &mut read,
+            )?;
+            bytes.truncate(offset + read as usize);
+            if read == 0 {
+                break;
+            }
+        }
+        Ok(Response { status, bytes })
+    }
+}
+pub fn json(
+    settings: &crate::config::Settings,
+    path: &str,
+    value: &serde_json::Value,
+    key: &str,
+) -> Result<serde_json::Value> {
+    let response = request(
+        "POST",
+        &format!(
+            "{}{}",
+            settings.deepseek.base_url.trim_end_matches('/'),
+            path
+        ),
+        &[
+            ("Content-Type", "application/json".into()),
+            ("Authorization", format!("Bearer {key}")),
+        ],
+        &serde_json::to_vec(value)?,
+        settings.request_timeout_seconds,
+        settings.max_response_bytes,
+    )?;
+    if !(200..300).contains(&response.status) {
+        bail!(
+            "DeepSeek HTTP {}（请检查 API Key、余额与模型设置）",
+            response.status
+        );
+    }
+    Ok(serde_json::from_slice(&response.bytes)?)
+}
