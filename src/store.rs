@@ -3,6 +3,12 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatCursor {
+    pub covered_through: i64,
+    pub pending_before: Option<i64>,
+    pub held_through: Option<i64>,
+}
 pub struct Store {
     pub db: Connection,
 }
@@ -22,6 +28,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,body TEXT NOT NULL,manual INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS source_status(scope TEXT PRIMARY KEY,state TEXT NOT NULL,message TEXT NOT NULL,updated INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS checkpoints(scope TEXT PRIMARY KEY,stamp INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS chat_cursor(scope TEXT PRIMARY KEY,covered_through INTEGER NOT NULL,pending_before INTEGER,held_through INTEGER);
             CREATE TABLE IF NOT EXISTS accounts(provider TEXT PRIMARY KEY,body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS attachment_cache(hash TEXT PRIMARY KEY,text TEXT NOT NULL);",
         )?;
@@ -143,18 +150,32 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn checkpoint(&self, scope: &str) -> Result<Option<i64>> {
+    pub fn set_checkpoint(&self, scope: &str, stamp: i64) -> Result<()> {
+        self.db.execute("INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET stamp=MAX(stamp,excluded.stamp)",params![scope,stamp])?;
+        Ok(())
+    }
+    pub fn chat_cursor(&self, scope: &str) -> Result<Option<ChatCursor>> {
         Ok(self
             .db
             .query_row(
-                "SELECT stamp FROM checkpoints WHERE scope=?",
+                "SELECT covered_through,pending_before,held_through FROM chat_cursor WHERE scope=?",
                 [scope],
-                |r| r.get(0),
+                |row| {
+                    Ok(ChatCursor {
+                        covered_through: row.get(0)?,
+                        pending_before: row.get(1)?,
+                        held_through: row.get(2)?,
+                    })
+                },
             )
             .optional()?)
     }
-    pub fn set_checkpoint(&self, scope: &str, stamp: i64) -> Result<()> {
-        self.db.execute("INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET stamp=MAX(stamp,excluded.stamp)",params![scope,stamp])?;
+    pub fn set_chat_cursor(&self, scope: &str, cursor: &ChatCursor) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO chat_cursor(scope,covered_through,pending_before,held_through) VALUES(?,?,?,?)
+             ON CONFLICT(scope) DO UPDATE SET covered_through=excluded.covered_through,pending_before=excluded.pending_before,held_through=excluded.held_through",
+            params![scope, cursor.covered_through, cursor.pending_before, cursor.held_through],
+        )?;
         Ok(())
     }
     pub fn status(&self, scope: &str, state: &str, message: &str) -> Result<()> {

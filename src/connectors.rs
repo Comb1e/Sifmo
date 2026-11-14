@@ -1,12 +1,92 @@
-use crate::{config::*, model::*, store::Store};
+use crate::{
+    config::*,
+    model::*,
+    store::{ChatCursor, Store},
+};
 use anyhow::{bail, Context, Result};
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use serde_json::{json, Value};
 use std::{fs, time::Duration as Timeout};
 
 pub struct Collected {
     pub items: Vec<SourceItem>,
     pub checkpoint: i64,
+    pub chat_cursor: Option<ChatCursor>,
+    pub note: String,
+}
+pub struct ChatWindow {
+    pub since: i64,
+    pub until: i64,
+}
+pub fn next_chat_window(cursor: Option<&ChatCursor>, now: i64) -> ChatWindow {
+    match cursor {
+        None => ChatWindow {
+            since: 0,
+            until: now,
+        },
+        Some(cursor) => ChatWindow {
+            since: cursor.covered_through.max(0),
+            until: cursor
+                .pending_before
+                .map(|bound| bound.saturating_sub(1))
+                .unwrap_or(now),
+        },
+    }
+}
+pub fn advance_chat_cursor(
+    previous: Option<&ChatCursor>,
+    until: i64,
+    timestamps: &[i64],
+    reached_end: bool,
+) -> ChatCursor {
+    let pending = previous.and_then(|cursor| cursor.pending_before);
+    let no_progress = pending.is_some_and(|bound| timestamps.iter().all(|stamp| *stamp >= bound));
+    if reached_end || timestamps.is_empty() || no_progress {
+        let held = previous
+            .and_then(|cursor| cursor.held_through)
+            .unwrap_or(until);
+        let newest = timestamps.iter().copied().max().unwrap_or(held);
+        let covered = previous.map(|cursor| cursor.covered_through).unwrap_or(0);
+        ChatCursor {
+            covered_through: held.max(newest).max(covered),
+            pending_before: None,
+            held_through: None,
+        }
+    } else {
+        let oldest = timestamps.iter().copied().min().unwrap_or(until);
+        let newest = timestamps.iter().copied().max().unwrap_or(oldest);
+        let held = previous
+            .and_then(|cursor| cursor.held_through)
+            .unwrap_or(newest)
+            .max(newest);
+        ChatCursor {
+            covered_through: previous.map(|cursor| cursor.covered_through).unwrap_or(0),
+            pending_before: Some(oldest),
+            held_through: Some(held),
+        }
+    }
+}
+pub fn format_chat_read(cursor: Option<&ChatCursor>, zone: chrono_tz::Tz) -> String {
+    let Some(cursor) = cursor else {
+        return "尚未读取".into();
+    };
+    if cursor.pending_before.is_some() {
+        let stamp = cursor.held_through.unwrap_or(cursor.covered_through);
+        if stamp <= 0 {
+            return "更早的记录仍在读取".into();
+        }
+        return format!(
+            "已读到 {}，更早的仍在读取",
+            Moment::instant(stamp).label(zone)
+        );
+    }
+    if cursor.covered_through <= 0 {
+        return "尚未读取".into();
+    }
+    format!(
+        "已读到 {}",
+        Moment::instant(cursor.covered_through).label(zone)
+    )
 }
 pub trait Connector {
     fn scope(&self) -> String;
@@ -34,12 +114,12 @@ impl Connector for Chat<'_> {
         }
         fs::create_dir_all(&g.profile)?;
         let scope = self.scope();
-        let since = db
-            .checkpoint(&scope)?
-            .unwrap_or_else(|| (Utc::now() - Duration::days(s.backfill_days)).timestamp())
-            - s.overlap_hours * 3600;
+        let previous = db.chat_cursor(&scope)?;
+        let until_now = Utc::now().timestamp();
+        let window = next_chat_window(previous.as_ref(), until_now);
+        let since = window.since;
+        let until = window.until;
         let date = since.to_string();
-        let until = Utc::now().timestamp();
         // Bundled patches enforce exact account + group identity before the history query.
         let mut environment = vec![
             (
@@ -50,8 +130,9 @@ impl Connector for Chat<'_> {
             ("CALENDAR_GROUP_ID", g.conversation_id.clone()),
         ];
         let mut items = Vec::new();
+        let mut seen = Vec::new();
         let mut offset = 0;
-        let mut checkpoint = Utc::now().timestamp();
+        let mut reached_end = false;
         loop {
             let id = if g.provider == "qq" {
                 format!("group:{}", g.conversation_id)
@@ -118,10 +199,10 @@ impl Connector for Chat<'_> {
                 if timestamp == 0 {
                     bail!("CLI 消息缺少时间戳，未推进检查点");
                 }
-                let identity = message_identity(&scope, &mid, timestamp, m);
-                if timestamp < since {
+                if timestamp > until || (since > 0 && timestamp < since) {
                     continue;
                 }
+                let identity = message_identity(&scope, &mid, timestamp, m);
                 let attachments = allowed_attachments(g, m, s.max_attachment_bytes);
                 items.push(SourceItem {
                     id: format!("chat:{identity}"),
@@ -133,20 +214,34 @@ impl Connector for Chat<'_> {
                     url: String::new(),
                     attachments,
                 });
-                checkpoint = checkpoint.max(timestamp);
+                seen.push(timestamp);
             }
             if messages.len() < 200 {
+                reached_end = true;
                 break;
             }
             offset += 200;
             if offset >= s.max_items_per_run {
-                bail!("历史记录超过单次上限，请缩短首次回溯范围；检查点未推进");
+                break;
             }
         }
         if g.provider == "wechat" {
             items.extend(wechat_images(g, s, &environment, since, until)?);
         }
-        Ok(Collected { items, checkpoint })
+        let cursor = advance_chat_cursor(previous.as_ref(), until, &seen, reached_end);
+        let note = if cursor.pending_before.is_some() {
+            "本次读取达到上限，已记下进度，下次继续更早的记录".to_string()
+        } else {
+            let label = Moment::instant(cursor.covered_through).label(chrono_tz::Asia::Shanghai);
+            format!("已读到 {label}，之后只读取新的消息")
+        };
+        let checkpoint = cursor.covered_through;
+        Ok(Collected {
+            items,
+            checkpoint,
+            chat_cursor: Some(cursor),
+            note,
+        })
     }
 }
 pub(crate) fn cli_failure(g: &Group, output: &crate::process::Captured) -> String {
@@ -189,6 +284,203 @@ pub(crate) fn confirm_wechat_group(group: &Group, value: &Value) -> Result<()> {
     } else {
         bail!("NeedsSetup: 没有找到与所填名称完全一致的唯一微信群")
     }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedGroup {
+    pub conversation_id: String,
+    pub name: String,
+}
+pub fn parse_group_list(provider: &str, value: &Value, limit: usize) -> Result<Vec<ListedGroup>> {
+    let (rows, total) = if let Some(rows) = value.as_array() {
+        (rows, rows.len())
+    } else {
+        let rows = value
+            .get("groups")
+            .and_then(Value::as_array)
+            .or_else(|| value.get("contacts").and_then(Value::as_array))
+            .context("群列表缺少数组")?;
+        let total = value
+            .get("total")
+            .and_then(Value::as_u64)
+            .map(|count| count as usize)
+            .unwrap_or(rows.len());
+        (rows, total)
+    };
+    if limit == 0 || rows.len() >= limit || total > rows.len() {
+        bail!("群列表达到上限，未保存不完整的列表");
+    }
+    let mut listed = Vec::new();
+    for row in rows {
+        let Some((id, name)) = listed_identity(provider, row) else {
+            continue;
+        };
+        if listed
+            .iter()
+            .any(|group: &ListedGroup| group.conversation_id == id)
+        {
+            continue;
+        }
+        listed.push(ListedGroup {
+            conversation_id: id,
+            name,
+        });
+    }
+    Ok(listed)
+}
+fn listed_identity(provider: &str, row: &Value) -> Option<(String, String)> {
+    if provider == "wechat" {
+        let username = row
+            .get("username")
+            .and_then(Value::as_str)
+            .or_else(|| row.get("id").and_then(Value::as_str))?;
+        if !username.ends_with("@chatroom") || !valid_wechat_group(username) {
+            return None;
+        }
+        let display = row
+            .get("display")
+            .and_then(Value::as_str)
+            .or_else(|| row.get("name").and_then(Value::as_str))
+            .unwrap_or(username)
+            .trim();
+        let name = if display.is_empty() {
+            username.to_string()
+        } else {
+            display.to_string()
+        };
+        return Some((username.to_string(), name));
+    }
+    if row
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind != "group")
+    {
+        return None;
+    }
+    let raw = row.get("id").and_then(Value::as_str)?;
+    let id = raw.strip_prefix("group:").unwrap_or(raw).to_string();
+    if !valid_qq_group(&id) {
+        return None;
+    }
+    let name = row
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .trim();
+    let name = if name.is_empty() {
+        id.clone()
+    } else {
+        name.to_string()
+    };
+    Some((id, name))
+}
+fn apply_listed_account(group: &mut Group, account: &ChatAccount, name: &str) {
+    group.name = name.to_string();
+    group.executable = account.executable.clone();
+    group.profile = account.profile.clone();
+    group.sha256 = account.sha256.clone();
+    group.attachment_roots = account.attachment_roots.clone();
+}
+fn unique_wechat_name(
+    groups: &[Group],
+    account: &ChatAccount,
+    item: &ListedGroup,
+) -> Option<usize> {
+    if account.provider != "wechat" {
+        return None;
+    }
+    let mut matches = groups.iter().enumerate().filter(|(_, group)| {
+        group.provider == account.provider
+            && group.account == account.account
+            && !group.conversation_id.ends_with("@chatroom")
+            && group.conversation_id.trim() == item.name
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+pub fn merge_listed_groups(groups: &mut Vec<Group>, account: &ChatAccount, listed: &[ListedGroup]) {
+    for item in listed {
+        if let Some(existing) = groups.iter_mut().find(|group| {
+            group.provider == account.provider
+                && group.account == account.account
+                && group.conversation_id == item.conversation_id
+        }) {
+            apply_listed_account(existing, account, &item.name);
+        } else if let Some(index) = unique_wechat_name(groups, account, item) {
+            groups[index].conversation_id = item.conversation_id.clone();
+            apply_listed_account(&mut groups[index], account, &item.name);
+        } else {
+            groups.push(Group {
+                provider: account.provider.clone(),
+                account: account.account.clone(),
+                conversation_id: item.conversation_id.clone(),
+                name: item.name.clone(),
+                executable: account.executable.clone(),
+                profile: account.profile.clone(),
+                sha256: account.sha256.clone(),
+                attachment_roots: account.attachment_roots.clone(),
+                enabled: false,
+            });
+        }
+    }
+}
+pub fn list_groups(
+    account: &ChatAccount,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<Vec<ListedGroup>> {
+    let limit_text = limit.to_string();
+    let args = if account.provider == "qq" {
+        vec![
+            "contacts".into(),
+            "--kind".into(),
+            "group".into(),
+            "--limit".into(),
+            limit_text,
+            "--json".into(),
+        ]
+    } else if account.provider == "wechat" {
+        vec![
+            "groups".into(),
+            "--limit".into(),
+            limit_text,
+            "--json".into(),
+        ]
+    } else {
+        bail!("未知聊天平台");
+    };
+    let home = account.profile.to_string_lossy().into_owned();
+    let output = crate::process::capture(
+        &account.executable,
+        &args,
+        &account.profile,
+        &[
+            ("CALENDAR_CONNECTOR_HOME", home.clone()),
+            ("CALENDAR_ACCOUNT", account.account.clone()),
+        ],
+        None,
+        Timeout::from_secs(120),
+        max_bytes,
+    );
+    if account.provider == "wechat" {
+        let _ = crate::process::bounded(
+            &account.executable,
+            &["daemon".into(), "stop".into()],
+            &account.profile,
+            &[("CALENDAR_CONNECTOR_HOME", home)],
+            None,
+            Timeout::from_secs(5),
+            65536,
+        );
+    }
+    let output = output?;
+    if !output.success {
+        bail!(
+            "NeedsSetup: 获取群列表失败（退出码 {}），请先初始化并登录该账户",
+            output.code
+        );
+    }
+    let value: Value = serde_json::from_slice(&output.stdout).context("群列表不是 JSON")?;
+    parse_group_list(&account.provider, &value, limit)
 }
 pub fn history_messages(value: &Value) -> Result<&Vec<Value>> {
     value
@@ -350,7 +642,7 @@ fn wechat_images(
         }
         offset += 200;
         if offset >= s.max_items_per_run {
-            bail!("微信图片超过单次上限，未推进检查点");
+            break;
         }
     }
     Ok(items)
@@ -439,6 +731,8 @@ pub fn public(s: &Settings, source: &PublicSource, key: Option<&str>) -> Result<
     Ok(Collected {
         items,
         checkpoint: now,
+        chat_cursor: None,
+        note: String::new(),
     })
 }
 fn discover(s: &Settings, source: &PublicSource, key: &str) -> Result<Vec<SourceItem>> {
@@ -795,6 +1089,8 @@ pub fn course(paths: &Paths, c: &Course) -> Result<Collected> {
             attachments: vec![],
         }],
         checkpoint: Utc::now().timestamp(),
+        chat_cursor: None,
+        note: String::new(),
     })
 }
 

@@ -7,11 +7,14 @@ use std::{
     time::Duration,
 };
 
-pub fn selected<'a>(selection: Option<(&str, usize)>, groups: &'a [Group]) -> Result<&'a Group> {
-    let Some(("group", index)) = selection else {
-        bail!("请先添加授权群，并单击列表中的群，再验证或初始化账户");
+pub fn selected_account<'a>(
+    selection: Option<(&str, usize)>,
+    accounts: &'a [ChatAccount],
+) -> Result<&'a ChatAccount> {
+    let Some(("account", index)) = selection else {
+        bail!("请先添加账户，并单击列表中的账户，再验证、初始化或获取群列表");
     };
-    groups.get(index).context("授权群已变更，请重新选择")
+    accounts.get(index).context("账户已变更，请重新选择")
 }
 pub fn defaults(group: &mut Group, paths: &Paths, executable: &Path) {
     let folder = executable
@@ -103,48 +106,101 @@ pub fn retain_verified_connectors(settings: &mut Settings, install_dir: &Path) -
         contract_hash(executable, provider, cwd)
     })
 }
+fn retain_binding(
+    provider: &str,
+    executable: &mut PathBuf,
+    sha256: &mut String,
+    install_dir: &Path,
+    trust: &mut impl FnMut(&Path, &str) -> Result<String>,
+) -> bool {
+    let probe = Group {
+        provider: provider.to_string(),
+        account: String::new(),
+        conversation_id: if provider == "qq" {
+            "0".into()
+        } else {
+            "binding@chatroom".into()
+        },
+        name: String::new(),
+        executable: executable.clone(),
+        profile: PathBuf::new(),
+        sha256: sha256.clone(),
+        attachment_roots: vec![],
+        enabled: false,
+    };
+    let Some(bundled) = bundled_connector(install_dir, provider) else {
+        return false;
+    };
+    let current_hash = if probe.executable.is_file() {
+        match fs::read(&probe.executable) {
+            Ok(bytes) => Some(hash(bytes)),
+            Err(_) => return false,
+        }
+    } else {
+        None
+    };
+    let AccountBinding::Adopt(candidate) =
+        account_binding(&probe, Some(&bundled), current_hash.as_deref())
+    else {
+        return false;
+    };
+    if !candidate.is_file() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&candidate) else {
+        return false;
+    };
+    let file_hash = hash(&bytes);
+    let Ok(trusted) = trust(&candidate, provider) else {
+        return false;
+    };
+    if !trusted.eq_ignore_ascii_case(&file_hash) {
+        return false;
+    }
+    if executable != &candidate || !sha256.eq_ignore_ascii_case(&file_hash) {
+        *executable = candidate;
+        *sha256 = file_hash;
+        true
+    } else {
+        false
+    }
+}
 pub(crate) fn retain_verified_connectors_with(
     settings: &mut Settings,
     install_dir: &Path,
     mut trust: impl FnMut(&Path, &str) -> Result<String>,
 ) -> bool {
     let mut changed = false;
-    for group in &mut settings.groups {
-        let Some(bundled) = bundled_connector(install_dir, &group.provider) else {
-            continue;
-        };
-        let current_hash = if group.executable.is_file() {
-            match fs::read(&group.executable) {
-                Ok(bytes) => Some(hash(bytes)),
-                Err(_) => continue,
-            }
-        } else {
-            None
-        };
-        let AccountBinding::Adopt(candidate) =
-            account_binding(group, Some(&bundled), current_hash.as_deref())
-        else {
-            continue;
-        };
-        if !candidate.is_file() {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&candidate) else {
-            continue;
-        };
-        let file_hash = hash(&bytes);
-        let Ok(trusted) = trust(&candidate, &group.provider) else {
-            continue;
-        };
-        if !trusted.eq_ignore_ascii_case(&file_hash) {
-            continue;
-        }
-        if group.executable != candidate || !group.sha256.eq_ignore_ascii_case(&file_hash) {
-            group.executable = candidate;
-            group.sha256 = file_hash;
-            changed = true;
-        }
+    for account in &mut settings.chat_accounts {
+        changed |= retain_binding(
+            &account.provider,
+            &mut account.executable,
+            &mut account.sha256,
+            install_dir,
+            &mut trust,
+        );
     }
+    let owned: Vec<(String, String)> = settings
+        .chat_accounts
+        .iter()
+        .map(|account| (account.provider.clone(), account.account.clone()))
+        .collect();
+    for group in &mut settings.groups {
+        if owned
+            .iter()
+            .any(|(provider, account)| provider == &group.provider && account == &group.account)
+        {
+            continue;
+        }
+        changed |= retain_binding(
+            &group.provider,
+            &mut group.executable,
+            &mut group.sha256,
+            install_dir,
+            &mut trust,
+        );
+    }
+    changed |= settings.sync_accounts_to_groups();
     changed
 }
 
@@ -329,7 +385,7 @@ pub(crate) fn interpret(
             && value["status"] == "ready"
             && value["account"].as_str() == Some(expected_account)
         {
-            return Ok("QQ 初始化完成；后续只读取已授权群".into());
+            return Ok("QQ 初始化完成；后续只读取已监视的群".into());
         }
         let message = match value["status"].as_str() {
             Some("decrypt_setup_required") => "请点「连接器配置」填写 sqlcipher.exe 和密钥提取脚本路径，并保持 QQ 登录",
@@ -359,7 +415,7 @@ pub(crate) fn interpret(
         "未找到此账户的数据库密钥；请确认微信已登录该账户，重新打开目标群后再初始化"
     } else if success && (diagnostic.contains("初始化完成") || diagnostic.contains("已初始化"))
     {
-        return Ok("微信初始化完成；后续只读取已授权群".into());
+        return Ok("微信初始化完成；后续只读取已监视的群".into());
     } else {
         "微信初始化失败；请检查登录账户、数据库目录、客户端版本及读取权限"
     };

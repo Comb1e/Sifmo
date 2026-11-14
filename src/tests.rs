@@ -568,7 +568,15 @@ fn checkpoint_only_moves_forward() {
     let db = store();
     db.set_checkpoint("group", 200).unwrap();
     db.set_checkpoint("group", 100).unwrap();
-    assert_eq!(db.checkpoint("group").unwrap(), Some(200));
+    let stamp: i64 = db
+        .db
+        .query_row(
+            "SELECT stamp FROM checkpoints WHERE scope='group'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamp, 200);
 }
 #[test]
 fn source_failure_does_not_remove_events() {
@@ -796,38 +804,31 @@ fn quota_refresh_preserves_membership_only_for_same_account() {
     assert!(db.accounts().unwrap()[0].membership_date.is_none());
 }
 #[test]
-fn chat_selection_requires_an_actual_group_and_chooses_platform_defaults() {
+fn chat_selection_requires_an_account_and_chooses_platform_defaults() {
     use crate::chat_setup;
-    assert!(chat_setup::selected(None, &[]).is_err());
-    assert!(chat_setup::selected(Some(("course", 0)), &[]).is_err());
-    assert!(chat_setup::selected(Some(("group", 5)), &[]).is_err());
+    assert!(chat_setup::selected_account(None, &[]).is_err());
+    assert!(chat_setup::selected_account(Some(("group", 0)), &[]).is_err());
+    assert!(chat_setup::selected_account(Some(("account", 5)), &[]).is_err());
     let paths = Paths {
         root: "E:/fixture/calendar-data".into(),
     };
-    let mut group = Group {
+    let mut account = ChatAccount {
         provider: "qq".into(),
         account: "12345".into(),
-        conversation_id: "6789".into(),
-        name: "fixture".into(),
         executable: "E:/fixture/connectors/wx.exe".into(),
         profile: paths.profile("wechat"),
         sha256: "previous".into(),
         attachment_roots: vec![],
-        enabled: true,
     };
-    chat_setup::defaults(
-        &mut group,
-        &paths,
-        std::path::Path::new("E:/fixture/Calendar.exe"),
-    );
+    account.apply_defaults(&paths, std::path::Path::new("E:/fixture/Calendar.exe"));
     assert_eq!(
-        group.executable,
+        account.executable,
         std::path::Path::new("E:/fixture/connectors/qq.exe")
     );
-    assert!(group.sha256.is_empty());
-    assert_eq!(group.profile, paths.profile("qq-12345"));
+    assert!(account.sha256.is_empty());
+    assert_eq!(account.profile, paths.profile("qq-12345"));
     assert_eq!(
-        chat_setup::selected(Some(("group", 0)), &[group])
+        chat_setup::selected_account(Some(("account", 0)), &[account])
             .unwrap()
             .account,
         "12345"
@@ -1369,5 +1370,334 @@ fn reopening_the_database_keeps_events_and_a_newer_file_is_not_reset() {
         .unwrap();
     assert_eq!((events, accounts, version), (1, 1, 2));
     drop(raw);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+fn qq_group(id: &str) -> Group {
+    Group {
+        provider: "qq".into(),
+        account: "12345".into(),
+        conversation_id: id.into(),
+        name: "课程群".into(),
+        executable: "qq.exe".into(),
+        profile: "profile".into(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    }
+}
+#[test]
+fn chat_cursor_reads_from_the_earliest_message_then_only_unread() {
+    use crate::connectors::{advance_chat_cursor, format_chat_read, next_chat_window};
+    use crate::store::ChatCursor;
+    let zone = chrono_tz::Asia::Shanghai;
+    let first = next_chat_window(None, 200);
+    assert_eq!((first.since, first.until), (0, 200));
+    let open = advance_chat_cursor(None, 200, &[], true);
+    assert_eq!(open.covered_through, 200);
+    assert!(open.pending_before.is_none());
+    let short = advance_chat_cursor(None, 200, &[10, 20], true);
+    assert_eq!(short.covered_through, 200);
+    assert!(short.pending_before.is_none());
+    let partial = advance_chat_cursor(None, 200, &[100, 80, 50], false);
+    assert_eq!(
+        partial,
+        ChatCursor {
+            covered_through: 0,
+            pending_before: Some(50),
+            held_through: Some(100),
+        }
+    );
+    let older = next_chat_window(Some(&partial), 900);
+    assert_eq!((older.since, older.until), (0, 49));
+    assert_ne!(older.since, -24 * 3600);
+    let again = advance_chat_cursor(Some(&partial), 49, &[20, 40], false);
+    assert_eq!(again.pending_before, Some(20));
+    assert_eq!(again.held_through, Some(100));
+    assert_eq!(again.covered_through, 0);
+    let stuck = advance_chat_cursor(Some(&partial), 49, &[50, 80], false);
+    assert!(stuck.pending_before.is_none());
+    assert_eq!(stuck.covered_through, 100);
+    let finished = advance_chat_cursor(Some(&partial), 49, &[10, 40], true);
+    assert_eq!(finished.covered_through, 100);
+    assert!(finished.pending_before.is_none());
+    let next = next_chat_window(Some(&finished), 300);
+    assert_eq!((next.since, next.until), (100, 300));
+    assert_ne!(next.since, 100 - 24 * 3600);
+    let stamp = 1_767_225_600;
+    let label = Moment::instant(stamp).label(zone);
+    assert_eq!(label, "2026-01-01 08:00");
+    assert_eq!(format_chat_read(None, zone), "尚未读取");
+    assert_eq!(
+        format_chat_read(
+            Some(&ChatCursor {
+                covered_through: stamp,
+                pending_before: None,
+                held_through: None,
+            }),
+            zone
+        ),
+        format!("已读到 {label}")
+    );
+    assert_eq!(
+        format_chat_read(
+            Some(&ChatCursor {
+                covered_through: 0,
+                pending_before: Some(40),
+                held_through: Some(stamp),
+            }),
+            zone
+        ),
+        format!("已读到 {label}，更早的仍在读取")
+    );
+}
+#[test]
+fn group_lists_keep_exact_ids_and_existing_monitor_choices() {
+    use crate::connectors::{merge_listed_groups, parse_group_list, ListedGroup};
+    let qq = json!([
+        {"id":"100","name":"甲","kind":"friend","summary":"secret"},
+        {"id":"group:u_abc","name":"课程群","kind":"group","summary":"secret"},
+        {"id":"group:u_abc","name":"重复","kind":"group"},
+        {"id":"group:200","name":"数字群","kind":"group"},
+        {"id":"group:a*b","name":"通配","kind":"group"}
+    ]);
+    let listed = parse_group_list("qq", &qq, 50).unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            ListedGroup {
+                conversation_id: "u_abc".into(),
+                name: "课程群".into()
+            },
+            ListedGroup {
+                conversation_id: "200".into(),
+                name: "数字群".into()
+            },
+        ]
+    );
+    assert!(parse_group_list(
+        "qq",
+        &json!([{"id":"group:1","name":"甲","kind":"group"}]),
+        1
+    )
+    .is_err());
+    let wechat = json!({"groups":[
+        {"username":"a@chatroom","display":"课程群","summary":"secret"},
+        {"username":"wxid_a","display":"私聊","summary":"secret"},
+        {"username":"b@chatroom","display":" 另一个 "}
+    ], "total": 3});
+    let rooms = parse_group_list("wechat", &wechat, 50).unwrap();
+    assert_eq!(rooms[0].conversation_id, "a@chatroom");
+    assert_eq!(rooms[0].name, "课程群");
+    assert_eq!(rooms[1].name, "另一个");
+    assert!(!rooms
+        .iter()
+        .any(|group| group.name.contains("secret") || group.conversation_id == "wxid_a"));
+    assert!(parse_group_list(
+        "wechat",
+        &json!({"groups":[{"username":"a@chatroom","display":"甲"}],"total":2}),
+        50
+    )
+    .is_err());
+    let account = ChatAccount {
+        provider: "wechat".into(),
+        account: "wxid_fixture".into(),
+        executable: "wx-new.exe".into(),
+        profile: "profile".into(),
+        sha256: "abc".into(),
+        attachment_roots: vec!["roots".into()],
+    };
+    let mut groups = vec![wechat_group("a@chatroom"), qq_group("9")];
+    groups[0].enabled = true;
+    groups[0].name = "旧名".into();
+    merge_listed_groups(
+        &mut groups,
+        &account,
+        &[
+            ListedGroup {
+                conversation_id: "a@chatroom".into(),
+                name: "新名".into(),
+            },
+            ListedGroup {
+                conversation_id: "b@chatroom".into(),
+                name: "新群".into(),
+            },
+        ],
+    );
+    assert!(groups[0].enabled);
+    assert_eq!(groups[0].name, "新名");
+    assert_eq!(groups[0].executable, account.executable);
+    assert_eq!(groups[1].provider, "qq");
+    assert_eq!(groups[1].conversation_id, "9");
+    assert_eq!(groups[1].executable, std::path::Path::new("qq.exe"));
+    assert!(!groups[2].enabled);
+    assert_eq!(groups[2].conversation_id, "b@chatroom");
+    merge_listed_groups(&mut groups, &account, &[]);
+    assert_eq!(groups.len(), 3);
+    let mut named = vec![wechat_group("课程群")];
+    named[0].enabled = true;
+    merge_listed_groups(
+        &mut named,
+        &account,
+        &[ListedGroup {
+            conversation_id: "a@chatroom".into(),
+            name: "课程群".into(),
+        }],
+    );
+    assert_eq!(named.len(), 1);
+    assert!(named[0].enabled);
+    assert_eq!(named[0].conversation_id, "a@chatroom");
+    let mut ambiguous = vec![wechat_group("课程群"), wechat_group("课程群")];
+    merge_listed_groups(
+        &mut ambiguous,
+        &account,
+        &[ListedGroup {
+            conversation_id: "a@chatroom".into(),
+            name: "课程群".into(),
+        }],
+    );
+    assert_eq!(ambiguous[0].conversation_id, "课程群");
+    assert_eq!(ambiguous[1].conversation_id, "课程群");
+    assert_eq!(ambiguous.len(), 3);
+    assert!(!ambiguous[2].enabled);
+}
+#[test]
+fn qq_group_ids_accept_connector_tokens_and_reject_wildcards() {
+    assert!(valid_qq_group("u_abc"));
+    assert!(valid_qq_group("6789"));
+    assert!(valid_qq_group("课程 群"));
+    assert!(valid_qq_group(&"a".repeat(120)));
+    for invalid in [
+        "",
+        " a",
+        "a ",
+        "a*b",
+        "a/b",
+        "a\\b",
+        "a\nb",
+        &"a".repeat(121),
+    ] {
+        assert!(!valid_qq_group(invalid), "{invalid}");
+    }
+    let mut settings = Settings::defaults();
+    settings.groups.push(qq_group("u_abc"));
+    assert!(settings.validate().is_ok());
+    settings.groups[0].conversation_id = "a*b".into();
+    assert!(settings.validate().is_err());
+    settings.groups[0].conversation_id = "u_abc".into();
+    settings.groups[0].account = "not-digits".into();
+    assert!(settings.validate().is_err());
+}
+#[test]
+fn saved_groups_become_accounts_without_resetting_the_database() {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("chat-account-fixture");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let paths = Paths { root: root.clone() };
+    let mut settings = Settings::defaults();
+    settings.groups.push(qq_group("u_group"));
+    settings.chat_accounts.clear();
+    settings.save(&paths).unwrap();
+    let loaded = Settings::load(&paths).unwrap();
+    assert_eq!(loaded.chat_accounts.len(), 1);
+    assert_eq!(loaded.chat_accounts[0].account, "12345");
+    assert_eq!(loaded.chat_accounts[0].provider, "qq");
+    assert_eq!(loaded.groups[0].conversation_id, "u_group");
+    assert!(loaded.groups[0].enabled);
+    let again = Settings::load(&paths).unwrap();
+    assert_eq!(again.chat_accounts.len(), 1);
+    let db_path = root.join("events.sqlite");
+    let db = Store::open(&db_path).unwrap();
+    let version: i32 = db
+        .db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    db.set_chat_cursor(
+        "qq:12345:u_group",
+        &crate::store::ChatCursor {
+            covered_through: 10,
+            pending_before: Some(4),
+            held_through: Some(9),
+        },
+    )
+    .unwrap();
+    db.set_chat_cursor(
+        "qq:12345:u_group",
+        &crate::store::ChatCursor {
+            covered_through: 3,
+            pending_before: None,
+            held_through: None,
+        },
+    )
+    .unwrap();
+    let mut saved = event("2026-11-01", "2026-11-02");
+    saved.manually_edited = true;
+    db.save_event(&saved).unwrap();
+    drop(db);
+    let db = Store::open(&db_path).unwrap();
+    let cursor = db.chat_cursor("qq:12345:u_group").unwrap().unwrap();
+    assert_eq!(cursor.covered_through, 3);
+    assert!(cursor.pending_before.is_none());
+    assert!(db.events().unwrap()[0].manually_edited);
+    drop(db);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+#[test]
+fn verified_account_keeps_the_connector_hash_with_its_groups() {
+    use crate::chat_setup::retain_verified_connectors_with;
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("retain-account-fixture");
+    let _ = std::fs::remove_dir_all(&root);
+    let install = root.join("install");
+    let bundled = install.join("connectors").join("wx.exe");
+    std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    std::fs::write(&bundled, b"connector-v2").unwrap();
+    let profile = root.join("data").join("profiles").join("wechat-account");
+    std::fs::create_dir_all(&profile).unwrap();
+    let keys = profile.join("all_keys.json");
+    std::fs::write(&keys, b"login-secret").unwrap();
+    let mut settings = Settings::defaults();
+    settings.groups.push(Group {
+        provider: "wechat".into(),
+        account: "account".into(),
+        conversation_id: "课程群".into(),
+        name: "课程群".into(),
+        executable: bundled.clone(),
+        profile: profile.clone(),
+        sha256: hash(b"connector-v1"),
+        attachment_roots: vec![],
+        enabled: true,
+    });
+    settings.chat_accounts.push(ChatAccount {
+        provider: "wechat".into(),
+        account: "account".into(),
+        executable: bundled.clone(),
+        profile: profile.clone(),
+        sha256: hash(b"connector-v1"),
+        attachment_roots: vec![],
+    });
+    let mut calls = 0;
+    assert!(retain_verified_connectors_with(
+        &mut settings,
+        &install,
+        |path, provider| {
+            calls += 1;
+            assert_eq!(provider, "wechat");
+            assert_eq!(path, bundled);
+            Ok(hash(b"connector-v2"))
+        }
+    ));
+    assert_eq!(calls, 1);
+    assert_eq!(settings.chat_accounts[0].sha256, hash(b"connector-v2"));
+    assert_eq!(settings.groups[0].sha256, hash(b"connector-v2"));
+    assert_eq!(settings.groups[0].profile, profile);
+    assert_eq!(settings.groups[0].conversation_id, "课程群");
+    assert!(settings.groups[0].enabled);
+    assert_eq!(std::fs::read(&keys).unwrap(), b"login-secret");
     std::fs::remove_dir_all(&root).unwrap();
 }

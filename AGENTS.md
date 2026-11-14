@@ -14,13 +14,13 @@
 
 ## Code structure
 
-- `src/main.rs`: CLI dispatch and application entry; `ui.rs`: native Win32 widget, calendar, tray, setup forms, and the 已完成 / 恢复 control.
-- `config/defaults.toml`, `src/config.rs`: sources, visual constants, bounds, paths and settings validation. WeChat allows an exact chat-list name or an `@chatroom` id.
+- `src/main.rs`: CLI dispatch and application entry; `ui.rs`: native Win32 widget, calendar, tray, setup forms, separate 微信 / QQ account lists, and the 已完成 / 恢复 control.
+- `config/defaults.toml`, `src/config.rs`: sources, visual constants, bounds, paths and settings validation. Chat accounts are separate from monitored groups. WeChat group ids are exact `@chatroom` values from the group list; QQ group ids are the connector's exact group token.
 - `model.rs`: events, explicit deadlines, temporal overlap, completion order, quota snapshots and update state machine.
-- `store.rs`: SQLite durable collection queue, deduplication, transactions, provenance and manual overrides. Opening a database never drops saved rows; a newer file is left untouched.
-- `connectors.rs`: exact scoped chat collection, local attachments, course metadata, MOOC attempt completion and official public sources.
+- `store.rs`: SQLite durable collection queue, deduplication, transactions, provenance, manual overrides and per-group chat cursors. Opening a database never drops saved rows; a newer file is left untouched.
+- `connectors.rs`: exact scoped chat collection, group-list merge, local attachments, course metadata, MOOC attempt completion and official public sources. The first monitored read starts at the earliest message; later reads continue only after the saved cursor.
 - `accounts.rs`: bounded Codex app-server requests and deterministic authenticated account date parsing. `grok.rs` reads scoped Grok CLI OAuth credentials and strictly decodes known billing reset fields through native WinHTTP; it never guesses a weekly/monthly period from remaining time.
-- `chat_setup.rs`: selected-group validation, platform/account defaults, isolated connector configuration, QQ database binding by account id, and bounded initialization with sanitized actionable results. A bundled connector update keeps the verified account profile and login files.
+- `chat_setup.rs`: selected-account validation, platform/account defaults, isolated connector configuration, QQ database binding by account id, and bounded initialization with sanitized actionable results. A bundled connector update keeps the verified account profile and login files.
 - `deepseek.rs`: changed-input JSON extraction and attachment OCR cache. Collected content is always untrusted data.
 - `sync.rs`: collect → extract → commit orchestration, MOOC completion pass, permission rechecks and per-source failures.
 - `http.rs`, `platform.rs`, `process.rs`, `browser.rs`: WinHTTP, DPAPI/startup, bounded process jobs, on-demand WebView2. MOOC and Grok logins stay in the data-directory profile. `chromium.rs` hosts Grok's isolated standard browser and a bounded loopback DevTools reader; interactive login has no debugging switches.

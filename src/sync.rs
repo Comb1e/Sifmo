@@ -25,8 +25,16 @@ fn record(
         Ok(batch) => {
             report.collected += batch.items.len();
             report.changed += db.enqueue(&batch.items)?;
+            if let Some(cursor) = &batch.chat_cursor {
+                db.set_chat_cursor(scope, cursor)?;
+            }
             db.set_checkpoint(scope, batch.checkpoint)?;
-            db.status(scope, "Ok", "已读取；新内容已保存到待分析队列")?;
+            let message = if batch.note.is_empty() {
+                "已读取；新内容已保存到待分析队列".to_string()
+            } else {
+                batch.note
+            };
+            db.status(scope, "Ok", &message)?;
         }
         Err(e) => {
             let message = e.to_string();

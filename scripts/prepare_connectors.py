@@ -82,6 +82,107 @@ def prepare(provider):
         text = text.replace("all_rows.sort_by_key(|r| std::cmp::Reverse(r.6));", "all_rows.sort_by_key(|r| std::cmp::Reverse((r.6, r.0, r.7)));")
         text = text.replace('all_msgs.sort_by_key(|m| std::cmp::Reverse(m["timestamp"].as_i64().unwrap_or(0)));', 'all_msgs.sort_by_key(|m| std::cmp::Reverse((m["timestamp"].as_i64().unwrap_or(0), m["local_id"].as_i64().unwrap_or(0))));')
         query.write_text(text, encoding="utf-8")
+        # Group picker: id and display name only. No message text, summaries, or private chats.
+        replace(query, "// ─── 内部辅助函数", '''pub async fn q_groups(names: &Names, limit: usize) -> Result<Value> {
+    let mut groups: Vec<Value> = names
+        .map
+        .iter()
+        .filter(|(username, _)| username.ends_with("@chatroom"))
+        .map(|(username, display)| json!({ "username": username, "display": display.trim() }))
+        .collect();
+    groups.sort_by(|a, b| a["display"].as_str().unwrap_or("").cmp(b["display"].as_str().unwrap_or("")));
+    let total = groups.len();
+    groups.truncate(limit);
+    Ok(json!({ "groups": groups, "total": total }))
+}
+
+// ─── 内部辅助函数''')
+        ipc = dest / "src" / "ipc.rs"
+        replace(ipc, '''    Contacts {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },''', '''    Contacts {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    Groups {
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },''')
+        cli = dest / "src" / "cli" / "mod.rs"
+        replace(cli, "pub mod contacts;\n", "pub mod contacts;\npub mod groups;\n")
+        replace(cli, '''    /// 查看联系人
+    Contacts {
+        /// 按名字过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// 显示数量
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },''', '''    /// 查看联系人
+    Contacts {
+        /// 按名字过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// 显示数量
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出群聊，只返回群 ID 和显示名
+    Groups {
+        /// 显示数量
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },''')
+        replace(
+            cli,
+            "Commands::Contacts { query, limit, json } => contacts::cmd_contacts(query, limit, json),\n",
+            "Commands::Contacts { query, limit, json } => contacts::cmd_contacts(query, limit, json),\n        Commands::Groups { limit, json } => groups::cmd_groups(limit, json),\n",
+        )
+        server = dest / "src" / "daemon" / "server.rs"
+        replace(server, '''        Contacts { query, limit } => {
+            match query::q_contacts(&names_arc, query.as_deref(), limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }''', '''        Contacts { query, limit } => {
+            match query::q_contacts(&names_arc, query.as_deref(), limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Groups { limit } => {
+            match query::q_groups(&names_arc, limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }''')
+        (dest / "src" / "cli" / "groups.rs").write_text(
+            """use anyhow::Result;
+use crate::ipc::Request;
+use super::transport;
+use super::output::{resolve, print_value};
+
+pub fn cmd_groups(limit: usize, json: bool) -> Result<()> {
+    let resp = transport::send(Request::Groups { limit })?;
+    print_value(&resp.data, &resolve(json))
+}
+""",
+            encoding="utf-8",
+        )
         init = dest / "src" / "cli" / "init.rs"
         replace(init, "fn find_or_create_config_path() -> std::path::PathBuf {", '''fn find_or_create_config_path() -> std::path::PathBuf {
     if let Ok(root) = std::env::var("CALENDAR_CONNECTOR_HOME") {

@@ -12,6 +12,7 @@ pub const ACCOUNT_TIMEOUT_SECONDS: u32 = 20;
 pub struct Settings {
     pub timezone: String,
     pub hotkey: String,
+    /// Kept so older settings files still open. Chat reads use each group's cursor.
     pub backfill_days: i64,
     pub overlap_hours: i64,
     pub startup: bool,
@@ -23,11 +24,15 @@ pub struct Settings {
     pub batch_characters: usize,
     pub max_items_per_run: usize,
     pub max_source_items: usize,
+    #[serde(default = "default_max_chat_groups")]
+    pub max_chat_groups: usize,
     pub deepseek: DeepSeek,
     pub public_sources: Vec<PublicSource>,
     pub theme: Theme,
     #[serde(default)]
     pub groups: Vec<Group>,
+    #[serde(default)]
+    pub chat_accounts: Vec<ChatAccount>,
     #[serde(default)]
     pub courses: Vec<Course>,
     #[serde(default)]
@@ -122,6 +127,49 @@ impl Group {
             self.provider, self.account, self.conversation_id
         )
     }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatAccount {
+    pub provider: String,
+    pub account: String,
+    pub executable: PathBuf,
+    pub profile: PathBuf,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub attachment_roots: Vec<PathBuf>,
+}
+impl ChatAccount {
+    pub fn scope(&self) -> String {
+        format!("account:{}:{}", self.provider, self.account)
+    }
+    pub fn to_group(&self) -> Group {
+        Group {
+            provider: self.provider.clone(),
+            account: self.account.clone(),
+            conversation_id: if self.provider == "qq" {
+                "0".into()
+            } else {
+                "account@chatroom".into()
+            },
+            name: self.account.clone(),
+            executable: self.executable.clone(),
+            profile: self.profile.clone(),
+            sha256: self.sha256.clone(),
+            attachment_roots: self.attachment_roots.clone(),
+            enabled: false,
+        }
+    }
+    pub fn apply_defaults(&mut self, paths: &Paths, executable: &std::path::Path) {
+        let mut group = self.to_group();
+        crate::chat_setup::defaults(&mut group, paths, executable);
+        self.executable = group.executable;
+        self.profile = group.profile;
+        self.sha256 = group.sha256;
+    }
+}
+fn default_max_chat_groups() -> usize {
+    5000
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Course {
@@ -233,9 +281,59 @@ impl Settings {
             s.save(paths)?;
             return Ok(s);
         }
-        let s: Self = toml::from_str(&fs::read_to_string(paths.settings())?)?;
+        let mut s: Self = toml::from_str(&fs::read_to_string(paths.settings())?)?;
+        let before = s.chat_accounts.len();
+        s.adopt_accounts_from_groups();
+        let synced = s.sync_accounts_to_groups();
         s.validate()?;
+        if s.chat_accounts.len() > before || synced {
+            s.save(paths)?;
+        }
         Ok(s)
+    }
+    pub fn adopt_accounts_from_groups(&mut self) {
+        for group in &self.groups {
+            if self.chat_accounts.iter().any(|account| {
+                account.provider == group.provider && account.account == group.account
+            }) {
+                continue;
+            }
+            self.chat_accounts.push(ChatAccount {
+                provider: group.provider.clone(),
+                account: group.account.clone(),
+                executable: group.executable.clone(),
+                profile: group.profile.clone(),
+                sha256: group.sha256.clone(),
+                attachment_roots: group.attachment_roots.clone(),
+            });
+        }
+    }
+    pub fn sync_accounts_to_groups(&mut self) -> bool {
+        let mut changed = false;
+        for group in &mut self.groups {
+            let Some(account) = self.chat_accounts.iter().find(|account| {
+                account.provider == group.provider && account.account == group.account
+            }) else {
+                continue;
+            };
+            if group.executable != account.executable {
+                group.executable = account.executable.clone();
+                changed = true;
+            }
+            if group.profile != account.profile {
+                group.profile = account.profile.clone();
+                changed = true;
+            }
+            if group.sha256 != account.sha256 {
+                group.sha256 = account.sha256.clone();
+                changed = true;
+            }
+            if group.attachment_roots != account.attachment_roots {
+                group.attachment_roots = account.attachment_roots.clone();
+                changed = true;
+            }
+        }
+        changed
     }
     pub fn validate(&self) -> Result<()> {
         if !(100..=900).contains(&self.theme.font_weight) {
@@ -248,6 +346,9 @@ impl Settings {
         if !(1..=3650).contains(&self.backfill_days) || !(0..=720).contains(&self.overlap_hours) {
             bail!("回溯范围无效");
         }
+        if !(1..=20000).contains(&self.max_chat_groups) {
+            bail!("群列表上限无效");
+        }
         if !(1000..=100000).contains(&self.batch_characters)
             || self.max_items_per_run == 0
             || self.request_timeout_seconds == 0
@@ -257,6 +358,30 @@ impl Settings {
         let endpoint = url::Url::parse(&self.deepseek.base_url)?;
         if endpoint.scheme() != "https" {
             bail!("DeepSeek 地址必须使用 HTTPS");
+        }
+        for (i, account) in self.chat_accounts.iter().enumerate() {
+            if !["qq", "wechat"].contains(&account.provider.as_str())
+                || account.account.is_empty()
+                || account.account.contains(['/', '\\'])
+                || account.profile.as_os_str().is_empty()
+            {
+                bail!("聊天账户不完整");
+            }
+            if account.provider == "qq" && !account.account.chars().all(|c| c.is_ascii_digit()) {
+                bail!("QQ 账户必须使用完整数字 ID");
+            }
+            if self.chat_accounts[..i]
+                .iter()
+                .any(|other| other.provider == account.provider && other.account == account.account)
+            {
+                bail!("聊天账户重复");
+            }
+            if self.chat_accounts[..i].iter().any(|other| {
+                other.profile == account.profile
+                    && (other.provider != account.provider || other.account != account.account)
+            }) {
+                bail!("不同账户必须使用不同的连接器配置目录");
+            }
         }
         for (i, g) in self.groups.iter().enumerate() {
             if !["qq", "wechat"].contains(&g.provider.as_str())
@@ -270,9 +395,9 @@ impl Settings {
             }
             if g.provider == "qq"
                 && (!g.account.chars().all(|c| c.is_ascii_digit())
-                    || !g.conversation_id.chars().all(|c| c.is_ascii_digit()))
+                    || !valid_qq_group(&g.conversation_id))
             {
-                bail!("QQ 账户与群必须使用完整数字 ID");
+                bail!("QQ 账户必须使用完整数字 ID，群标识只能是精确群号或连接器返回的群 ID");
             }
             if self.groups[..i].iter().any(|other| {
                 other.profile == g.profile
@@ -302,6 +427,13 @@ impl Settings {
         }
         Ok(())
     }
+}
+pub fn valid_qq_group(id: &str) -> bool {
+    let count = id.chars().count();
+    (1..=120).contains(&count)
+        && id == id.trim()
+        && !id.contains(['*', '%', '?', '/', '\\'])
+        && !id.chars().any(|c| c.is_control())
 }
 pub fn valid_wechat_group(id: &str) -> bool {
     if id.is_empty()
