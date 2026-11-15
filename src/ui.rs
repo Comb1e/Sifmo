@@ -1755,7 +1755,7 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let note = match a.settings_section {
         0 => "API Key 由 Windows 保护。更换快捷键后立即生效。",
         1 => "点「准备账户」查找 db_storage、验证、初始化并列出群。点选后监视。首次从最早读到现在，之后只读未读消息。",
-        2 => "点「准备账户」查找数据库和密钥工具、验证、初始化并列出群。点选后监视。首次从最早读到现在，之后只读未读消息。",
+        2 => "点「准备账户」。不必事先打开 QQ，程序会自己启动并读取密钥。点选后监视。首次从最早读到现在，之后只读未读消息。",
         3 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
         4 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
         _ => "优先读取官方来源。来源异常时保留已保存的事件。",
@@ -3228,7 +3228,7 @@ unsafe fn prepare_selected() -> Result<()> {
         &app().settings.chat_accounts,
     )?
     .clone();
-    let title = "准备账户会查找本机连接器配置、验证 CLI，并读取该账户的本地数据库以完成初始化，然后获取群列表。只在此处同意后执行，之后只读取你监视的群。继续？";
+    let title = "准备账户会查找连接器配置、验证 CLI，并在需要时自行启动 QQ 读取密钥和解密数据库，然后获取群列表。不必事先打开 QQ。如果 QQ 已经打开，程序会先关闭它再启动。若出现登录窗口，在该窗口登录即可。只在此处同意后执行，之后只读取你监视的群。继续？";
     if MessageBoxW(
         Some(app().settings_window),
         PCWSTR(wide(title).as_ptr()),
@@ -3244,6 +3244,7 @@ unsafe fn prepare_selected() -> Result<()> {
     let depth = app().settings.tool_search_depth;
     let max_dirs = app().settings.tool_search_dirs;
     let limit = app().settings.max_chat_groups;
+    let qq_prepare_seconds = app().settings.qq_prepare_seconds;
     let max_bytes = app().settings.max_response_bytes;
     let hwnd = app().widget.0 as isize;
     let install = std::env::current_exe()?;
@@ -3301,6 +3302,7 @@ unsafe fn prepare_selected() -> Result<()> {
                         let index = chat_account_index(&settings, &provider, &account_id)?;
                         init_message = crate::chat_setup::initialize(
                             &settings.chat_accounts[index].to_group(),
+                            qq_prepare_seconds,
                         )
                         .map_err(|error| prepared_error(&notes, error))?;
                         phase = next_prepare(phase, crate::chat_setup::PrepareEvent::Initialized)?;

@@ -5,7 +5,9 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
 };
 
 pub fn selected_account<'a>(
@@ -205,7 +207,7 @@ pub(crate) fn retain_verified_connectors_with(
     changed
 }
 
-pub fn initialize(group: &Group) -> Result<String> {
+pub fn initialize(group: &Group, qq_prepare_seconds: u64) -> Result<String> {
     let verified = fs::read(&group.executable).ok().is_some_and(|bytes| {
         !group.sha256.is_empty() && hash(bytes) == group.sha256.to_lowercase()
     });
@@ -219,6 +221,18 @@ pub fn initialize(group: &Group) -> Result<String> {
     } else {
         false
     };
+    let mut env = vec![
+        (
+            "CALENDAR_CONNECTOR_HOME",
+            group.profile.to_string_lossy().into_owned(),
+        ),
+        ("CALENDAR_ACCOUNT", group.account.clone()),
+    ];
+    if group.provider == "qq" {
+        if let Some(key) = prepare_qq_key(group, qq_prepare_seconds)? {
+            env.push(("QQCLI_DB_KEY", key));
+        }
+    }
     let args = if group.provider == "qq" {
         vec![
             "init".into(),
@@ -230,19 +244,18 @@ pub fn initialize(group: &Group) -> Result<String> {
     } else {
         vec!["init".into(), "--force".into()]
     };
+    let wait = if group.provider == "qq" {
+        qq_prepare_seconds
+    } else {
+        180
+    };
     let output = process::capture(
         &group.executable,
         &args,
         &group.profile,
-        &[
-            (
-                "CALENDAR_CONNECTOR_HOME",
-                group.profile.to_string_lossy().into_owned(),
-            ),
-            ("CALENDAR_ACCOUNT", group.account.clone()),
-        ],
+        &env,
         None,
-        Duration::from_secs(180),
+        Duration::from_secs(wait),
         ACCOUNT_RESPONSE_LIMIT,
     )?;
     let result = interpret(
@@ -259,7 +272,7 @@ pub fn initialize(group: &Group) -> Result<String> {
             let ready = load(group)
                 .is_ok_and(|setup| !setup.sqlcipher.is_empty() && !setup.key_script.is_empty());
             if ready {
-                bail!("{error}。数据库和密钥工具已写入配置；请保持 QQ 登录后再次准备账户");
+                bail!("{error}。数据库和密钥工具已写入配置；请直接再次点「准备账户」，不必事先打开 QQ");
             }
             bail!(
                 "{error}。数据库已按 QQ 号定位；未找到 sqlcipher.exe 或密钥脚本，请在「连接器配置」填写"
@@ -268,6 +281,181 @@ pub fn initialize(group: &Group) -> Result<String> {
         Err(error) => Err(error),
     }
 }
+
+/// Whether prepare should leave QQ alone, start it, or replace one the user already opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QqClientPlan {
+    SkipSavedKey,
+    Launch,
+    StopRunningThenLaunch,
+}
+
+pub(crate) fn plan_qq_client(saved_key: bool, running: bool) -> QqClientPlan {
+    if saved_key {
+        QqClientPlan::SkipSavedKey
+    } else if running {
+        QqClientPlan::StopRunningThenLaunch
+    } else {
+        QqClientPlan::Launch
+    }
+}
+
+fn is_qq_key(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !c.is_ascii_whitespace())
+}
+
+/// Read only the marker line written by the calendar wrapper. Other script text is ignored.
+pub(crate) fn parse_qq_key_script(stdout: &str) -> Result<Option<String>> {
+    let mut found = None;
+    for line in stdout.lines() {
+        let Some(value) = line.trim().strip_prefix("CALENDAR_QQ_KEY=") else {
+            continue;
+        };
+        let value = value.trim();
+        if !is_qq_key(value) {
+            bail!("密钥脚本返回了无法使用的结果");
+        }
+        if let Some(previous) = &found {
+            if previous != value {
+                bail!("密钥脚本返回了多份结果");
+            }
+        }
+        found = Some(value.to_string());
+    }
+    Ok(found)
+}
+
+pub(crate) fn redact_qq_tool_output(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !line.contains("密钥")
+                && !line.contains("CALENDAR_QQ_KEY")
+                && !lower.contains("key")
+                && !line.split_whitespace().any(is_qq_key)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn qq_key_from_script(
+    success: bool,
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String> {
+    if let Some(key) = parse_qq_key_script(stdout)? {
+        return Ok(key);
+    }
+    if success || stdout.contains("CALENDAR_QQ_KEY_STATUS=missing") {
+        bail!("没有读到 QQ 密钥。程序会自己启动 QQ；请在弹出的窗口登录，不要另外打开 QQ");
+    }
+    let detail = redact_qq_tool_output(stderr);
+    let detail: String = detail.chars().take(180).collect();
+    if detail.is_empty() {
+        bail!("QQ 密钥脚本没有完成（退出码 {code}）。请直接再次点「准备账户」，不要事先打开 QQ");
+    }
+    bail!("QQ 密钥脚本没有完成（退出码 {code}）：{detail}")
+}
+
+fn qq_protected_key_present(group: &Group) -> bool {
+    let file = group.profile.join("config.toml");
+    let Ok(text) = fs::read_to_string(file) else {
+        return false;
+    };
+    toml::from_str::<toml::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("db_key_protected")
+                .and_then(toml::Value::as_str)
+                .map(|key| !key.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+fn qq_client_running() -> Result<bool> {
+    let output = Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq QQ.exe", "/FO", "CSV", "/NH"])
+        .output()
+        .context("无法检查 QQ 是否已打开")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text
+        .lines()
+        .any(|line| line.to_ascii_lowercase().contains("\"qq.exe\"")))
+}
+
+fn stop_qq_client() -> Result<()> {
+    let status = Command::new("taskkill")
+        .args(["/IM", "QQ.exe", "/T", "/F"])
+        .status()
+        .context("无法关闭已打开的 QQ")?;
+    if !status.success() && !matches!(status.code(), Some(1 | 128 | 255)) {
+        bail!(
+            "无法关闭已打开的 QQ（退出码 {}）",
+            status.code().unwrap_or(-1)
+        );
+    }
+    let start = Instant::now();
+    while qq_client_running()? {
+        if start.elapsed() > Duration::from_secs(8) {
+            bail!("已尝试关闭正在运行的 QQ，但它仍未退出。请先结束 QQ 后再点「准备账户」");
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    thread::sleep(Duration::from_millis(400));
+    Ok(())
+}
+
+fn prepare_qq_key(group: &Group, wait_seconds: u64) -> Result<Option<String>> {
+    let saved = qq_protected_key_present(group);
+    let running = if saved { false } else { qq_client_running()? };
+    match plan_qq_client(saved, running) {
+        QqClientPlan::SkipSavedKey => return Ok(None),
+        QqClientPlan::StopRunningThenLaunch => stop_qq_client()?,
+        QqClientPlan::Launch => {}
+    }
+    let setup = load(group)?;
+    if setup.key_script.is_empty() {
+        bail!("未找到密钥脚本。请在「连接器配置」填写 windows_ntqq_get_key.ps1");
+    }
+    let script = setup.key_script.replace('\'', "''");
+    let wrapper = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+$path = '{script}'\n\
+$block = [scriptblock]::Create([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))\n\
+$result = @(& $block)\n\
+$item = $result | Where-Object {{ $_ -ne $null -and $_.PSObject.Properties['Key'] -and $_.Key }} | Select-Object -Last 1\n\
+if ($null -ne $item) {{\n\
+  Write-Output ('CALENDAR_QQ_KEY=' + [string]$item.Key)\n\
+  exit 0\n\
+}}\n\
+Write-Output 'CALENDAR_QQ_KEY_STATUS=missing'\n\
+exit 3\n"
+    );
+    let output = process::capture(
+        Path::new("powershell.exe"),
+        &[
+            "-NoProfile".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-Command".into(),
+            "-".into(),
+        ],
+        &group.profile,
+        &[],
+        Some(wrapper),
+        Duration::from_secs(wait_seconds),
+        ACCOUNT_RESPONSE_LIMIT,
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    qq_key_from_script(output.success, output.code, &stdout, &stderr).map(Some)
+}
+
 pub fn qq_account_from_db(path: &Path) -> Option<String> {
     path.ancestors()
         .nth(3)
@@ -801,11 +989,11 @@ pub(crate) fn interpret(
             return Ok("QQ 初始化完成；后续只读取已监视的群".into());
         }
         let message = match value["status"].as_str() {
-            Some("decrypt_setup_required") => "请保持 QQ 登录。准备账户会自动查找 sqlcipher.exe 和密钥脚本；找不到时再打开「连接器配置」",
+            Some("decrypt_setup_required") => "准备账户会自动查找 sqlcipher.exe 和密钥脚本，并自己启动 QQ；找不到工具时再打开「连接器配置」",
             Some("database_not_found" | "selection_required") => "未找到指定 QQ 账户的数据库；请检查 QQ 号，或在「连接器配置」填写 nt_msg.db 的完整路径",
             Some("consent_required") => "QQ 尚未取得本次初始化授权，请再次点「准备账户」并确认",
             Some("ready_legacy_cache") => "旧版缓存没有账户绑定，请配置指定账户的原始 nt_msg.db 后再次准备账户",
-            _ => "QQ 初始化失败；请保持 QQ 登录。数据库、sqlcipher 和密钥脚本会先自动查找",
+            _ => "QQ 初始化失败。不必事先打开 QQ；准备账户会自己启动 QQ 并读取密钥",
         };
         bail!("NeedsSetup: {message}（退出码 {code}）");
     }

@@ -30,6 +30,9 @@ pub struct Settings {
     pub tool_search_depth: usize,
     #[serde(default = "default_tool_search_dirs")]
     pub tool_search_dirs: usize,
+    /// How long one QQ prepare may wait while the program starts QQ and decrypts.
+    #[serde(default = "default_qq_prepare_seconds")]
+    pub qq_prepare_seconds: u64,
     pub deepseek: DeepSeek,
     pub public_sources: Vec<PublicSource>,
     pub theme: Theme,
@@ -180,6 +183,9 @@ fn default_tool_search_depth() -> usize {
 }
 fn default_tool_search_dirs() -> usize {
     4000
+}
+fn default_qq_prepare_seconds() -> u64 {
+    600
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Course {
@@ -363,6 +369,9 @@ impl Settings {
             || !(100..=50000).contains(&self.tool_search_dirs)
         {
             bail!("连接器查找范围无效");
+        }
+        if !(60..=1800).contains(&self.qq_prepare_seconds) {
+            bail!("QQ 准备时间无效");
         }
         if !(1000..=100000).contains(&self.batch_characters)
             || self.max_items_per_run == 0

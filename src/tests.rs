@@ -889,6 +889,52 @@ fn chat_setup_distinguishes_success_missing_dependencies_and_permission_denial()
     assert!(interpret("wechat", "wxid_a", true, 0, b"", b"").is_err());
 }
 #[test]
+fn qq_prepare_starts_its_own_client_and_hides_the_key() {
+    use crate::chat_setup::{
+        parse_qq_key_script, plan_qq_client, qq_key_from_script, redact_qq_tool_output,
+        QqClientPlan,
+    };
+    let sample = "abcdefghijklmnop";
+    assert_eq!(plan_qq_client(true, true), QqClientPlan::SkipSavedKey);
+    assert_eq!(plan_qq_client(true, false), QqClientPlan::SkipSavedKey);
+    assert_eq!(plan_qq_client(false, false), QqClientPlan::Launch);
+    assert_eq!(
+        plan_qq_client(false, true),
+        QqClientPlan::StopRunningThenLaunch
+    );
+    assert_eq!(
+        parse_qq_key_script(&format!("noise\nCALENDAR_QQ_KEY={sample}\n")).unwrap(),
+        Some(sample.to_string())
+    );
+    assert!(parse_qq_key_script("CALENDAR_QQ_KEY=short\n").is_err());
+    assert!(parse_qq_key_script(&format!(
+        "CALENDAR_QQ_KEY={sample}\nCALENDAR_QQ_KEY=zzzzzzzzzzzzzzzz\n"
+    ))
+    .is_err());
+    assert_eq!(
+        parse_qq_key_script("CALENDAR_QQ_KEY_STATUS=missing\n").unwrap(),
+        None
+    );
+    let leaked = format!("找到密钥: {sample}\nCALENDAR_QQ_KEY={sample}\n普通说明");
+    let redacted = redact_qq_tool_output(&leaked);
+    assert_eq!(redacted, "普通说明");
+    assert!(!redacted.contains(sample));
+    let accepted =
+        qq_key_from_script(false, 1, &format!("CALENDAR_QQ_KEY={sample}\n"), &leaked).unwrap();
+    assert_eq!(accepted, sample);
+    let missing = qq_key_from_script(false, 3, "CALENDAR_QQ_KEY_STATUS=missing\n", &leaked)
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("不要另外打开"));
+    assert!(!missing.contains(sample));
+    let failed = qq_key_from_script(false, 1, "", &leaked)
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("退出码 1"));
+    assert!(!failed.contains(sample));
+    assert!(!failed.contains("事先打开"));
+}
+#[test]
 fn serif_theme_is_backward_compatible() {
     let mut settings = serde_json::to_value(Settings::defaults()).unwrap();
     settings["theme"]
@@ -1057,10 +1103,14 @@ fn prepare_finds_one_connector_path_and_stops_for_several() {
     let mut settings = Settings::defaults();
     assert_eq!(settings.tool_search_depth, 4);
     assert_eq!(settings.tool_search_dirs, 4000);
+    assert_eq!(settings.qq_prepare_seconds, 600);
     settings.tool_search_depth = 0;
     assert!(settings.validate().is_err());
     settings.tool_search_depth = 4;
     settings.tool_search_dirs = 50;
+    assert!(settings.validate().is_err());
+    settings.tool_search_dirs = 4000;
+    settings.qq_prepare_seconds = 10;
     assert!(settings.validate().is_err());
 
     let root = std::env::current_dir()

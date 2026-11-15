@@ -14,6 +14,7 @@ max_source_items = 40
 max_chat_groups = 5000
 tool_search_depth = 4
 tool_search_dirs = 4000
+qq_prepare_seconds = 600
 
 [deepseek]
 base_url = "https://api.deepseek.com"
