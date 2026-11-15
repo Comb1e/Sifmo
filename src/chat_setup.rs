@@ -1,4 +1,4 @@
-use crate::{config::*, model::hash, process};
+use crate::{config::*, model::hash, platform, process};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
@@ -8,6 +8,12 @@ use std::{
     process::Command,
     thread,
     time::{Duration, Instant},
+};
+use windows::{
+    core::{w, PCWSTR},
+    Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    },
 };
 
 pub fn selected_account<'a>(
@@ -413,10 +419,17 @@ fn stop_qq_client() -> Result<()> {
 fn prepare_qq_key(group: &Group, wait_seconds: u64) -> Result<Option<String>> {
     let saved = qq_protected_key_present(group);
     let running = if saved { false } else { qq_client_running()? };
-    match plan_qq_client(saved, running) {
-        QqClientPlan::SkipSavedKey => return Ok(None),
-        QqClientPlan::StopRunningThenLaunch => stop_qq_client()?,
-        QqClientPlan::Launch => {}
+    if matches!(plan_qq_client(saved, running), QqClientPlan::SkipSavedKey) {
+        return Ok(None);
+    }
+    // QQ exits immediately when this directory is the account profile. Resolve it
+    // before closing a client the user already opened.
+    let install_dir = qq_install_dir()?;
+    if matches!(
+        plan_qq_client(saved, running),
+        QqClientPlan::StopRunningThenLaunch
+    ) {
+        stop_qq_client()?;
     }
     let setup = load(group)?;
     if setup.key_script.is_empty() {
@@ -445,7 +458,7 @@ exit 3\n"
             "-Command".into(),
             "-".into(),
         ],
-        &group.profile,
+        &install_dir,
         &[],
         Some(wrapper),
         Duration::from_secs(wait_seconds),
@@ -454,6 +467,72 @@ exit 3\n"
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     qq_key_from_script(output.success, output.code, &stdout, &stderr).map(Some)
+}
+
+pub(crate) fn qq_install_dir_from_uninstall(text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    let executable = if let Some(rest) = text.strip_prefix('"') {
+        let end = rest.find('"')?;
+        rest[..end].trim()
+    } else {
+        let lower = text.to_ascii_lowercase();
+        let end = lower.find(".exe")? + 4;
+        text[..end].trim()
+    };
+    if executable.is_empty() {
+        return None;
+    }
+    Path::new(executable)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+fn registry_uninstall_string(subkey: &str) -> Option<String> {
+    unsafe {
+        let mut buffer = vec![0u16; 2048];
+        let mut size = (buffer.len() * 2) as u32;
+        let status = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(platform::wide(subkey).as_ptr()),
+            w!("UninstallString"),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        if status.is_err() || size < 2 {
+            return None;
+        }
+        let mut chars = (size as usize) / 2;
+        if chars > buffer.len() {
+            chars = buffer.len();
+        }
+        if chars > 0 && buffer[chars - 1] == 0 {
+            chars -= 1;
+        }
+        Some(String::from_utf16_lossy(&buffer[..chars]))
+    }
+}
+
+pub(crate) fn qq_install_dir() -> Result<PathBuf> {
+    const KEYS: [&str; 3] = [
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\QQ",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NTQQ",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\QQ",
+    ];
+    for key in KEYS {
+        let Some(text) = registry_uninstall_string(key) else {
+            continue;
+        };
+        let Some(dir) = qq_install_dir_from_uninstall(&text) else {
+            continue;
+        };
+        if dir.join("QQ.exe").is_file() {
+            return Ok(dir);
+        }
+    }
+    bail!("未找到 QQ 安装目录。请确认 QQ NT 已安装后再准备账户")
 }
 
 pub fn qq_account_from_db(path: &Path) -> Option<String> {

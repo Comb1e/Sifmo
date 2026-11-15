@@ -935,6 +935,26 @@ fn qq_prepare_starts_its_own_client_and_hides_the_key() {
     assert!(!failed.contains("事先打开"));
 }
 #[test]
+fn qq_install_dir_comes_from_the_uninstall_entry() {
+    use crate::chat_setup::qq_install_dir_from_uninstall;
+    use std::path::PathBuf;
+    assert_eq!(
+        qq_install_dir_from_uninstall(r#""E:\QQ\Uninstall.exe" /S"#).unwrap(),
+        PathBuf::from(r"E:\QQ")
+    );
+    assert_eq!(
+        qq_install_dir_from_uninstall(r"E:\QQ\Uninstall.exe /allusers").unwrap(),
+        PathBuf::from(r"E:\QQ")
+    );
+    assert_eq!(
+        qq_install_dir_from_uninstall(r#""C:\Program Files\Tencent\QQ\Uninstall.exe""#).unwrap(),
+        PathBuf::from(r"C:\Program Files\Tencent\QQ")
+    );
+    assert!(qq_install_dir_from_uninstall("not a path").is_none());
+    assert!(qq_install_dir_from_uninstall("").is_none());
+    assert!(qq_install_dir_from_uninstall(r#""E:\QQ\Uninstall.exe"#).is_none());
+}
+#[test]
 fn serif_theme_is_backward_compatible() {
     let mut settings = serde_json::to_value(Settings::defaults()).unwrap();
     settings["theme"]
