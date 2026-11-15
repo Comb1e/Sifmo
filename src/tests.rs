@@ -919,20 +919,24 @@ fn qq_prepare_starts_its_own_client_and_hides_the_key() {
     let redacted = redact_qq_tool_output(&leaked);
     assert_eq!(redacted, "普通说明");
     assert!(!redacted.contains(sample));
-    let accepted =
-        qq_key_from_script(false, 1, &format!("CALENDAR_QQ_KEY={sample}\n"), &leaked).unwrap();
+    let accepted = qq_key_from_script(1, &format!("CALENDAR_QQ_KEY={sample}\n"), &leaked).unwrap();
     assert_eq!(accepted, sample);
-    let missing = qq_key_from_script(false, 3, "CALENDAR_QQ_KEY_STATUS=missing\n", &leaked)
+    let missing = qq_key_from_script(3, "CALENDAR_QQ_KEY_STATUS=missing\n", &leaked)
         .unwrap_err()
         .to_string();
     assert!(missing.contains("不要另外打开"));
     assert!(!missing.contains(sample));
-    let failed = qq_key_from_script(false, 1, "", &leaked)
-        .unwrap_err()
-        .to_string();
+    let failed = qq_key_from_script(1, "", &leaked).unwrap_err().to_string();
     assert!(failed.contains("退出码 1"));
     assert!(!failed.contains(sample));
     assert!(!failed.contains("事先打开"));
+    let bare = qq_key_from_script(0, "progress\n", "")
+        .unwrap_err()
+        .to_string();
+    assert!(bare.contains("退出码 0"));
+    assert!(!bare.contains("没有读到"));
+    assert!(!bare.contains("另外打开"));
+    assert!(!bare.contains(sample));
 }
 #[test]
 fn qq_install_dir_comes_from_the_uninstall_entry() {
@@ -2021,5 +2025,59 @@ fn verified_account_keeps_the_connector_hash_with_its_groups() {
     assert_eq!(settings.groups[0].conversation_id, "课程群");
     assert!(settings.groups[0].enabled);
     assert_eq!(std::fs::read(&keys).unwrap(), b"login-secret");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+fn capture_qq_wrapper(script: &std::path::Path, cwd: &std::path::Path) -> crate::process::Captured {
+    let wrapper = crate::chat_setup::qq_key_wrapper(script.to_str().unwrap());
+    assert!(
+        !wrapper.contains('{') && !wrapper.contains('}'),
+        "stdin wrapper contains a scriptblock"
+    );
+    crate::process::capture(
+        std::path::Path::new("powershell.exe"),
+        &[
+            "-NoProfile".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-Command".into(),
+            "-".into(),
+        ],
+        cwd,
+        &[],
+        Some(wrapper),
+        std::time::Duration::from_secs(30),
+        1024 * 1024,
+    )
+    .expect("capture failed")
+}
+#[test]
+fn qq_key_stdin_wrapper_keeps_the_marker_without_braces() {
+    use crate::chat_setup::qq_key_from_script;
+    let root = std::env::temp_dir().join(format!("calendar-qq-wrap-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let script = root.join("fake.ps1");
+    std::fs::write(
+        &script,
+        "Write-Host 'progress'\n[PSCustomObject]@{ Key = 'abcdefghijklmnop' }\n",
+    )
+    .unwrap();
+    let found = capture_qq_wrapper(&script, &root);
+    let stdout = String::from_utf8_lossy(&found.stdout);
+    assert!(found.success, "found exit {}", found.code);
+    let key = qq_key_from_script(found.code, &stdout, "").expect("marker");
+    assert_eq!(key, "abcdefghijklmnop");
+    std::fs::write(
+        &script,
+        "Write-Host 'progress'\n[PSCustomObject]@{ Key = $null }\n",
+    )
+    .unwrap();
+    let missing = capture_qq_wrapper(&script, &root);
+    assert_eq!(missing.code, 3, "missing exit {}", missing.code);
+    let stdout = String::from_utf8_lossy(&missing.stdout);
+    let err = qq_key_from_script(missing.code, &stdout, "")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("不要另外打开"), "{err}");
+    assert!(!err.contains("abcdefghijklmnop"));
     std::fs::remove_dir_all(&root).unwrap();
 }

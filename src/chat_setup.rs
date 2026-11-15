@@ -347,16 +347,12 @@ pub(crate) fn redact_qq_tool_output(text: &str) -> String {
         .join(" ")
 }
 
-pub(crate) fn qq_key_from_script(
-    success: bool,
-    code: i32,
-    stdout: &str,
-    stderr: &str,
-) -> Result<String> {
+pub(crate) fn qq_key_from_script(code: i32, stdout: &str, stderr: &str) -> Result<String> {
     if let Some(key) = parse_qq_key_script(stdout)? {
         return Ok(key);
     }
-    if success || stdout.contains("CALENDAR_QQ_KEY_STATUS=missing") {
+    // Exit 0 with no marker is a lost result, not proof that login was skipped.
+    if stdout.contains("CALENDAR_QQ_KEY_STATUS=missing") {
         bail!("没有读到 QQ 密钥。程序会自己启动 QQ；请在弹出的窗口登录，不要另外打开 QQ");
     }
     let detail = redact_qq_tool_output(stderr);
@@ -416,6 +412,26 @@ fn stop_qq_client() -> Result<()> {
     Ok(())
 }
 
+/// Stdin for `powershell.exe -Command -`. A `{` in that stream makes Windows
+/// PowerShell 5.1 exit 0 and drop every later line, including the key marker.
+pub(crate) fn qq_key_wrapper(script: &str) -> String {
+    let script = script.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+$path = '{script}'\n\
+$block = [scriptblock]::Create([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))\n\
+$result = @(& $block)\n\
+$item = @($result | Where-Object Key)[-1]\n\
+$keyText = [string]$item.Key\n\
+$ok = -not [string]::IsNullOrEmpty($keyText)\n\
+$lines = @('CALENDAR_QQ_KEY_STATUS=missing', ('CALENDAR_QQ_KEY=' + $keyText))\n\
+$codes = @(3, 0)\n\
+[Console]::Out.WriteLine($lines[[int]$ok])\n\
+[Console]::Out.Flush()\n\
+exit $codes[[int]$ok]\n"
+    )
+}
+
 fn prepare_qq_key(group: &Group, wait_seconds: u64) -> Result<Option<String>> {
     let saved = qq_protected_key_present(group);
     let running = if saved { false } else { qq_client_running()? };
@@ -435,20 +451,7 @@ fn prepare_qq_key(group: &Group, wait_seconds: u64) -> Result<Option<String>> {
     if setup.key_script.is_empty() {
         bail!("未找到密钥脚本。请在「连接器配置」填写 windows_ntqq_get_key.ps1");
     }
-    let script = setup.key_script.replace('\'', "''");
-    let wrapper = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-$path = '{script}'\n\
-$block = [scriptblock]::Create([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))\n\
-$result = @(& $block)\n\
-$item = $result | Where-Object {{ $_ -ne $null -and $_.PSObject.Properties['Key'] -and $_.Key }} | Select-Object -Last 1\n\
-if ($null -ne $item) {{\n\
-  Write-Output ('CALENDAR_QQ_KEY=' + [string]$item.Key)\n\
-  exit 0\n\
-}}\n\
-Write-Output 'CALENDAR_QQ_KEY_STATUS=missing'\n\
-exit 3\n"
-    );
+    let wrapper = qq_key_wrapper(&setup.key_script);
     let output = process::capture(
         Path::new("powershell.exe"),
         &[
@@ -466,7 +469,7 @@ exit 3\n"
     )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    qq_key_from_script(output.success, output.code, &stdout, &stderr).map(Some)
+    qq_key_from_script(output.code, &stdout, &stderr).map(Some)
 }
 
 pub(crate) fn qq_install_dir_from_uninstall(text: &str) -> Option<PathBuf> {
