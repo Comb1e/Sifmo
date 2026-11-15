@@ -282,6 +282,124 @@ pub fn calendar_pipe_name() -> String {
         text = db.read_text(encoding="utf-8").replace("ORDER BY {TIMESTAMP} DESC", "ORDER BY {TIMESTAMP} DESC, {MSG_ID} DESC")
         # QQ's column constants differ across versions. Pin the verified id constant.
         db.write_text(text, encoding="utf-8")
+        decrypt = dest / "src" / "decrypt.rs"
+        replace(
+            decrypt,
+            '''/// 剥离 SQLCipher 1024-byte 头
+fn strip_sqlcipher_header(raw: &Path, clean: &Path) -> Result<()> {
+    let mut file =
+        std::fs::File::open(raw).with_context(|| format!("无法打开: {}", raw.display()))?;
+
+    // 读取前 16 字节检测是否是 SQLCipher 格式
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header)?;
+
+    let file_size = file.metadata()?.len();
+
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut all_data = Vec::with_capacity(file_size as usize);
+    file.read_to_end(&mut all_data)?;
+
+    if all_data.starts_with(b"SQLite format 3") {
+        // 没有 header，直接复制
+        std::fs::write(clean, &all_data)
+            .with_context(|| format!("写入 clean DB 失败: {}", clean.display()))?;
+        eprintln!("  [无 header] 直接复制");
+        return Ok(());
+    }
+
+    // 有 header，剥离前 1024 字节
+    if all_data.len() > 1024 {
+        let clean_data = &all_data[1024..];
+        if clean_data.starts_with(b"SQLite format 3") {
+            std::fs::write(clean, clean_data)
+                .with_context(|| format!("写入 clean DB 失败: {}", clean.display()))?;
+            eprintln!("  [剥离 1024-byte header] OK");
+            return Ok(());
+        }
+    }
+
+    bail!("无法识别的 DB 格式，前 16 字节: {:02X?}", header);
+}''',
+            r'''/// 剥离 SQLCipher 1024-byte 头。
+/// NTQQ 的伪装头是 "SQLite header 3"，密文从偏移 1024 开始，不会是明文 SQLite。
+fn strip_sqlcipher_header(raw: &Path, clean: &Path) -> Result<()> {
+    let mut file =
+        std::fs::File::open(raw).with_context(|| format!("无法打开: {}", raw.display()))?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header)?;
+    let mut output = std::fs::File::create(clean)
+        .with_context(|| format!("写入 clean DB 失败: {}", clean.display()))?;
+    if header.starts_with(b"SQLite format 3") {
+        file.seek(std::io::SeekFrom::Start(0))?;
+        std::io::copy(&mut file, &mut output)
+            .with_context(|| format!("写入 clean DB 失败: {}", clean.display()))?;
+        eprintln!("  [无 header] 直接复制");
+        return Ok(());
+    }
+    if &header == b"SQLite header 3\0" {
+        file.seek(std::io::SeekFrom::Start(1024))?;
+        let copied = std::io::copy(&mut file, &mut output)
+            .with_context(|| format!("写入 clean DB 失败: {}", clean.display()))?;
+        if copied == 0 {
+            bail!("QQ 数据库在文件头之后没有内容");
+        }
+        eprintln!("  [剥离 1024-byte header] OK");
+        return Ok(());
+    }
+    bail!("无法识别的 DB 格式");
+}''',
+        )
+        commands = dest / "src" / "commands.rs"
+        replace(
+            commands,
+            '''            let decrypted = decrypt::ensure_decrypted().map_err(|err| {
+                err.context(CommandFailure::new(
+                    EXIT_REPAIR_REQUIRED,
+                    "解密失败。请确认 QQ NT 已登录，并检查 sqlcipher 与密钥提取工具配置。",
+                ))
+            })?;''',
+            '''            let decrypted = decrypt::ensure_decrypted().map_err(|err| {
+                let detail = redact_tool_detail(&err.to_string());
+                let message = if detail.is_empty() {
+                    "解密失败。请确认 QQ NT 已登录，并检查 sqlcipher 与密钥提取工具配置。".to_string()
+                } else {
+                    format!("解密失败。请确认 QQ NT 已登录，并检查 sqlcipher 与密钥提取工具配置。{detail}")
+                };
+                anyhow!(CommandFailure::new(EXIT_REPAIR_REQUIRED, message))
+            })?;''',
+        )
+        replace(
+            commands,
+            '''/// 初始化数据库。交互终端会在用户授权后解密；Agent 必须显式传入授权标志。
+pub fn init(''',
+            '''fn redact_tool_detail(text: &str) -> String {
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if line.contains("密钥") || lower.contains("pragma key") || lower.contains("key =") {
+            continue;
+        }
+        let parts: Vec<&str> = line
+            .split_whitespace()
+            .filter(|token| {
+                let token = token.trim_matches(|c: char| !c.is_ascii_graphic());
+                !(token.len() == 16
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_graphic() && !c.is_ascii_whitespace()))
+            })
+            .collect();
+        if !parts.is_empty() {
+            kept.push(parts.join(" "));
+        }
+    }
+    kept.join(" ").chars().take(160).collect()
+}
+
+/// 初始化数据库。交互终端会在用户授权后解密；Agent 必须显式传入授权标志。
+pub fn init(''',
+        )
         # Calendar never indexes all conversations. Eliminate DuckDB and its DLL entirely.
         cargo = dest / "Cargo.toml"
         text = cargo.read_text(encoding="utf-8")

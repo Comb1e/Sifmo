@@ -887,6 +887,18 @@ fn chat_setup_distinguishes_success_missing_dependencies_and_permission_denial()
     )
     .is_err());
     assert!(interpret("wechat", "wxid_a", true, 0, b"", b"").is_err());
+    let hidden = interpret(
+        "qq",
+        "123",
+        false,
+        1,
+        b"",
+        "无法识别的 DB 格式\nabcdefghijklmnop\n".as_bytes(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(hidden.contains("无法识别的 DB 格式"));
+    assert!(!hidden.contains("abcdefghijklmnop"));
 }
 #[test]
 fn qq_prepare_starts_its_own_client_and_hides_the_key() {

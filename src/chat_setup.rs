@@ -1071,11 +1071,21 @@ pub(crate) fn interpret(
             return Ok("QQ 初始化完成；后续只读取已监视的群".into());
         }
         let message = match value["status"].as_str() {
-            Some("decrypt_setup_required") => "准备账户会自动查找 sqlcipher.exe 和密钥脚本，并自己启动 QQ；找不到工具时再打开「连接器配置」",
-            Some("database_not_found" | "selection_required") => "未找到指定 QQ 账户的数据库；请检查 QQ 号，或在「连接器配置」填写 nt_msg.db 的完整路径",
-            Some("consent_required") => "QQ 尚未取得本次初始化授权，请再次点「准备账户」并确认",
-            Some("ready_legacy_cache") => "旧版缓存没有账户绑定，请配置指定账户的原始 nt_msg.db 后再次准备账户",
-            _ => "QQ 初始化失败。不必事先打开 QQ；准备账户会自己启动 QQ 并读取密钥",
+            Some("decrypt_setup_required") => "准备账户会自动查找 sqlcipher.exe 和密钥脚本，并自己启动 QQ；找不到工具时再打开「连接器配置」".to_string(),
+            Some("database_not_found" | "selection_required") => "未找到指定 QQ 账户的数据库；请检查 QQ 号，或在「连接器配置」填写 nt_msg.db 的完整路径".to_string(),
+            Some("consent_required") => "QQ 尚未取得本次初始化授权，请再次点「准备账户」并确认".to_string(),
+            Some("ready_legacy_cache") => "旧版缓存没有账户绑定，请配置指定账户的原始 nt_msg.db 后再次准备账户".to_string(),
+            _ => {
+                let detail = redact_qq_tool_output(&String::from_utf8_lossy(stderr));
+                let detail: String = detail.chars().take(160).collect();
+                if detail.is_empty() {
+                    "QQ 初始化失败。不必事先打开 QQ；准备账户会自己启动 QQ 并读取密钥".to_string()
+                } else {
+                    format!(
+                        "QQ 初始化失败。不必事先打开 QQ；准备账户会自己启动 QQ 并读取密钥。{detail}"
+                    )
+                }
+            }
         };
         bail!("NeedsSetup: {message}（退出码 {code}）");
     }

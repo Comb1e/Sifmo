@@ -59,6 +59,36 @@ class ConnectorSetupTests(unittest.TestCase):
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertNotEqual(json.loads(mismatch.stdout)["status"], "ready")
 
+    def test_qq_strips_disguised_header_before_looking_for_sqlcipher(self):
+        account = "123456789"
+        database = self.root / account / "nt_qq" / "nt_db" / "nt_msg.db"
+        database.parent.mkdir(parents=True)
+        payload = b"SQLite header 3\x00" + (b"\x11" * (1024 - 16)) + b"cipher-pages"
+        database.write_bytes(payload)
+        sqlcipher = self.root / "sqlcipher.exe"
+        sqlcipher.write_bytes(b"")
+        (self.profile / "config.toml").write_text(
+            "db_path = " + json.dumps(str(database)) + "\n"
+            + 'db_uin = "' + account + '"\n'
+            + "sqlcipher_bin = " + json.dumps(str(sqlcipher)) + "\n",
+            encoding="utf8",
+        )
+        key = "0123456789abcdef"
+        env = dict(os.environ, CALENDAR_CONNECTOR_HOME=str(self.profile), CALENDAR_ACCOUNT=account, QQCLI_DB_KEY=key)
+        env.pop("WX_DAEMON_MODE", None)
+        env.pop("CALENDAR_GROUP_ID", None)
+        result = subprocess.run(
+            [str(CONNECTORS / PINS["qq"]["binary"]), "init", "--account", account, "--consent-decrypt", "--json"],
+            cwd=self.profile, env=env, capture_output=True, timeout=15,
+        )
+        text = result.stdout.decode("utf8", "replace") + result.stderr.decode("utf8", "replace")
+        self.assertNotIn(key, text)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("执行 sqlcipher 失败", text)
+        clean = self.profile / "decrypted" / "nt_msg_clean.db"
+        self.assertTrue(clean.is_file())
+        self.assertEqual(clean.read_bytes(), payload[1024:])
+
     def test_wechat_rejects_wrong_account_before_any_process_scan(self):
         other = self.root / "wxid_other_fixture" / "db_storage"
         other.mkdir(parents=True)
