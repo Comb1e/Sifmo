@@ -12,6 +12,8 @@ batch_characters = 18000
 max_items_per_run = 10000
 max_source_items = 40
 max_chat_groups = 5000
+tool_search_depth = 4
+tool_search_dirs = 4000
 
 [deepseek]
 base_url = "https://api.deepseek.com"

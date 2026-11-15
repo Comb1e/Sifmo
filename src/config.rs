@@ -26,6 +26,10 @@ pub struct Settings {
     pub max_source_items: usize,
     #[serde(default = "default_max_chat_groups")]
     pub max_chat_groups: usize,
+    #[serde(default = "default_tool_search_depth")]
+    pub tool_search_depth: usize,
+    #[serde(default = "default_tool_search_dirs")]
+    pub tool_search_dirs: usize,
     pub deepseek: DeepSeek,
     pub public_sources: Vec<PublicSource>,
     pub theme: Theme,
@@ -170,6 +174,12 @@ impl ChatAccount {
 }
 fn default_max_chat_groups() -> usize {
     5000
+}
+fn default_tool_search_depth() -> usize {
+    4
+}
+fn default_tool_search_dirs() -> usize {
+    4000
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Course {
@@ -348,6 +358,11 @@ impl Settings {
         }
         if !(1..=20000).contains(&self.max_chat_groups) {
             bail!("群列表上限无效");
+        }
+        if !(1..=8).contains(&self.tool_search_depth)
+            || !(100..=50000).contains(&self.tool_search_dirs)
+        {
+            bail!("连接器查找范围无效");
         }
         if !(1000..=100000).contains(&self.batch_characters)
             || self.max_items_per_run == 0

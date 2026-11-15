@@ -2,6 +2,7 @@ use crate::{config::*, model::hash, process};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -254,9 +255,16 @@ pub fn initialize(group: &Group) -> Result<String> {
     );
     match result {
         Ok(message) => Ok(message),
-        Err(error) if located => bail!(
-            "{error}。数据库已按 QQ 号定位；请保持 QQ 登录，并在「连接器配置」填写 sqlcipher.exe 与密钥脚本"
-        ),
+        Err(error) if located => {
+            let ready = load(group)
+                .is_ok_and(|setup| !setup.sqlcipher.is_empty() && !setup.key_script.is_empty());
+            if ready {
+                bail!("{error}。数据库和密钥工具已写入配置；请保持 QQ 登录后再次准备账户");
+            }
+            bail!(
+                "{error}。数据库已按 QQ 号定位；未找到 sqlcipher.exe 或密钥脚本，请在「连接器配置」填写"
+            );
+        }
         Err(error) => Err(error),
     }
 }
@@ -324,6 +332,48 @@ pub fn qq_search_roots() -> Vec<PathBuf> {
     roots.dedup();
     roots
 }
+pub fn wechat_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let names = ["xwechat_files", "WeChat Files"];
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        for name in names {
+            roots.push(profile.join("Documents").join(name));
+            roots.push(profile.join("OneDrive").join("Documents").join(name));
+            roots.push(profile.join(name));
+        }
+    }
+    for letter in 'C'..='Z' {
+        let drive = PathBuf::from(format!("{letter}:\\"));
+        if !drive.is_dir() {
+            continue;
+        }
+        for name in names {
+            let direct = drive.join(name);
+            if direct.is_dir() {
+                roots.push(direct);
+            }
+        }
+        let Ok(children) = fs::read_dir(&drive) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for name in names {
+                let nested = path.join(name);
+                if nested.is_dir() {
+                    roots.push(nested);
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
 pub fn bind_qq_database(group: &Group, roots: &[PathBuf]) -> Result<PathBuf> {
     let mut setup = load(group)?;
     if !setup.database.is_empty() {
@@ -371,6 +421,369 @@ pub fn bind_qq_database(group: &Group, roots: &[PathBuf]) -> Result<PathBuf> {
     }
 }
 
+const SQLCIPHER_FILE: &str = "sqlcipher.exe";
+const KEY_SCRIPT_FILE: &str = "windows_ntqq_get_key.ps1";
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "windows",
+    "winsxs",
+    "$recycle.bin",
+    "system volume information",
+    "appdata",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparePhase {
+    Discover,
+    Verify,
+    Initialize,
+    ListGroups,
+    Done,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareEvent {
+    Discovered { blocked: bool },
+    Verified,
+    Initialized,
+    Listed,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum PrepareStep {
+    Run(PreparePhase),
+    Halt,
+}
+pub fn advance_prepare(phase: PreparePhase, event: PrepareEvent) -> Result<PrepareStep> {
+    match (phase, event) {
+        (PreparePhase::Discover, PrepareEvent::Discovered { blocked: true }) => {
+            Ok(PrepareStep::Halt)
+        }
+        (PreparePhase::Discover, PrepareEvent::Discovered { blocked: false }) => {
+            Ok(PrepareStep::Run(PreparePhase::Verify))
+        }
+        (PreparePhase::Verify, PrepareEvent::Verified) => {
+            Ok(PrepareStep::Run(PreparePhase::Initialize))
+        }
+        (PreparePhase::Initialize, PrepareEvent::Initialized) => {
+            Ok(PrepareStep::Run(PreparePhase::ListGroups))
+        }
+        (PreparePhase::ListGroups, PrepareEvent::Listed) => {
+            Ok(PrepareStep::Run(PreparePhase::Done))
+        }
+        _ => bail!("准备步骤不匹配"),
+    }
+}
+
+#[derive(Default)]
+pub struct DiscoverHints {
+    pub qq_roots: Vec<PathBuf>,
+    pub wechat_roots: Vec<PathBuf>,
+    pub tool_roots: Vec<PathBuf>,
+    pub path_dirs: Vec<PathBuf>,
+    pub depth: usize,
+    pub max_dirs: usize,
+}
+pub fn machine_hints(install_dir: &Path, depth: usize, max_dirs: usize) -> DiscoverHints {
+    let mut tool_roots = vec![install_dir.to_path_buf(), install_dir.join("connectors")];
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        for name in ["Downloads", "Desktop", "Documents"] {
+            tool_roots.push(profile.join(name));
+        }
+    }
+    let path_dirs = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    DiscoverHints {
+        qq_roots: qq_search_roots(),
+        wechat_roots: wechat_search_roots(),
+        tool_roots,
+        path_dirs,
+        depth,
+        max_dirs,
+    }
+}
+#[derive(Default)]
+pub struct SetupDiscovery {
+    pub notes: Vec<String>,
+    pub blockers: Vec<String>,
+}
+impl SetupDiscovery {
+    pub fn blocked(&self) -> bool {
+        !self.blockers.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        let mut lines = self.notes.clone();
+        lines.extend(self.blockers.iter().cloned());
+        lines.join("；")
+    }
+}
+pub fn fill_missing_setup(group: &Group, hints: &DiscoverHints) -> Result<SetupDiscovery> {
+    let mut setup = load(group)?;
+    let mut report = SetupDiscovery::default();
+    let mut changed = false;
+    let database = if group.provider == "qq" {
+        let candidates = if qq_database_ok(&group.account, &setup.database) {
+            Vec::new()
+        } else {
+            find_qq_databases(&hints.qq_roots)
+                .into_iter()
+                .filter(|(id, _)| id == &group.account)
+                .map(|(_, path)| path)
+                .collect()
+        };
+        resolve_path(
+            &setup.database,
+            &candidates,
+            false,
+            "nt_msg.db",
+            |path| qq_database_ok(&group.account, &path.to_string_lossy()),
+            true,
+        )
+    } else {
+        let candidates = if wechat_database_ok(&group.account, &setup.database) {
+            Vec::new()
+        } else {
+            wechat_databases(&group.account, &hints.wechat_roots)
+        };
+        resolve_path(
+            &setup.database,
+            &candidates,
+            false,
+            "db_storage",
+            |path| wechat_database_ok(&group.account, &path.to_string_lossy()),
+            false,
+        )
+    };
+    changed |= database.value != setup.database;
+    setup.database = database.value;
+    report.notes.extend(database.note);
+    report.blockers.extend(database.blocker);
+    if group.provider == "qq" {
+        let need_tools =
+            !Path::new(&setup.sqlcipher).is_file() || !Path::new(&setup.key_script).is_file();
+        let (sql_hits, key_hits, truncated) = if need_tools {
+            find_tools(hints)
+        } else {
+            (Vec::new(), Vec::new(), false)
+        };
+        let sqlcipher = setup.sqlcipher.clone();
+        let key_script = setup.key_script.clone();
+        for (current, hits, label) in [
+            (sqlcipher, sql_hits, "sqlcipher.exe"),
+            (key_script, key_hits, "密钥脚本"),
+        ] {
+            let choice = resolve_path(
+                &current,
+                &hits,
+                truncated,
+                label,
+                |path| path.is_file(),
+                true,
+            );
+            changed |= choice.value != current;
+            if label == "sqlcipher.exe" {
+                setup.sqlcipher = choice.value;
+            } else {
+                setup.key_script = choice.value;
+            }
+            report.notes.extend(choice.note);
+            report.blockers.extend(choice.blocker);
+        }
+    }
+    if changed {
+        save(group, &setup)?;
+    }
+    Ok(report)
+}
+
+struct PathChoice {
+    value: String,
+    note: Option<String>,
+    blocker: Option<String>,
+}
+fn resolve_path(
+    current: &str,
+    found: &[PathBuf],
+    truncated: bool,
+    label: &str,
+    acceptable: impl Fn(&Path) -> bool,
+    required: bool,
+) -> PathChoice {
+    if !current.is_empty() && acceptable(Path::new(current)) {
+        return PathChoice {
+            value: current.to_string(),
+            note: None,
+            blocker: None,
+        };
+    }
+    let found = unique_paths(found.iter().filter(|&path| acceptable(path)).cloned());
+    match found.len() {
+        1 => PathChoice {
+            value: found[0].to_string_lossy().into_owned(),
+            note: Some(format!("已找到{label}")),
+            blocker: None,
+        },
+        0 if !required => PathChoice {
+            value: String::new(),
+            note: Some(if current.is_empty() {
+                format!("未找到{label}，初始化时按账户目录继续查找")
+            } else {
+                format!("已保存的{label}不存在：{current}")
+            }),
+            blocker: None,
+        },
+        0 => PathChoice {
+            value: String::new(),
+            note: None,
+            blocker: Some(if truncated {
+                format!("未找到{label}。查找达到目录上限，请在「连接器配置」填写")
+            } else if current.is_empty() {
+                format!("未找到{label}。已查找程序目录、下载、桌面、文档和 PATH")
+            } else {
+                format!("已保存的{label}不存在，也未找到其他副本：{current}")
+            }),
+        },
+        _ => PathChoice {
+            value: String::new(),
+            note: None,
+            blocker: Some(format!(
+                "找到多个{label}：{}。请在「连接器配置」指定一个",
+                join_paths(&found)
+            )),
+        },
+    }
+}
+fn qq_database_ok(account: &str, path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_file() && qq_account_from_db(path).as_deref() == Some(account)
+}
+fn wechat_database_ok(account: &str, path: &str) -> bool {
+    let path = Path::new(path);
+    !account.is_empty()
+        && path.is_dir()
+        && path
+            .components()
+            .any(|component| component.as_os_str().to_string_lossy() == account)
+}
+fn wechat_databases(account: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    unique_paths(
+        roots
+            .iter()
+            .map(|root| root.join(account).join("db_storage"))
+            .filter(|path| path.is_dir()),
+    )
+}
+fn find_tools(hints: &DiscoverHints) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
+    let mut budget = hints.max_dirs;
+    let mut files = Vec::new();
+    let mut truncated = walk_named(
+        &hints.tool_roots,
+        hints.depth,
+        &mut budget,
+        &[SQLCIPHER_FILE, KEY_SCRIPT_FILE],
+        &mut files,
+    );
+    truncated |= walk_named(
+        &hints.path_dirs,
+        0,
+        &mut budget,
+        &[SQLCIPHER_FILE, KEY_SCRIPT_FILE],
+        &mut files,
+    );
+    let files = unique_paths(files);
+    let sqlcipher = files
+        .iter()
+        .filter(|path| file_name_is(path, SQLCIPHER_FILE))
+        .cloned()
+        .collect();
+    let key_script = files
+        .iter()
+        .filter(|path| file_name_is(path, KEY_SCRIPT_FILE))
+        .cloned()
+        .collect();
+    (sqlcipher, key_script, truncated)
+}
+fn walk_named(
+    roots: &[PathBuf],
+    depth: usize,
+    budget: &mut usize,
+    names: &[&str],
+    found: &mut Vec<PathBuf>,
+) -> bool {
+    let mut truncated = false;
+    let mut seen = HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> =
+        roots.iter().rev().cloned().map(|path| (path, 0)).collect();
+    while let Some((dir, level)) = stack.pop() {
+        if !seen.insert(path_key(&dir)) {
+            continue;
+        }
+        if *budget == 0 {
+            truncated = true;
+            break;
+        }
+        *budget -= 1;
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let label = name.to_string_lossy();
+            if names
+                .iter()
+                .any(|expected| label.eq_ignore_ascii_case(expected))
+                && path.is_file()
+            {
+                found.push(path);
+            } else if path.is_dir()
+                && level < depth
+                && !SKIP_DIRS
+                    .iter()
+                    .any(|skip| label.eq_ignore_ascii_case(skip))
+            {
+                stack.push((path, level + 1));
+            }
+        }
+    }
+    truncated
+}
+fn unique_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = paths.into_iter().collect();
+    found.sort_by_key(|path| path_key(path));
+    found.dedup_by(|left, right| path_key(left) == path_key(right));
+    found
+}
+fn file_name_is(path: &Path, expected: &str) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+}
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+fn join_paths(paths: &[PathBuf]) -> String {
+    let shown: Vec<_> = paths
+        .iter()
+        .take(3)
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    if paths.len() > 3 {
+        format!("{} 等 {} 个", shown.join("、"), paths.len())
+    } else {
+        shown.join("、")
+    }
+}
+
 pub(crate) fn interpret(
     provider: &str,
     expected_account: &str,
@@ -388,11 +801,11 @@ pub(crate) fn interpret(
             return Ok("QQ 初始化完成；后续只读取已监视的群".into());
         }
         let message = match value["status"].as_str() {
-            Some("decrypt_setup_required") => "请点「连接器配置」填写 sqlcipher.exe 和密钥提取脚本路径，并保持 QQ 登录",
-            Some("database_not_found" | "selection_required") => "未找到指定 QQ 账户的数据库；请检查账户 ID，或在「连接器配置」填写 nt_msg.db 的完整路径",
-            Some("consent_required") => "QQ 尚未取得本次初始化授权，请重新点击初始化并确认",
-            Some("ready_legacy_cache") => "旧版缓存没有账户绑定，请配置指定账户的原始 nt_msg.db 后重新初始化",
-            _ => "QQ 初始化失败；请保持 QQ 登录，并检查「连接器配置」中的账户数据库、sqlcipher 和密钥脚本",
+            Some("decrypt_setup_required") => "请保持 QQ 登录。准备账户会自动查找 sqlcipher.exe 和密钥脚本；找不到时再打开「连接器配置」",
+            Some("database_not_found" | "selection_required") => "未找到指定 QQ 账户的数据库；请检查 QQ 号，或在「连接器配置」填写 nt_msg.db 的完整路径",
+            Some("consent_required") => "QQ 尚未取得本次初始化授权，请再次点「准备账户」并确认",
+            Some("ready_legacy_cache") => "旧版缓存没有账户绑定，请配置指定账户的原始 nt_msg.db 后再次准备账户",
+            _ => "QQ 初始化失败；请保持 QQ 登录。数据库、sqlcipher 和密钥脚本会先自动查找",
         };
         bail!("NeedsSetup: {message}（退出码 {code}）");
     }
@@ -410,7 +823,7 @@ pub(crate) fn interpret(
     } else if diagnostic.contains("找不到 Weixin.exe") {
         "请先运行并登录 Windows 微信 4.x（Weixin.exe）再初始化"
     } else if diagnostic.contains("未能自动检测") || diagnostic.contains("binding") {
-        "未找到指定微信账户目录；账户 ID 应与 xwechat_files 下的完整目录名一致，也可在「连接器配置」填写 db_storage 路径"
+        "未找到指定微信账户目录；准备账户会按账户名查找 db_storage，也可在「连接器配置」填写"
     } else if diagnostic.contains("没有匹配") || diagnostic.contains("no matching") {
         "未找到此账户的数据库密钥；请确认微信已登录该账户，重新打开目标群后再初始化"
     } else if success && (diagnostic.contains("初始化完成") || diagnostic.contains("已初始化"))

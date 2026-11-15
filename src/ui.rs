@@ -33,8 +33,7 @@ const LOGIN_MOOC: u32 = 206;
 const LOGIN_GROK: u32 = 207;
 const ACCOUNT_CODEX: u32 = 208;
 const ACCOUNT_GROK: u32 = 209;
-const VALIDATE_CLI: u32 = 210;
-const INITIALIZE_CLI: u32 = 211;
+const PREPARE_ACCOUNT: u32 = 211;
 const DATA_DIR: u32 = 212;
 const BILLING: u32 = 213;
 const COURSE_PICKER: u32 = 214;
@@ -61,7 +60,7 @@ fn source_work_scope(kind: u32) -> &'static str {
         DISCOVER_COURSES | LOGIN_MOOC => "MOOC",
         LOGIN_GROK | REFRESH_GROK => "Grok",
         VERIFY_API => "DeepSeek",
-        INITIALIZE_CLI => "ChatInit",
+        PREPARE_ACCOUNT => "ChatInit",
         LIST_GROUPS => "ChatList",
         _ => "Codex",
     }
@@ -645,7 +644,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             .into();
             refresh_source_list();
             refresh_course_list();
-            if w.0 != 0 || l.0 as u32 == INITIALIZE_CLI || l.0 as u32 == LIST_GROUPS {
+            if w.0 != 0 || l.0 as u32 == PREPARE_ACCOUNT || l.0 as u32 == LIST_GROUPS {
                 let scope = source_work_scope(l.0 as u32);
                 if let Ok(statuses) = app().db.statuses() {
                     if let Some((_, _, message)) = statuses.iter().find(|(s, _, _)| s == scope) {
@@ -1657,8 +1656,7 @@ fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
         1 | 2 => &[
             (ADD_GROUP, "添加账户"),
             (EDIT_SOURCE, "编辑账户"),
-            (VALIDATE_CLI, "验证连接器"),
-            (INITIALIZE_CLI, "初始化账户"),
+            (PREPARE_ACCOUNT, "准备账户"),
             (CHAT_SETUP, "连接器配置"),
             (LIST_GROUPS, "获取群列表"),
             (TOGGLE_SOURCE, "监视 / 取消"),
@@ -1756,8 +1754,8 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
     }
     let note = match a.settings_section {
         0 => "API Key 由 Windows 保护。更换快捷键后立即生效。",
-        1 => "添加微信账户并初始化，再获取群列表。点选后监视。首次从最早记录读到现在，之后只读未读消息。",
-        2 => "添加 QQ 账户并初始化，再获取群列表。点选后监视。首次从最早记录读到现在，之后只读未读消息。",
+        1 => "点「准备账户」查找 db_storage、验证、初始化并列出群。点选后监视。首次从最早读到现在，之后只读未读消息。",
+        2 => "点「准备账户」查找数据库和密钥工具、验证、初始化并列出群。点选后监视。首次从最早读到现在，之后只读未读消息。",
         3 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
         4 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
         _ => "优先读取官方来源。来源异常时保留已保存的事件。",
@@ -2381,6 +2379,14 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
             )?
             .clone();
             let index = selection.unwrap().1;
+            let install = std::env::current_exe()?;
+            let hints = crate::chat_setup::machine_hints(
+                install.parent().unwrap_or(std::path::Path::new(".")),
+                app().settings.tool_search_depth,
+                app().settings.tool_search_dirs,
+            );
+            let report = crate::chat_setup::fill_missing_setup(&account.to_group(), &hints)?;
+            let summary = report.summary();
             let setup = crate::chat_setup::load(&account.to_group())?;
             let mut fields = vec![Field::new(
                 if account.provider == "qq" {
@@ -2391,29 +2397,21 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
                 setup.database,
             )];
             if account.provider == "qq" {
-                fields.push(Field::new("sqlcipher.exe 完整路径", setup.sqlcipher));
                 fields.push(Field::new(
-                    "windows_ntqq_get_key.ps1 完整路径",
+                    "sqlcipher.exe 完整路径（空白自动查找）",
+                    setup.sqlcipher,
+                ));
+                fields.push(Field::new(
+                    "windows_ntqq_get_key.ps1 完整路径（空白自动查找）",
                     setup.key_script,
                 ));
             }
+            if !summary.is_empty() {
+                notify(hwnd, &summary);
+            }
             show_form("日历 · 连接器配置", FormAction::ChatSetup(index), fields)?;
         }
-        VALIDATE_CLI => {
-            let selection = selection();
-            let account = crate::chat_setup::selected_account(
-                selection.as_ref().map(|(k, i)| (k.as_str(), *i)),
-                &app().settings.chat_accounts,
-            )?
-            .clone();
-            let digest = crate::chat_setup::verify(&account.to_group())?;
-            let index = selection.unwrap().1;
-            app().settings.chat_accounts[index].sha256 = digest;
-            app().settings.sync_accounts_to_groups();
-            app().settings.save(&app().paths)?;
-            notify(hwnd, "CLI 已验证。请初始化账户，然后获取群列表。");
-        }
-        INITIALIZE_CLI => initialize_selected()?,
+        PREPARE_ACCOUNT => prepare_selected()?,
         DATA_DIR => {
             shell_open(&app().paths.root.to_string_lossy());
         }
@@ -3080,7 +3078,7 @@ unsafe fn save_form() -> Result<()> {
                     key_script: values.get(2).cloned().unwrap_or_default(),
                 },
             )?;
-            a.message = "连接器配置已保存，可初始化账户".into();
+            a.message = "连接器配置已保存".into();
         }
         FormAction::GrokAuth => {
             a.settings.accounts.grok_auth_file = PathBuf::from(&values[0]);
@@ -3220,7 +3218,7 @@ unsafe fn save_form() -> Result<()> {
     invalidate(a.calendar);
     Ok(())
 }
-unsafe fn initialize_selected() -> Result<()> {
+unsafe fn prepare_selected() -> Result<()> {
     if app().busy {
         bail!("正在读取或初始化，请等待当前任务完成");
     }
@@ -3230,29 +3228,110 @@ unsafe fn initialize_selected() -> Result<()> {
         &app().settings.chat_accounts,
     )?
     .clone();
-    if account.sha256.is_empty() {
-        bail!("请先验证 CLI");
-    }
-    let title = "连接器首次初始化会读取你指定账户的本机数据库以建立读取配置。只在此处同意后执行，之后只读取你监视的群。继续？";
+    let title = "准备账户会查找本机连接器配置、验证 CLI，并读取该账户的本地数据库以完成初始化，然后获取群列表。只在此处同意后执行，之后只读取你监视的群。继续？";
     if MessageBoxW(
         Some(app().settings_window),
         PCWSTR(wide(title).as_ptr()),
-        w!("本机账户初始化"),
+        w!("准备账户"),
         MB_YESNO | MB_ICONQUESTION,
     ) != IDYES
     {
         return Ok(());
     }
     app().busy = true;
-    app().message = format!("正在初始化 {} 账户…", account.account);
+    app().message = format!("正在准备 {} 账户…", account.account);
     let paths = app().paths.clone();
+    let depth = app().settings.tool_search_depth;
+    let max_dirs = app().settings.tool_search_dirs;
+    let limit = app().settings.max_chat_groups;
+    let max_bytes = app().settings.max_response_bytes;
     let hwnd = app().widget.0 as isize;
-    let group = account.to_group();
+    let install = std::env::current_exe()?;
+    let install_dir = install
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let provider = account.provider.clone();
+    let account_id = account.account.clone();
     let scope = account.scope();
     std::thread::spawn(move || {
         let result = (|| -> Result<String> {
             let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
-            crate::chat_setup::initialize(&group)
+            let mut phase = crate::chat_setup::PreparePhase::Discover;
+            let mut notes = String::new();
+            let mut init_message = String::new();
+            let mut listed = 0usize;
+            loop {
+                match phase {
+                    crate::chat_setup::PreparePhase::Done => break,
+                    crate::chat_setup::PreparePhase::Discover => {
+                        let mut settings = Settings::load(&paths)?;
+                        let index = chat_account_index(&settings, &provider, &account_id)?;
+                        let executable = std::env::current_exe()?;
+                        settings.chat_accounts[index].apply_defaults(&paths, &executable);
+                        settings.sync_accounts_to_groups();
+                        settings.save(&paths)?;
+                        let group = settings.chat_accounts[index].to_group();
+                        let hints = crate::chat_setup::machine_hints(&install_dir, depth, max_dirs);
+                        let report = crate::chat_setup::fill_missing_setup(&group, &hints)?;
+                        notes = report.notes.join("、");
+                        phase = match crate::chat_setup::advance_prepare(
+                            phase,
+                            crate::chat_setup::PrepareEvent::Discovered {
+                                blocked: report.blocked(),
+                            },
+                        )? {
+                            crate::chat_setup::PrepareStep::Halt => bail!("{}", report.summary()),
+                            crate::chat_setup::PrepareStep::Run(next) => next,
+                        };
+                    }
+                    crate::chat_setup::PreparePhase::Verify => {
+                        let mut settings = Settings::load(&paths)?;
+                        let index = chat_account_index(&settings, &provider, &account_id)?;
+                        let digest =
+                            crate::chat_setup::verify(&settings.chat_accounts[index].to_group())
+                                .map_err(|error| prepared_error(&notes, error))?;
+                        settings.chat_accounts[index].sha256 = digest;
+                        settings.sync_accounts_to_groups();
+                        settings.save(&paths)?;
+                        phase = next_prepare(phase, crate::chat_setup::PrepareEvent::Verified)?;
+                    }
+                    crate::chat_setup::PreparePhase::Initialize => {
+                        let settings = Settings::load(&paths)?;
+                        let index = chat_account_index(&settings, &provider, &account_id)?;
+                        init_message = crate::chat_setup::initialize(
+                            &settings.chat_accounts[index].to_group(),
+                        )
+                        .map_err(|error| prepared_error(&notes, error))?;
+                        phase = next_prepare(phase, crate::chat_setup::PrepareEvent::Initialized)?;
+                    }
+                    crate::chat_setup::PreparePhase::ListGroups => {
+                        let mut settings = Settings::load(&paths)?;
+                        let index = chat_account_index(&settings, &provider, &account_id)?;
+                        let current = settings.chat_accounts[index].clone();
+                        let groups = crate::connectors::list_groups(&current, limit, max_bytes)
+                            .map_err(|error| {
+                                anyhow::anyhow!("{init_message}；获取群列表失败：{error}")
+                            })?;
+                        listed = groups.len();
+                        crate::connectors::merge_listed_groups(
+                            &mut settings.groups,
+                            &current,
+                            &groups,
+                        );
+                        settings.save(&paths)?;
+                        phase = next_prepare(phase, crate::chat_setup::PrepareEvent::Listed)?;
+                    }
+                }
+            }
+            let found = if notes.is_empty() {
+                String::new()
+            } else {
+                format!("{notes}。")
+            };
+            Ok(format!(
+                "{found}{init_message} 已获取 {listed} 个群，默认不监视"
+            ))
         })();
         let (state, message) = match &result {
             Ok(message) => ("Ok", message.clone()),
@@ -3266,11 +3345,34 @@ unsafe fn initialize_selected() -> Result<()> {
             Some(HWND(hwnd as *mut _)),
             SOURCE_DONE,
             WPARAM(usize::from(result.is_err())),
-            LPARAM(INITIALIZE_CLI as isize),
+            LPARAM(PREPARE_ACCOUNT as isize),
         );
     });
     invalidate(app().settings_window);
     Ok(())
+}
+fn chat_account_index(settings: &Settings, provider: &str, account: &str) -> Result<usize> {
+    settings
+        .chat_accounts
+        .iter()
+        .position(|item| item.provider == provider && item.account == account)
+        .context("账户已变更")
+}
+fn next_prepare(
+    phase: crate::chat_setup::PreparePhase,
+    event: crate::chat_setup::PrepareEvent,
+) -> Result<crate::chat_setup::PreparePhase> {
+    match crate::chat_setup::advance_prepare(phase, event)? {
+        crate::chat_setup::PrepareStep::Run(next) => Ok(next),
+        crate::chat_setup::PrepareStep::Halt => bail!("准备步骤不匹配"),
+    }
+}
+fn prepared_error(notes: &str, error: anyhow::Error) -> anyhow::Error {
+    if notes.is_empty() {
+        error
+    } else {
+        anyhow::anyhow!("{notes}。{error}")
+    }
 }
 unsafe fn list_selected_groups() -> Result<()> {
     if app().busy {
@@ -3283,7 +3385,7 @@ unsafe fn list_selected_groups() -> Result<()> {
     )?
     .clone();
     if account.sha256.is_empty() {
-        bail!("请先验证 CLI");
+        bail!("请先点「准备账户」");
     }
     app().busy = true;
     app().message = format!("正在获取 {} 的群列表…", account.account);

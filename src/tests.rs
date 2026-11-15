@@ -1026,6 +1026,258 @@ fn qq_blank_path_binds_only_the_named_account_database() {
     let _ = std::fs::remove_dir_all(&root);
 }
 #[test]
+fn prepare_finds_one_connector_path_and_stops_for_several() {
+    use crate::chat_setup::{
+        advance_prepare, fill_missing_setup, DiscoverHints, PrepareEvent, PreparePhase, PrepareStep,
+    };
+    assert!(advance_prepare(PreparePhase::Discover, PrepareEvent::Verified).is_err());
+    assert!(advance_prepare(PreparePhase::Verify, PrepareEvent::Listed).is_err());
+    assert!(advance_prepare(PreparePhase::Done, PrepareEvent::Listed).is_err());
+    assert_eq!(
+        advance_prepare(
+            PreparePhase::Discover,
+            PrepareEvent::Discovered { blocked: true }
+        )
+        .unwrap(),
+        PrepareStep::Halt
+    );
+    let mut phase = PreparePhase::Discover;
+    for event in [
+        PrepareEvent::Discovered { blocked: false },
+        PrepareEvent::Verified,
+        PrepareEvent::Initialized,
+        PrepareEvent::Listed,
+    ] {
+        phase = match advance_prepare(phase, event).unwrap() {
+            PrepareStep::Run(next) => next,
+            PrepareStep::Halt => panic!("blocked prepare continued"),
+        };
+    }
+    assert_eq!(phase, PreparePhase::Done);
+    let mut settings = Settings::defaults();
+    assert_eq!(settings.tool_search_depth, 4);
+    assert_eq!(settings.tool_search_dirs, 4000);
+    settings.tool_search_depth = 0;
+    assert!(settings.validate().is_err());
+    settings.tool_search_depth = 4;
+    settings.tool_search_dirs = 50;
+    assert!(settings.validate().is_err());
+
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("setup-discovery-fixture");
+    let _ = std::fs::remove_dir_all(&root);
+    let secret = b"calendar-secret-token";
+    let write = |path: &std::path::Path, bytes: &[u8]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let group = |profile: &str, provider: &str, account: &str| Group {
+        provider: provider.into(),
+        account: account.into(),
+        conversation_id: if provider == "qq" {
+            "0".into()
+        } else {
+            "account@chatroom".into()
+        },
+        name: account.into(),
+        executable: root.join("cli.exe"),
+        profile: root.join(profile),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: false,
+    };
+    let mine = {
+        let path = root
+            .join("one")
+            .join("Tencent Files")
+            .join("2144267145")
+            .join("nt_qq")
+            .join("nt_db")
+            .join("nt_msg.db");
+        write(&path, b"not-a-database-secret");
+        path
+    };
+    let qq_root = root.join("one").join("Tencent Files");
+    let hints = |tools: &std::path::Path, depth: usize, max_dirs: usize| DiscoverHints {
+        qq_roots: vec![qq_root.clone()],
+        tool_roots: vec![tools.to_path_buf()],
+        depth,
+        max_dirs,
+        ..DiscoverHints::default()
+    };
+    let tools = root.join("tools");
+    let sqlcipher = tools.join("voile").join("sqlcipher.exe");
+    let key_script = tools.join("qq-win-db-key").join("windows_ntqq_get_key.ps1");
+    write(&sqlcipher, secret);
+    write(&key_script, b"echo fixture");
+    write(
+        &tools.join("node_modules").join("sqlcipher.exe"),
+        b"decoy-secret",
+    );
+    write(&tools.join("sqlcipher.exe.txt"), b"not-the-tool");
+    std::fs::create_dir_all(tools.join("sqlcipher.exe")).unwrap();
+    let qq = group("qq-unique", "qq", "2144267145");
+    let unique = fill_missing_setup(&qq, &hints(&tools, 4, 100)).unwrap();
+    assert!(!unique.blocked());
+    assert!(unique.summary().contains("已找到sqlcipher.exe"));
+    assert!(unique.summary().contains("已找到密钥脚本"));
+    assert!(!unique.summary().contains("calendar-secret-token"));
+    assert!(!unique.summary().contains("decoy-secret"));
+    let loaded = crate::chat_setup::load(&qq).unwrap();
+    assert_eq!(loaded.sqlcipher, sqlcipher.to_string_lossy());
+    assert_eq!(loaded.key_script, key_script.to_string_lossy());
+    assert!(!std::fs::read_to_string(qq.profile.join("config.toml"))
+        .unwrap()
+        .contains("calendar-secret-token"));
+
+    let ambiguous = group("qq-ambiguous", "qq", "2144267145");
+    let second = tools.join("other").join("SQLCIPHER.EXE");
+    write(&second, b"other-copy");
+    let several = fill_missing_setup(&ambiguous, &hints(&tools, 4, 100)).unwrap();
+    assert!(several.blocked());
+    assert!(several.summary().contains("多个sqlcipher.exe"));
+    assert!(!several.summary().contains("other-copy"));
+    let partial = crate::chat_setup::load(&ambiguous).unwrap();
+    assert!(partial.sqlcipher.is_empty());
+    assert_eq!(partial.key_script, key_script.to_string_lossy());
+
+    let kept = group("qq-kept", "qq", "2144267145");
+    crate::chat_setup::save(
+        &kept,
+        &crate::chat_setup::Setup {
+            database: String::new(),
+            sqlcipher: sqlcipher.to_string_lossy().into_owned(),
+            key_script: String::new(),
+        },
+    )
+    .unwrap();
+    let kept_report = fill_missing_setup(&kept, &hints(&tools, 4, 100)).unwrap();
+    assert!(kept_report.summary().contains("已找到密钥脚本"));
+    assert!(!kept_report.summary().contains("已找到sqlcipher.exe"));
+    assert_eq!(
+        crate::chat_setup::load(&kept).unwrap().sqlcipher,
+        sqlcipher.to_string_lossy()
+    );
+
+    let replaced = group("qq-replaced", "qq", "2144267145");
+    crate::chat_setup::save(
+        &replaced,
+        &crate::chat_setup::Setup {
+            database: String::new(),
+            sqlcipher: tools.join("missing.exe").to_string_lossy().into_owned(),
+            key_script: key_script.to_string_lossy().into_owned(),
+        },
+    )
+    .unwrap();
+    let only = tools.join("only-sql");
+    let only_sql = only.join("sqlcipher.exe");
+    write(&only_sql, b"replacement");
+    let replaced_report = fill_missing_setup(&replaced, &hints(&only, 2, 100)).unwrap();
+    assert!(!replaced_report.blocked());
+    assert_eq!(
+        crate::chat_setup::load(&replaced).unwrap().sqlcipher,
+        only_sql.to_string_lossy()
+    );
+
+    let shallow = group("qq-depth", "qq", "2144267145");
+    let nested = root.join("nested").join("inner").join("sqlcipher.exe");
+    write(&nested, b"deep");
+    write(
+        &root.join("nested").join("windows_ntqq_get_key.ps1"),
+        b"script",
+    );
+    let missed = fill_missing_setup(&shallow, &hints(&root.join("nested"), 0, 100)).unwrap();
+    assert!(missed.blocked());
+    assert!(missed.summary().contains("未找到sqlcipher.exe"));
+    let seen = fill_missing_setup(&shallow, &hints(&root.join("nested"), 2, 100)).unwrap();
+    assert!(!seen.blocked(), "{}", seen.summary());
+    let capped = group("qq-cap", "qq", "2144267145");
+    let cap = fill_missing_setup(&capped, &hints(&root.join("nested"), 2, 1)).unwrap();
+    assert!(cap.blocked());
+    assert!(cap.summary().contains("目录上限"));
+
+    write(&only.join("windows_ntqq_get_key.ps1"), b"echo fixture");
+    let bound = group("qq-db", "qq", "2144267145");
+    let mut db_hints = hints(&only, 2, 100);
+    let bound_report = fill_missing_setup(&bound, &db_hints).unwrap();
+    assert!(!bound_report.blocked(), "{}", bound_report.summary());
+    assert_eq!(
+        crate::chat_setup::load(&bound).unwrap().database,
+        mine.to_string_lossy()
+    );
+    assert!(!bound_report.summary().contains("not-a-database-secret"));
+    let other = {
+        let path = root
+            .join("two")
+            .join("Tencent Files")
+            .join("2144267145")
+            .join("nt_qq")
+            .join("nt_db")
+            .join("nt_msg.db");
+        write(&path, b"not-a-database-secret");
+        path
+    };
+    let both = group("qq-two-db", "qq", "2144267145");
+    db_hints
+        .qq_roots
+        .push(root.join("two").join("Tencent Files"));
+    let two = fill_missing_setup(&both, &db_hints).unwrap();
+    assert!(two.summary().contains("多个nt_msg.db"));
+    assert!(crate::chat_setup::load(&both).unwrap().database.is_empty());
+    let preset = group("qq-preset-db", "qq", "2144267145");
+    crate::chat_setup::save(
+        &preset,
+        &crate::chat_setup::Setup {
+            database: mine.to_string_lossy().into_owned(),
+            sqlcipher: only_sql.to_string_lossy().into_owned(),
+            key_script: key_script.to_string_lossy().into_owned(),
+        },
+    )
+    .unwrap();
+    let preset_report = fill_missing_setup(&preset, &db_hints).unwrap();
+    assert!(!preset_report.blocked(), "{}", preset_report.summary());
+    assert_eq!(
+        crate::chat_setup::load(&preset).unwrap().database,
+        mine.to_string_lossy()
+    );
+    assert_ne!(mine, other);
+
+    let storage = root.join("xwechat_files").join("wxid_a").join("db_storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::create_dir_all(root.join("xwechat_files").join("wxid_b").join("db_storage")).unwrap();
+    let wechat = group("wx-one", "wechat", "wxid_a");
+    let mut wechat_hints = DiscoverHints {
+        wechat_roots: vec![root.join("xwechat_files")],
+        max_dirs: 100,
+        depth: 4,
+        ..DiscoverHints::default()
+    };
+    let wechat_report = fill_missing_setup(&wechat, &wechat_hints).unwrap();
+    assert!(!wechat_report.blocked(), "{}", wechat_report.summary());
+    assert_eq!(
+        crate::chat_setup::load(&wechat).unwrap().database,
+        storage.to_string_lossy()
+    );
+    let missing_wechat = group("wx-missing", "wechat", "wxid_missing");
+    let missing_report = fill_missing_setup(&missing_wechat, &wechat_hints).unwrap();
+    assert!(!missing_report.blocked());
+    assert!(missing_report.summary().contains("未找到db_storage"));
+    let second_storage = root.join("other-wechat").join("wxid_a").join("db_storage");
+    std::fs::create_dir_all(&second_storage).unwrap();
+    wechat_hints.wechat_roots.push(root.join("other-wechat"));
+    let many_wechat = group("wx-many", "wechat", "wxid_a");
+    let many_report = fill_missing_setup(&many_wechat, &wechat_hints).unwrap();
+    assert!(many_report.blocked());
+    assert!(many_report.summary().contains("多个db_storage"));
+    assert!(crate::chat_setup::load(&many_wechat)
+        .unwrap()
+        .database
+        .is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+#[test]
 fn completion_orders_open_items_before_finished_ones_by_deadline() {
     let mut open_late = event("", "");
     open_late.id = "late".into();
