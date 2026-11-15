@@ -89,6 +89,53 @@ class ConnectorSetupTests(unittest.TestCase):
         self.assertTrue(clean.is_file())
         self.assertEqual(clean.read_bytes(), payload[1024:])
 
+    def test_qq_lists_group_names_and_reads_group_messages(self):
+        account = "123456789"
+        database = self.root / account / "nt_qq" / "nt_db" / "nt_msg.db"
+        database.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute(
+                'CREATE TABLE dataline_msg_table ("40001" INTEGER, "40020" TEXT, "40027" INTEGER, "40033" INTEGER, "40050" INTEGER, "40013" INTEGER, "40800" BLOB, "40093" TEXT)'
+            )
+            connection.execute(
+                'INSERT INTO dataline_msg_table VALUES (99, "u_not_a_group", 1, 1, 1700000000, 0, X\'6869\', "dataline")'
+            )
+            connection.execute(
+                'CREATE TABLE group_msg_table ("40001" INTEGER, "40020" TEXT, "40027" INTEGER, "40033" INTEGER, "40050" INTEGER, "40013" INTEGER, "40800" BLOB, "40093" TEXT)'
+            )
+            connection.execute(
+                "INSERT INTO group_msg_table VALUES (42, 'u_sender', 10001, 20001, 1700000001, 1, X'6869', 'nick')"
+            )
+            connection.execute(
+                "INSERT INTO group_msg_table VALUES (43, 'u_sender', 10003, 20001, 1700000002, 0, X'6869', 'nick')"
+            )
+            connection.commit()
+        info = database.parent / "group_info.db"
+        with closing(sqlite3.connect(info)) as connection:
+            connection.execute('CREATE TABLE group_list ("60001" INTEGER, "60007" TEXT)')
+            connection.execute('CREATE TABLE group_detail_info_ver1 ("60001" INTEGER, "60007" TEXT)')
+            connection.execute("INSERT INTO group_detail_info_ver1 VALUES (10001, '旧名')")
+            connection.execute("INSERT INTO group_detail_info_ver1 VALUES (10002, '只有名单')")
+            connection.execute("INSERT INTO group_list VALUES (10001, '课程群')")
+            connection.execute("INSERT INTO group_list VALUES (10002, '只有名单')")
+            connection.commit()
+        (self.profile / "config.toml").write_text(
+            "db_path = " + json.dumps(str(database)) + "\n" + 'db_uin = "' + account + '"\n',
+            encoding="utf8",
+        )
+        listed = self.invoke("qq", ["contacts", "--kind", "group", "--limit", "50", "--json"])
+        self.assertEqual(listed.returncode, 0, listed.stderr.decode("utf8", "replace"))
+        contacts = json.loads(listed.stdout)
+        by_id = {item["id"]: item["name"] for item in contacts if item["kind"] == "group"}
+        self.assertEqual(by_id, {"group:10001": "课程群", "group:10002": "只有名单", "group:10003": "10003"})
+        self.assertNotIn("group:u_not_a_group", by_id)
+        history = self.invoke("qq", ["history", "group:10001", "--limit", "20", "--json"])
+        self.assertEqual(history.returncode, 0, history.stderr.decode("utf8", "replace"))
+        compact = "".join(history.stdout.decode("utf8", "replace").split())
+        self.assertIn('"id":42', compact)
+        self.assertNotIn('"id":99', compact)
+        self.assertNotIn('"id":43', compact)
+
     def test_wechat_rejects_wrong_account_before_any_process_scan(self):
         other = self.root / "wxid_other_fixture" / "db_storage"
         other.mkdir(parents=True)

@@ -398,6 +398,17 @@ fn unique_wechat_name(
     matches.next().is_none().then_some(index)
 }
 pub fn merge_listed_groups(groups: &mut Vec<Group>, account: &ChatAccount, listed: &[ListedGroup]) {
+    // An empty result is a failed read, not proof the account has no groups.
+    if !listed.is_empty() {
+        groups.retain(|group| {
+            group.provider != account.provider
+                || group.account != account.account
+                || group.enabled
+                || listed
+                    .iter()
+                    .any(|item| item.conversation_id == group.conversation_id)
+        });
+    }
     for item in listed {
         if let Some(existing) = groups.iter_mut().find(|group| {
             group.provider == account.provider

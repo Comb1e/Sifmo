@@ -1897,6 +1897,32 @@ fn group_lists_keep_exact_ids_and_existing_monitor_choices() {
     assert_eq!(ambiguous[1].conversation_id, "课程群");
     assert_eq!(ambiguous.len(), 3);
     assert!(!ambiguous[2].enabled);
+    let qq_account = ChatAccount {
+        provider: "qq".into(),
+        account: "12345".into(),
+        executable: "qq.exe".into(),
+        profile: "profile".into(),
+        sha256: "abc".into(),
+        attachment_roots: vec![],
+    };
+    let mut stale = vec![qq_group("u_old"), qq_group("10001")];
+    stale[0].enabled = false;
+    stale[1].enabled = true;
+    stale[1].name = "旧数字群".into();
+    merge_listed_groups(&mut stale, &qq_account, &[]);
+    assert_eq!(stale.len(), 2);
+    merge_listed_groups(
+        &mut stale,
+        &qq_account,
+        &[ListedGroup {
+            conversation_id: "10001".into(),
+            name: "课程群".into(),
+        }],
+    );
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].enabled);
+    assert_eq!(stale[0].conversation_id, "10001");
+    assert_eq!(stale[0].name, "课程群");
 }
 #[test]
 fn qq_group_ids_accept_connector_tokens_and_reject_wildcards() {

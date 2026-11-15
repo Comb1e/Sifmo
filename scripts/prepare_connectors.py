@@ -202,6 +202,87 @@ pub fn cmd_groups(limit: usize, json: bool) -> Result<()> {
         # Protect the local decryption-key file at rest; decrypt only in the bounded helper.
         cargo = dest / "Cargo.toml"
         replace(cargo, '    "Win32_UI_Shell",', '    "Win32_UI_Shell",\n    "Win32_Security_Cryptography",')
+        cipher_src = ROOT / "scripts" / "wechat_windows_cipher.rs"
+        (dest / "src" / "scanner" / "windows_cipher.rs").write_text(
+            cipher_src.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        replace(
+            dest / "src" / "scanner" / "mod.rs",
+            '#[cfg(target_os = "windows")]\nmod windows;\n',
+            '#[cfg(target_os = "windows")]\nmod windows;\n#[cfg(target_os = "windows")]\nmod windows_cipher;\n',
+        )
+        windows = dest / "src" / "scanner" / "windows.rs"
+        replace(windows, "use anyhow::{Context, Result};", "use anyhow::{bail, Result};")
+        replace(
+            windows,
+            '''pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
+    let pid = find_wechat_pid().context("找不到 Weixin.exe 进程，请确认微信正在运行")?;
+    eprintln!("WeChat PID: {}", pid);
+
+    // SAFETY: OpenProcess 请求读取权限
+    let process = unsafe {
+        OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
+            .context("OpenProcess 失败，请以管理员权限运行")?
+    };
+
+    let db_salts = collect_db_salts(db_dir);
+    eprintln!("找到 {} 个加密数据库", db_salts.len());
+
+    eprintln!("扫描进程内存...");
+    let raw_keys = scan_memory(process)?;
+    eprintln!("找到 {} 个候选密钥", raw_keys.len());
+
+    // SAFETY: 关闭进程句柄
+    unsafe {
+        let _ = CloseHandle(process);
+    }''',
+            '''pub fn scan_keys(db_dir: &Path) -> Result<Vec<KeyEntry>> {
+    match super::windows_cipher::scan_config_cipher(db_dir) {
+        Ok(entries) if !entries.is_empty() => return Ok(entries),
+        Ok(_) => eprintln!("Config.Cipher 未匹配到密钥，继续旧格式扫描"),
+        Err(err) => {
+            let message = err.to_string();
+            if message.contains("管理员") || message.contains("找不到 Weixin.exe") {
+                return Err(err);
+            }
+            eprintln!("Config.Cipher 扫描未完成");
+        }
+    }
+    let mut pids = super::windows_cipher::weixin_pids();
+    if pids.is_empty() {
+        if let Some(pid) = find_wechat_pid() {
+            pids.push(pid);
+        }
+    }
+    if pids.is_empty() {
+        bail!("找不到 Weixin.exe 进程，请确认微信正在运行");
+    }
+    let db_salts = collect_db_salts(db_dir);
+    eprintln!("找到 {} 个加密数据库", db_salts.len());
+    let mut opened = false;
+    let mut raw_keys = Vec::new();
+    for pid in pids {
+        let process = match unsafe {
+            OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
+        } {
+            Ok(process) => process,
+            Err(_) => continue,
+        };
+        opened = true;
+        eprintln!("WeChat PID: {}", pid);
+        raw_keys = scan_memory(process)?;
+        unsafe {
+            let _ = CloseHandle(process);
+        }
+        if !raw_keys.is_empty() {
+            break;
+        }
+    }
+    if !opened {
+        bail!("OpenProcess 失败，请以管理员权限运行");
+    }
+    eprintln!("找到 {} 个候选密钥", raw_keys.len());''',
+        )
         replace(init, "std::fs::write(&keys_file_path, serde_json::to_string_pretty(&keys_json)?)", "config::calendar_write_keys(&keys_file_path, &serde_json::to_string_pretty(&keys_json)?)")
         daemon = dest / "src" / "daemon" / "mod.rs"
         replace(daemon, "tokio::fs::read_to_string(&cfg.keys_file)\n        .await", "config::calendar_read_keys(&cfg.keys_file)")
@@ -247,6 +328,10 @@ pub fn calendar_read_keys(path: &Path) -> Result<String> {
             file = dest / relative
             text = file.read_text(encoding="utf-8")
             text = text.replace('"wx-cli-daemon".to_ns_name::<GenericNamespaced>()?', 'crate::config::calendar_pipe_name().to_ns_name::<GenericNamespaced>()?')
+            text = text.replace(
+                'let name = "wx-cli-daemon"\n        .to_ns_name::<GenericNamespaced>()',
+                'let name = crate::config::calendar_pipe_name()\n        .to_ns_name::<GenericNamespaced>()',
+            )
             file.write_text(text, encoding="utf-8")
         with config.open("a", encoding="utf-8") as file:
             file.write('''\n#[cfg(windows)]
@@ -282,7 +367,230 @@ pub fn calendar_pipe_name() -> String {
         text = db.read_text(encoding="utf-8").replace("ORDER BY {TIMESTAMP} DESC", "ORDER BY {TIMESTAMP} DESC, {MSG_ID} DESC")
         # QQ's column constants differ across versions. Pin the verified id constant.
         db.write_text(text, encoding="utf-8")
+        replace(db, "use std::path::{Path, PathBuf};", "use std::collections::{HashMap, HashSet};\nuse std::path::{Path, PathBuf};")
+        replace(
+            db,
+            '''pub fn decrypted_binding_path(decrypted: &Path) -> PathBuf {
+    decrypted.with_file_name("nt_msg_decrypted.binding.json")
+}''',
+            '''pub fn decrypted_binding_path(decrypted: &Path) -> PathBuf {
+    let name = decrypted
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("nt_msg_decrypted.db");
+    let binding = name
+        .strip_suffix(".db")
+        .map(|stem| format!("{stem}.binding.json"))
+        .unwrap_or_else(|| format!("{name}.binding.json"));
+    decrypted.with_file_name(binding)
+}''',
+        )
+        replace(
+            db,
+            '''pub fn list_contacts(query: Option<&str>, limit: usize, kind: &str) -> Result<Vec<Contact>> {''',
+            r'''fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
+    let mut rows = stmt.query([name])?;
+    Ok(rows.next()?.is_some())
+}
+
+fn plaintext_sqlite(path: &Path) -> bool {
+    Connection::open(path)
+        .and_then(|conn| conn.query_row("PRAGMA schema_version", [], |_| Ok(())))
+        .is_ok()
+}
+
+/// Group names live in group_info.db, which uses the same NT key as nt_msg.db.
+fn group_display_names() -> HashMap<String, String> {
+    let Some(path) = open_group_info() else {
+        return HashMap::new();
+    };
+    let Ok(conn) = Connection::open(path) else {
+        return HashMap::new();
+    };
+    let mut names = HashMap::new();
+    for table in ["group_detail_info_ver1", "group_list"] {
+        let Ok(mut stmt) = conn.prepare(&format!(
+            r#"SELECT "60001", "60007" FROM "{table}" WHERE "60001" IS NOT NULL"#
+        )) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            continue;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            let id = match row.get_ref(0) {
+                Ok(rusqlite::types::ValueRef::Integer(value)) if value > 0 => value.to_string(),
+                Ok(rusqlite::types::ValueRef::Text(bytes)) => {
+                    let text = String::from_utf8_lossy(bytes).trim().to_string();
+                    if text.is_empty() || text == "0" || !text.chars().all(|c| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    text
+                }
+                _ => continue,
+            };
+            let Some(name) = row.get::<_, Option<String>>(1).ok().flatten() else {
+                continue;
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            names.insert(id, name);
+        }
+    }
+    names
+}
+
+fn open_group_info() -> Option<PathBuf> {
+    let raw = crate::config::get_config().ok()?.db_path?;
+    let source = raw.parent()?.join("group_info.db");
+    if !source.is_file() {
+        return None;
+    }
+    if plaintext_sqlite(&source) {
+        return Some(source);
+    }
+    let output = if let Ok(root) = std::env::var("CALENDAR_CONNECTOR_HOME") {
+        PathBuf::from(root).join("decrypted").join("group_info_decrypted.db")
+    } else {
+        source.with_file_name("group_info_decrypted.db")
+    };
+    if output.is_file() && decrypted_copy_is_current(&source, &output) && plaintext_sqlite(&output) {
+        return Some(output);
+    }
+    let key = crate::config::get_key().ok().flatten()?;
+    crate::decrypt::decrypt_with_sqlcipher(&source, &output, &key).ok()?;
+    plaintext_sqlite(&output).then_some(output)
+}
+
+fn list_named_groups(conn: &Connection, query: Option<&str>, contacts: &mut Vec<Contact>) -> Result<()> {
+    let names = group_display_names();
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for id in names.keys() {
+        if seen.insert(id.clone()) {
+            ids.push(id.clone());
+        }
+    }
+    if table_exists(conn, "group_msg_table")? {
+        let mut stmt = conn.prepare(
+            r#"SELECT DISTINCT CAST("40027" AS TEXT) FROM group_msg_table WHERE "40027" IS NOT NULL AND "40027" != 0"#,
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(id) = row.get::<_, Option<String>>(0)? else {
+                continue;
+            };
+            let id = id.trim().to_string();
+            if id.is_empty() || id == "0" || !id.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+    }
+    let needle = query.unwrap_or("").trim().to_lowercase();
+    ids.sort_by(|left, right| {
+        names
+            .get(left)
+            .map(String::as_str)
+            .unwrap_or(left)
+            .cmp(names.get(right).map(String::as_str).unwrap_or(right))
+    });
+    for id in ids {
+        let name = names
+            .get(&id)
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| id.clone());
+        if !needle.is_empty()
+            && !id.to_lowercase().contains(&needle)
+            && !name.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        contacts.push(Contact {
+            id: format!("group:{id}"),
+            name,
+            kind: "group".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub fn list_contacts(query: Option<&str>, limit: usize, kind: &str) -> Result<Vec<Contact>> {''',
+        )
+        replace(
+            db,
+            '''    if kind == "all" || kind == "group" {
+        if let Some(q) = query {
+            let pattern = format!("%{}%", q);
+            let sql = format!(
+                "SELECT DISTINCT {GROUP_NAME}
+                 FROM dataline_msg_table
+                 WHERE {GROUP_NAME} LIKE ?
+                 LIMIT ?"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params![pattern, limit as i64])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "未知群聊".to_string());
+                contacts.push(Contact {
+                    id: format!("group:{}", name),
+                    name,
+                    kind: "group".to_string(),
+                });
+            }
+        } else {
+            let sql = format!("SELECT DISTINCT {GROUP_NAME} FROM dataline_msg_table LIMIT ?");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query([limit as i64])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "未知群聊".to_string());
+                contacts.push(Contact {
+                    id: format!("group:{}", name),
+                    name,
+                    kind: "group".to_string(),
+                });
+            }
+        }
+    }''',
+            '''    if kind == "all" || kind == "group" {
+        list_named_groups(&conn, query, &mut contacts)?;
+    }''',
+        )
+        replace(
+            db,
+            '''            "SELECT {MSG_ID},{GROUP_SENDER_ID},{C2C_SENDER_NAME},{CONTENT},{TIMESTAMP},{IS_SENDER_ME}
+             FROM dataline_msg_table
+             WHERE {GROUP_NAME} = ? {} AND {CONTENT} IS NOT NULL
+             ORDER BY {TIMESTAMP} DESC, {MSG_ID} DESC
+             LIMIT ? OFFSET ?",''',
+            '''            "SELECT {MSG_ID},[40033],[40093],{CONTENT},{TIMESTAMP},[40013]
+             FROM group_msg_table
+             WHERE [40027] = ? {} AND {CONTENT} IS NOT NULL
+             ORDER BY {TIMESTAMP} DESC, {MSG_ID} DESC
+             LIMIT ? OFFSET ?",''',
+        )
         decrypt = dest / "src" / "decrypt.rs"
+        replace(
+            decrypt,
+            '    let clean_path = output.with_file_name("nt_msg_clean.db");',
+            '''    let clean_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix("_decrypted.db"))
+        .map(|stem| format!("{stem}_clean.db"))
+        .unwrap_or_else(|| "nt_msg_clean.db".to_string());
+    let clean_path = output.with_file_name(clean_name);''',
+        )
         replace(
             decrypt,
             '''/// 剥离 SQLCipher 1024-byte 头
