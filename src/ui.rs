@@ -322,6 +322,24 @@ unsafe fn chip(dc: HDC, label: &str, r: RECT, s: f32, theme: &Theme) {
         s,
     );
 }
+unsafe fn deadline_bar(dc: HDC, event: &Event, r: RECT, s: f32, theme: &Theme) {
+    let known = event.deadline.is_some();
+    rounded(dc, r, color(if known { "#FBF4EA" } else { "#F3F5F8" }), s);
+    text(
+        dc,
+        &format!("截止  {}", event.deadline_label(chrono_tz::Asia::Shanghai)),
+        RECT {
+            left: r.left + (14.0 * s) as i32,
+            top: r.top + (8.0 * s) as i32,
+            right: r.right - (8.0 * s) as i32,
+            bottom: r.bottom,
+        },
+        if known { 15 } else { 12 },
+        color(if known { &theme.amber } else { &theme.muted }),
+        true,
+        s,
+    );
+}
 fn visible_hit(r: RECT, top: i32, bottom: i32) -> Option<RECT> {
     if r.bottom <= top || r.top >= bottom {
         None
@@ -1119,7 +1137,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         client.right,
         (footer as f32 * s) as i32,
     );
-    let content_height = shown.len() as i32 * 149;
+    let content_height = shown.len() as i32 * 152;
     a.scroll = a.scroll.min((content_height - (footer - area_top)).max(0));
     y -= a.scroll;
     if upcoming.is_empty() {
@@ -1161,7 +1179,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let view_top = (area_top as f32 * s) as i32;
     let view_bottom = (footer as f32 * s) as i32;
     for event in &shown {
-        rounded(dc, rect(16, y, width - 32, 137, s), color(&t.card), s);
+        rounded(dc, rect(16, y, width - 32, 140, s), color(&t.card), s);
         let action_label = if event.status == "completed" {
             "恢复"
         } else {
@@ -1172,43 +1190,25 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         text(
             dc,
             &event.title,
-            rect(29, y + 12, width - 150, 43, s),
+            rect(29, y + 10, width - 150, 38, s),
             14,
             color(&t.text),
             true,
             s,
         );
-        text(
-            dc,
-            &format!("开始  {}", event.endpoint(true, chrono_tz::Asia::Shanghai)),
-            rect(29, y + 60, width - 58, 20, s),
-            11,
-            color(&t.muted),
-            false,
-            s,
-        );
-        text(
-            dc,
-            &format!("结束  {}", event.endpoint(false, chrono_tz::Asia::Shanghai)),
-            rect(29, y + 82, width - 58, 20, s),
-            11,
-            color(&t.blue),
-            false,
-            s,
-        );
-        text(
-            dc,
-            &format!(
-                "截止时间  {}",
-                event.deadline_label(chrono_tz::Asia::Shanghai)
-            ),
-            rect(29, y + 106, width - 58, 24, s),
-            11,
-            color(&t.lavender),
-            true,
-            s,
-        );
-        let r = rect(16, y, width - 32, 137, s);
+        deadline_bar(dc, event, rect(28, y + 52, width - 56, 36, s), s, &t);
+        if let Some(note) = event.placement_note(None, chrono_tz::Asia::Shanghai) {
+            text(
+                dc,
+                &note,
+                rect(29, y + 94, width - 58, 34, s),
+                11,
+                color(&t.muted),
+                false,
+                s,
+            );
+        }
+        let r = rect(16, y, width - 32, 140, s);
         if let Some(hit) = visible_hit(r, view_top, view_bottom) {
             hits.push(Hit {
                 rect: hit,
@@ -1221,7 +1221,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
                 action: Action::Complete(event.id.clone()),
             });
         }
-        y += 149;
+        y += 152;
     }
     SelectClipRgn(dc, None);
     fill(dc, rect(0, footer, width, 43, s), color(&t.background));
@@ -1330,7 +1330,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         text(
             dc,
             &day.day().to_string(),
-            rect(x + 10, y + 9, cell - 18, 28, s),
+            rect(x + 10, y + 6, cell - 18, 22, s),
             16,
             color(if day.month() != a.month.month() {
                 &t.muted
@@ -1340,21 +1340,41 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             day == today(),
             s,
         );
-        let count = a
-            .events
-            .iter()
-            .filter(|e| {
-                a.settings.event_visible(e)
-                    && e.status != "dismissed"
-                    && e.status != "cancelled"
-                    && e.overlaps(day, day + Duration::days(1), chrono_tz::Asia::Shanghai)
-            })
-            .count();
+        let mut count = 0;
+        let mut role = CalendarMark::default();
+        for event in &a.events {
+            if !(a.settings.event_visible(event)
+                && event.status != "dismissed"
+                && event.status != "cancelled")
+            {
+                continue;
+            }
+            let mark = event.marks_on(day, chrono_tz::Asia::Shanghai);
+            if !mark.visible() {
+                continue;
+            }
+            count += 1;
+            role.start |= mark.start;
+            role.end |= mark.end;
+        }
+        let mut line_y = y + 28;
+        if let Some(label) = role.span_label() {
+            text(
+                dc,
+                label,
+                rect(x + 10, line_y, cell - 18, 18, s),
+                10,
+                color(&t.amber),
+                true,
+                s,
+            );
+            line_y += 16;
+        }
         if count > 0 {
             text(
                 dc,
                 &format!("{count} 项"),
-                rect(x + 10, y + 39, cell - 18, 22, s),
+                rect(x + 10, line_y, cell - 18, 18, s),
                 10,
                 color(&t.blue),
                 false,
@@ -1436,7 +1456,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     );
     a.agenda_scroll = a
         .agenda_scroll
-        .min((shown.len() as i32 * 192 - (height - 180)).max(0));
+        .min((shown.len() as i32 * 176 - (height - 180)).max(0));
     let mut y = 172 - a.agenda_scroll;
     if relevant.is_empty() {
         text(
@@ -1465,7 +1485,12 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     }
     let view_top = (166.0 * s) as i32;
     for event in shown {
-        let r = rect(x, y, w, 180, s);
+        let mark = if a.review {
+            CalendarMark::default()
+        } else {
+            event.marks_on(a.selected, chrono_tz::Asia::Shanghai)
+        };
+        let r = rect(x, y, w, 164, s);
         rounded(dc, r, color(&t.card), s);
         let toggleable = matches!(event.status.as_str(), "active" | "review" | "completed");
         let chip_rect = rect(x + w - 90, y + 12, 76, 28, s);
@@ -1509,31 +1534,25 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             true,
             s,
         );
-        text(
-            dc,
-            &format!(
-                "开始  {}\n结束  {}",
-                event.endpoint(true, chrono_tz::Asia::Shanghai),
-                event.endpoint(false, chrono_tz::Asia::Shanghai)
-            ),
-            rect(x + 14, y + 84, w - 28, 49, s),
-            12,
-            color(&t.muted),
-            false,
-            s,
-        );
-        text(
-            dc,
-            &format!(
-                "截止时间  {}",
-                event.deadline_label(chrono_tz::Asia::Shanghai)
-            ),
-            rect(x + 14, y + 141, w - 28, 28, s),
-            12,
-            color(&t.lavender),
-            true,
-            s,
-        );
+        deadline_bar(dc, &event, rect(x + 12, y + 78, w - 24, 40, s), s, &t);
+        let note = if a.review {
+            event.placement_note(None, chrono_tz::Asia::Shanghai)
+        } else {
+            mark.span_label()
+                .and_then(|role| event.placement_note(Some(role), chrono_tz::Asia::Shanghai))
+        };
+        if let Some(note) = note {
+            let marked = !a.review && mark.span_label().is_some();
+            text(
+                dc,
+                &note,
+                rect(x + 14, y + 124, w - 28, 32, s),
+                12,
+                color(if marked { &t.amber } else { &t.muted }),
+                marked,
+                s,
+            );
+        }
         if let Some(hit) = visible_hit(r, view_top, client.bottom) {
             hits.push(Hit {
                 rect: hit,
@@ -1548,7 +1567,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
                 });
             }
         }
-        y += 192;
+        y += 176;
     }
     SelectClipRgn(dc, None);
 }

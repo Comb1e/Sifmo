@@ -151,52 +151,57 @@ impl Event {
         }
         Ok(())
     }
-    pub fn overlaps(&self, from: NaiveDate, until: NaiveDate, zone: Tz) -> bool {
-        let lower = zone
-            .from_local_datetime(&from.and_hms_opt(0, 0, 0).unwrap())
-            .single()
-            .unwrap()
-            .timestamp();
-        let upper = zone
-            .from_local_datetime(&until.and_hms_opt(0, 0, 0).unwrap())
-            .single()
-            .unwrap()
-            .timestamp();
+    /// Calendar placement for one local date. A start and an end together occupy
+    /// those two dates only. A deadline occupies its own date and does not fill the span.
+    pub fn marks_on(&self, day: NaiveDate, zone: Tz) -> CalendarMark {
         let source_zone = self.timezone.parse().unwrap_or(zone);
-        let a = self
+        let start = self
             .start
             .as_ref()
-            .and_then(|m| m.timestamp(source_zone).ok());
-        let b = self
+            .and_then(|moment| calendar_day(moment, source_zone, zone));
+        let end = self
             .end
             .as_ref()
-            .and_then(|m| m.timestamp(source_zone).ok());
-        let deadline_in_range = self
+            .and_then(|moment| calendar_day(moment, source_zone, zone));
+        let deadline = self
             .deadline
             .as_ref()
-            .and_then(|m| m.timestamp(source_zone).ok())
-            .is_some_and(|t| t >= lower && t < upper);
-        deadline_in_range
-            || match (a, b) {
-                (Some(a), Some(mut b)) => {
-                    if self.end.as_ref().is_some_and(|m| m.date_only) {
-                        b += 86400;
-                    }
-                    if a == b {
-                        a >= lower && a < upper
-                    } else {
-                        a < upper && b > lower
-                    }
-                }
-                (Some(t), None) | (None, Some(t)) => t >= lower && t < upper,
-                _ => false,
-            }
+            .and_then(|moment| calendar_day(moment, source_zone, zone));
+        CalendarMark {
+            start: start == Some(day),
+            end: end == Some(day),
+            deadline: deadline == Some(day),
+        }
     }
-    pub fn endpoint(&self, start: bool, zone: Tz) -> String {
-        (if start { &self.start } else { &self.end })
-            .as_ref()
-            .map(|m| m.label(zone))
-            .unwrap_or_else(|| "未注明".into())
+    /// One annotation for the card. `role` is the day's 开始 / 结束 mark.
+    /// Without a role, a real span still reads 开始-结束 and a lone start reads 开始.
+    pub fn placement_note(&self, role: Option<&str>, zone: Tz) -> Option<String> {
+        let role = match role {
+            Some(role) => role,
+            None if self.start.is_some() && self.end.is_some() => "开始-结束",
+            None if self.start.is_some() => "开始",
+            None if self.end.is_some() && self.deadline.is_none() => "结束",
+            None => return None,
+        };
+        let start = self.start.as_ref().map(|moment| moment.label(zone));
+        let end = self.end.as_ref().map(|moment| moment.label(zone));
+        match (start, end) {
+            (Some(start), Some(end)) if start == end => Some(format!("{role}  {start}")),
+            (Some(start), Some(end)) => Some(format!("{role}  {start} — {end}")),
+            (Some(start), None) | (None, Some(start)) => Some(format!("{role}  {start}")),
+            (None, None) => None,
+        }
+    }
+    /// True when `[from, until)` contains a start date, an end date, or a deadline date.
+    pub fn overlaps(&self, from: NaiveDate, until: NaiveDate, zone: Tz) -> bool {
+        let mut day = from;
+        while day < until {
+            if self.marks_on(day, zone).visible() {
+                return true;
+            }
+            day += Duration::days(1);
+        }
+        false
     }
     pub fn sort_time(&self) -> i64 {
         let tz = self.timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
@@ -232,6 +237,34 @@ impl Event {
                 }
             })
             .unwrap_or_else(|| "未注明".into())
+    }
+}
+
+fn calendar_day(moment: &Moment, source_zone: Tz, display: Tz) -> Option<NaiveDate> {
+    display
+        .timestamp_opt(moment.timestamp(source_zone).ok()?, 0)
+        .single()
+        .map(|when| when.date_naive())
+}
+
+/// Why an event is drawn on one calendar day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CalendarMark {
+    pub start: bool,
+    pub end: bool,
+    pub deadline: bool,
+}
+impl CalendarMark {
+    pub fn visible(self) -> bool {
+        self.start || self.end || self.deadline
+    }
+    pub fn span_label(self) -> Option<&'static str> {
+        match (self.start, self.end) {
+            (true, true) => Some("开始-结束"),
+            (true, false) => Some("开始"),
+            (false, true) => Some("结束"),
+            (false, false) => None,
+        }
     }
 }
 

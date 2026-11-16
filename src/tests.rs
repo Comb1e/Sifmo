@@ -47,46 +47,124 @@ fn store() -> Store {
 
 #[test]
 fn deadline_does_not_invent_start() {
+    let zone = chrono_tz::Asia::Shanghai;
     let e = event("", "2026-12-31");
     assert!(e.start.is_none());
-    assert_eq!(e.endpoint(true, chrono_tz::Asia::Shanghai), "未注明");
-    assert!(e.overlaps(
-        date("2026-12-31"),
-        date("2027-01-01"),
-        chrono_tz::Asia::Shanghai
-    ));
-    assert!(!e.overlaps(
-        date("2027-01-01"),
-        date("2027-01-02"),
-        chrono_tz::Asia::Shanghai
-    ));
+    let mark = e.marks_on(date("2026-12-31"), zone);
+    assert!(!mark.start);
+    assert_eq!(mark.span_label(), Some("结束"));
+    assert_eq!(
+        e.placement_note(None, zone).as_deref(),
+        Some("结束  2026-12-31")
+    );
+    assert!(e.overlaps(date("2026-12-31"), date("2027-01-01"), zone));
+    assert!(!e.overlaps(date("2027-01-01"), date("2027-01-02"), zone));
 }
 #[test]
-fn ongoing_event_crosses_month_year() {
-    let e = event("2026-12-29", "2027-01-02");
-    for day in ["2026-12-31", "2027-01-01", "2027-01-02"] {
+fn span_is_only_its_endpoints_across_month_and_midnight() {
+    let zone = chrono_tz::Asia::Shanghai;
+    let span = event("2026-12-29", "2027-01-02");
+    assert_eq!(
+        span.marks_on(date("2026-12-29"), zone).span_label(),
+        Some("开始")
+    );
+    assert_eq!(
+        span.marks_on(date("2027-01-02"), zone).span_label(),
+        Some("结束")
+    );
+    assert_eq!(
+        span.placement_note(Some("开始"), zone).as_deref(),
+        Some("开始  2026-12-29 — 2027-01-02")
+    );
+    assert_eq!(
+        span.placement_note(Some("结束"), zone).as_deref(),
+        Some("结束  2026-12-29 — 2027-01-02")
+    );
+    for day in ["2026-12-30", "2026-12-31", "2027-01-01", "2027-01-03"] {
         let d = date(day);
-        assert!(e.overlaps(d, d + Duration::days(1), chrono_tz::Asia::Shanghai));
+        assert!(!span.marks_on(d, zone).visible(), "{day}");
+        assert!(!span.overlaps(d, d + Duration::days(1), zone), "{day}");
     }
-    assert!(!e.overlaps(
-        date("2027-01-03"),
-        date("2027-01-04"),
-        chrono_tz::Asia::Shanghai
-    ));
+    assert!(!span.overlaps(date("2026-12-30"), date("2027-01-02"), zone));
+    assert!(span.overlaps(date("2027-01-02"), date("2027-01-04"), zone));
+    let midnight = event("2026-12-31 22:00", "2027-01-01 00:00");
+    assert_eq!(
+        midnight.marks_on(date("2026-12-31"), zone).span_label(),
+        Some("开始")
+    );
+    assert_eq!(
+        midnight.marks_on(date("2027-01-01"), zone).span_label(),
+        Some("结束")
+    );
+    assert!(!midnight.overlaps(date("2027-01-02"), date("2027-01-03"), zone));
 }
 #[test]
-fn timed_midnight_end_excludes_next_day() {
-    let e = event("2026-12-31 22:00", "2027-01-01 00:00");
-    assert!(e.overlaps(
-        date("2026-12-31"),
-        date("2027-01-01"),
-        chrono_tz::Asia::Shanghai
-    ));
-    assert!(!e.overlaps(
-        date("2027-01-01"),
-        date("2027-01-02"),
-        chrono_tz::Asia::Shanghai
-    ));
+fn deadline_inside_a_span_does_not_fill_the_middle() {
+    let zone = chrono_tz::Asia::Shanghai;
+    let mut span = event("2027-01-01", "2027-01-06");
+    span.deadline = moment("2027-01-04 23:30");
+    for day in 1..=7 {
+        let d = date(&format!("2027-01-{day:02}"));
+        let mark = span.marks_on(d, zone);
+        assert_eq!(mark.start, day == 1, "{day}");
+        assert_eq!(mark.end, day == 6, "{day}");
+        assert_eq!(mark.deadline, day == 4, "{day}");
+        assert_eq!(mark.visible(), matches!(day, 1 | 4 | 6), "{day}");
+    }
+    assert_eq!(
+        span.placement_note(None, zone).as_deref(),
+        Some("开始-结束  2027-01-01 — 2027-01-06")
+    );
+    assert_eq!(
+        span.placement_note(Some("结束"), zone).as_deref(),
+        Some("结束  2027-01-01 — 2027-01-06")
+    );
+    let same_day = event("2027-01-01 09:00", "2027-01-01 18:00");
+    assert_eq!(
+        same_day.marks_on(date("2027-01-01"), zone).span_label(),
+        Some("开始-结束")
+    );
+    assert!(!same_day.overlaps(date("2027-01-02"), date("2027-01-03"), zone));
+    assert_eq!(
+        same_day.placement_note(Some("开始-结束"), zone).as_deref(),
+        Some("开始-结束  2027-01-01 09:00 — 2027-01-01 18:00")
+    );
+    assert_eq!(
+        event("2027-01-01", "2027-01-01")
+            .placement_note(Some("开始-结束"), zone)
+            .as_deref(),
+        Some("开始-结束  2027-01-01")
+    );
+    let mut ended = event("", "2027-01-08");
+    assert_eq!(
+        ended.placement_note(None, zone).as_deref(),
+        Some("结束  2027-01-08")
+    );
+    ended.deadline = moment("2027-01-08 12:00");
+    assert!(ended.placement_note(None, zone).is_none());
+    assert_eq!(
+        ended.marks_on(date("2027-01-08"), zone).span_label(),
+        Some("结束")
+    );
+    span.end = None;
+    assert!(span.marks_on(date("2027-01-01"), zone).start);
+    assert!(span.marks_on(date("2027-01-04"), zone).deadline);
+    assert!(!span.marks_on(date("2027-01-02"), zone).visible());
+    assert!(!span.marks_on(date("2027-01-06"), zone).visible());
+    assert_eq!(
+        span.placement_note(None, zone).as_deref(),
+        Some("开始  2027-01-01")
+    );
+    let mut deadline_only = event("", "");
+    deadline_only.deadline = moment("2027-01-04");
+    assert!(deadline_only.marks_on(date("2027-01-04"), zone).deadline);
+    assert!(deadline_only.placement_note(None, zone).is_none());
+    assert_eq!(
+        deadline_only
+            .marks_on(date("2027-01-04"), zone)
+            .span_label(),
+        None
+    );
 }
 #[test]
 fn instant_on_left_boundary_is_included() {
@@ -136,9 +214,18 @@ fn date_range_oracle_matches_enumerated_days() {
             let e = event(&format!("2027-01-{a:02}"), &format!("2027-01-{b:02}"));
             for day in 1..=8 {
                 let d = date(&format!("2027-01-{day:02}"));
+                let mark = e.marks_on(d, chrono_tz::Asia::Shanghai);
+                assert_eq!(mark.start, day == a);
+                assert_eq!(mark.end, day == b);
+                assert_eq!(mark.visible(), day == a || day == b);
                 assert_eq!(
-                    e.overlaps(d, d + Duration::days(1), chrono_tz::Asia::Shanghai),
-                    day >= a && day <= b
+                    mark.span_label(),
+                    match (day == a, day == b) {
+                        (true, true) => Some("开始-结束"),
+                        (true, false) => Some("开始"),
+                        (false, true) => Some("结束"),
+                        (false, false) => None,
+                    }
                 );
             }
         }
@@ -633,11 +720,20 @@ fn explicit_deadline_is_precise_and_independent() {
         e.deadline_label(chrono_tz::Asia::Shanghai),
         "2026-12-03 23:30"
     );
-    assert!(e.overlaps(
-        date("2026-12-03"),
-        date("2026-12-04"),
-        chrono_tz::Asia::Shanghai
-    ));
+    let zone = chrono_tz::Asia::Shanghai;
+    let deadline_day = e.marks_on(date("2026-12-03"), zone);
+    assert!(deadline_day.deadline);
+    assert!(!deadline_day.end);
+    assert!(e.overlaps(date("2026-12-03"), date("2026-12-04"), zone));
+    assert_eq!(
+        e.marks_on(date("2026-12-01"), zone).span_label(),
+        Some("开始")
+    );
+    assert_eq!(
+        e.marks_on(date("2026-12-02"), zone).span_label(),
+        Some("结束")
+    );
+    assert!(!e.marks_on(date("2026-12-02"), zone).deadline);
     e.start = None;
     e.end = None;
     assert!(e.overlaps(
