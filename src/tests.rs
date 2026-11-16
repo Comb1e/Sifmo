@@ -1805,6 +1805,57 @@ fn group_rows_keep_unique_names_and_mark_a_shared_name() {
     assert!(!group_name_matches("课程群", "其他"));
 }
 #[test]
+fn monitored_groups_sort_before_the_rest() {
+    use crate::ui::group_list_order;
+    let mut watched_late = wechat_group("200");
+    watched_late.name = "z".into();
+    let mut watched_early = wechat_group("100");
+    watched_early.name = "m".into();
+    let mut watched_same = wechat_group("300");
+    watched_same.name = "  m ".into();
+    let mut idle_first = wechat_group("1");
+    idle_first.name = "a".into();
+    idle_first.enabled = false;
+    let mut idle_empty = wechat_group("9");
+    idle_empty.name = "   ".into();
+    idle_empty.enabled = false;
+    let mut rows = [
+        idle_first.clone(),
+        watched_late.clone(),
+        idle_empty.clone(),
+        watched_same.clone(),
+        watched_early.clone(),
+    ];
+    rows.sort_by(group_list_order);
+    let order: Vec<_> = rows
+        .iter()
+        .map(|group| {
+            (
+                group.enabled,
+                group.name.trim().to_string(),
+                group.conversation_id.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (true, "m".into(), "100".into()),
+            (true, "m".into(), "300".into()),
+            (true, "z".into(), "200".into()),
+            (false, "".into(), "9".into()),
+            (false, "a".into(), "1".into()),
+        ]
+    );
+    let mut padded = watched_early.clone();
+    padded.name = "  m ".into();
+    assert_eq!(
+        group_list_order(&padded, &watched_early),
+        std::cmp::Ordering::Equal
+    );
+    assert!(group_list_order(&idle_first, &watched_early).is_gt());
+}
+#[test]
 fn group_lists_keep_exact_ids_and_existing_monitor_choices() {
     use crate::connectors::{merge_listed_groups, parse_group_list, ListedGroup};
     let qq = json!([

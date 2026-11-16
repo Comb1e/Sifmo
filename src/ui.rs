@@ -3387,6 +3387,13 @@ pub(crate) fn group_name_matches(name: &str, query: &str) -> bool {
     let query = query.trim();
     query.is_empty() || name.to_lowercase().contains(&query.to_lowercase())
 }
+pub(crate) fn group_list_order(left: &Group, right: &Group) -> std::cmp::Ordering {
+    right
+        .enabled
+        .cmp(&left.enabled)
+        .then_with(|| left.name.trim().cmp(right.name.trim()))
+        .then_with(|| left.conversation_id.cmp(&right.conversation_id))
+}
 fn shared_group_name(groups: &[Group], group: &Group) -> bool {
     let name = group.name.trim();
     !name.is_empty()
@@ -3550,17 +3557,7 @@ unsafe fn refresh_group_list() {
         })
         .map(|(index, _)| index)
         .collect();
-    indexes.sort_by(|left, right| {
-        groups[*left]
-            .name
-            .trim()
-            .cmp(groups[*right].name.trim())
-            .then(
-                groups[*left]
-                    .conversation_id
-                    .cmp(&groups[*right].conversation_id),
-            )
-    });
+    indexes.sort_by(|left, right| group_list_order(&groups[*left], &groups[*right]));
     let mut restore = -1i32;
     for (row, index) in indexes.into_iter().enumerate() {
         let group = &groups[index];
