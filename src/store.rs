@@ -125,6 +125,48 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn commit_syxt(&mut self, events: &[Event]) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for event in events {
+            event.validate()?;
+            if !event.id.starts_with("syxt:")
+                || event.manually_edited
+                || !seen.insert(event.id.clone())
+            {
+                bail!("思源待办标识无效");
+            }
+        }
+        let tx = self.db.transaction()?;
+        let existing: Vec<(String, i64, String)> = {
+            let mut query =
+                tx.prepare("SELECT id, manual, body FROM events WHERE substr(id, 1, 5) = 'syxt:'")?;
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for event in events {
+            tx.execute(
+                "INSERT INTO events VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE events.manual=0",
+                params![event.id, serde_json::to_string(event)?],
+            )?;
+        }
+        for (id, manual, body) in existing {
+            if manual != 0 || events.iter().any(|event| event.id == id) {
+                continue;
+            }
+            let mut event: Event = serde_json::from_str(&body)?;
+            if event.status != "active" {
+                continue;
+            }
+            event.status = "completed".into();
+            event.manually_edited = false;
+            tx.execute(
+                "UPDATE events SET body=? WHERE id=? AND manual=0",
+                params![serde_json::to_string(&event)?, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn save_generated(&self, event: &Event) -> Result<bool> {
         event.validate()?;
         let changed = self.db.execute(

@@ -14,6 +14,7 @@ mod platform;
 mod process;
 mod store;
 mod sync;
+mod syxt;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -114,6 +115,16 @@ fn run() -> anyhow::Result<()> {
                 "{}",
                 serde_json::json!({"provider":"Codex","weekly_resets":account.resets.iter().map(|q| model::Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai)).collect::<Vec<_>>()})
             );
+            Ok(())
+        }
+        Some("--refresh-syxt") => {
+            let _lock = process::UpdateLock::acquire(&paths.root)?;
+            let events = syxt::collect(&paths)?;
+            let count = events.len();
+            let mut db = store::Store::open(&paths.db())?;
+            db.commit_syxt(&events)?;
+            db.status("syxt", "Ok", &format!("待办 {count} 项"))?;
+            println!("{}", serde_json::json!({"todos": count}));
             Ok(())
         }
         Some("--refresh-grok") => {

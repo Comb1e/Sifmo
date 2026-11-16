@@ -1,5 +1,5 @@
 //! Persistent verification belongs to CI; no local-only test scripts are retained.
-use crate::{accounts, config::*, connectors, model::*, store::Store, sync, ui};
+use crate::{accounts, config::*, connectors, deepseek, model::*, store::Store, sync, syxt, ui};
 use chrono::{Duration, NaiveDate};
 use serde_json::json;
 
@@ -2254,4 +2254,172 @@ fn qq_key_stdin_wrapper_keeps_the_marker_without_braces() {
     assert!(err.contains("不要另外打开"), "{err}");
     assert!(!err.contains("abcdefghijklmnop"));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn syxt_todos_keep_returned_deadlines_and_submission_state() {
+    assert_eq!(
+        syxt::todos_url(),
+        "https://webvpn.xjtu.edu.cn/https/77726476706e69737468656265737421fcfa52d23f3a7c45300d8db9d6562d/api/todos?no-intercept=true"
+    );
+    assert!(syxt::login_url().ends_with("/user/index"));
+    let script =
+        include_str!("../assets/syxt_todos.js").replace("__SYXT_TODO_URL__", &syxt::todos_url());
+    assert!(!script.contains("__SYXT_TODO_URL__"));
+    let body = r#"{
+        "todo_list": [
+            {"id": 7, "title": "请提交报告", "course_name": " 高数 ", "type": "homework", "course_id": 15, "end_time": "2026-11-20T23:30:00+08:00", "start_time": "2026-11-01T08:00:00+08:00", "is_closed": true, "user_submit_count": 0},
+            {"id": "8", "title": "只有日期", "type": "exam", "end_time": "2026-11-21"},
+            {"id": 9, "title": "没有截止", "course_name": "英语", "type": "forum"},
+            {"id": 7, "title": "已交的另一类", "type": "exam", "user_submit_count": 1, "end_time": "2026-11-20T16:00:00Z"},
+            {"id": 10, "title": "已交作业", "type": "homework", "submitted": false, "submission_status": "已提交", "end_time": "2026-11-20T16:00:00"}
+        ]
+    }"#;
+    let events = syxt::events_from_todo_body(200, body, false).unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0].title, "高数 · 请提交报告");
+    assert_eq!(events[0].status, "active");
+    assert!(events[0].end.is_none());
+    assert!(events[0].start.is_some());
+    assert_eq!(events[0].notes, "作业");
+    assert_eq!(events[0].id, "syxt:homework:7");
+    assert!(events[0]
+        .source_url
+        .contains("/course/15/learning-activity#/7"));
+    let zone = chrono_tz::Asia::Shanghai;
+    let day = date("2026-11-20");
+    assert!(events[0].overlaps(day, day + Duration::days(1), zone));
+    assert!(!events[0].overlaps(day + Duration::days(1), day + Duration::days(2), zone));
+    assert!(events[1].deadline.as_ref().unwrap().date_only);
+    assert!(events[1].overlaps(date("2026-11-21"), date("2026-11-22"), zone));
+    assert!(!events[1].overlaps(day, day + Duration::days(1), zone));
+    assert!(events[2].deadline.is_none());
+    assert!(events[2].end.is_none());
+    assert!(!events[2].overlaps(day, day + Duration::days(1), zone));
+    assert_eq!(events[2].title, "英语 · 没有截止");
+    assert_eq!(events[3].id, "syxt:exam:7");
+    assert_eq!(events[3].status, "completed");
+    assert_eq!(events[4].status, "completed");
+    let zulu = events[3]
+        .deadline
+        .as_ref()
+        .unwrap()
+        .timestamp(zone)
+        .unwrap();
+    let local = events[4]
+        .deadline
+        .as_ref()
+        .unwrap()
+        .timestamp(zone)
+        .unwrap();
+    assert_eq!(zulu - local, 8 * 60 * 60);
+    assert!(
+        syxt::events_from_todo_body(200, r#"{"todo_list":[]}"#, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        syxt::events_from_todo_body(200, r#"{"todo_list":null}"#, false)
+            .unwrap_err()
+            .to_string()
+            .contains("缺失")
+    );
+    assert!(
+        syxt::events_from_todo_body(200, r#"{"todo_list":[]}"#, true)
+            .unwrap_err()
+            .to_string()
+            .contains("不完整")
+    );
+    assert!(syxt::events_from_todo_body(401, "no", false)
+        .unwrap_err()
+        .to_string()
+        .contains("NeedsLogin"));
+    assert!(
+        syxt::events_from_todo_body(200, "<html>统一身份认证 登录</html>", false)
+            .unwrap_err()
+            .to_string()
+            .contains("NeedsLogin")
+    );
+    assert!(syxt::events_from_todo_body(200, r#"{"todo_list":[{"id":1,"title":"a","type":"homework"},{"id":1,"title":"b","type":"homework"}]}"#, false).unwrap_err().to_string().contains("重复"));
+    assert!(syxt::events_from_todo_body(
+        200,
+        r#"{"todo_list":[{"id":1,"type":"homework"}]}"#,
+        false
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("缺少标题"));
+    let mut rows = Vec::new();
+    for id in 0..=500 {
+        rows.push(json!({"id": id, "title": "t", "type": "homework"}));
+    }
+    let overflow = json!({"todo_list": rows}).to_string();
+    assert!(syxt::events_from_todo_body(200, &overflow, false)
+        .unwrap_err()
+        .to_string()
+        .contains("上限"));
+    let mut settings = Settings::defaults();
+    let sample = events[0].clone();
+    assert!(settings.event_visible(&sample));
+    settings.syxt = false;
+    assert!(!settings.event_visible(&sample));
+    assert!(settings.event_visible(&event("", "2026-12-31")));
+    assert!(!deepseek::exposed_to_model(&sample));
+    assert!(deepseek::exposed_to_model(&event("", "2026-12-31")));
+}
+
+#[test]
+fn syxt_commit_completes_rows_that_left_and_keeps_manual_ones() {
+    let mut db = store();
+    let open = syxt_saved("1", "active");
+    let mut edited = open.clone();
+    edited.manually_edited = true;
+    assert!(db.commit_syxt(std::slice::from_ref(&edited)).is_err());
+    assert!(db.events().unwrap().is_empty());
+    let stay = syxt_saved("2", "active");
+    let manual = syxt_saved("3", "active");
+    let dismissed = syxt_saved("4", "dismissed");
+    db.commit_syxt(&[open.clone(), stay.clone(), manual.clone()])
+        .unwrap();
+    let mut kept = db
+        .events()
+        .unwrap()
+        .into_iter()
+        .find(|event| event.id.ends_with(":3"))
+        .unwrap();
+    kept.manually_edited = true;
+    db.save_event(&kept).unwrap();
+    db.save_event(&dismissed).unwrap();
+    db.commit_syxt(std::slice::from_ref(&stay)).unwrap();
+    let status = |db: &Store, suffix: &str| {
+        db.events()
+            .unwrap()
+            .into_iter()
+            .find(|event| event.id.ends_with(suffix))
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(&db, ":1"), "completed");
+    assert_eq!(status(&db, ":2"), "active");
+    assert_eq!(status(&db, ":3"), "active");
+    assert_eq!(status(&db, ":4"), "dismissed");
+    db.commit_syxt(&[open, stay]).unwrap();
+    assert_eq!(status(&db, ":1"), "active");
+    db.commit_syxt(&[]).unwrap();
+    assert_eq!(status(&db, ":1"), "completed");
+    assert_eq!(status(&db, ":2"), "completed");
+    assert_eq!(status(&db, ":3"), "active");
+    assert_eq!(status(&db, ":4"), "dismissed");
+}
+
+fn syxt_saved(id: &str, status: &str) -> Event {
+    let body = format!(
+        r#"{{"todo_list":[{{"id":"{id}","title":"作业","course_name":"高数","type":"homework","end_time":"2026-11-20T16:00:00+08:00"}}]}}"#
+    );
+    let mut event = syxt::events_from_todo_body(200, &body, false)
+        .unwrap()
+        .pop()
+        .unwrap();
+    event.status = status.into();
+    event
 }

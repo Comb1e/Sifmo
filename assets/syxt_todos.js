@@ -1,0 +1,28 @@
+(() => {
+  const job = window.__syxtTodos || (window.__syxtTodos = {started: false, done: false});
+  if (!job.started) {
+    job.started = true;
+    const cap = 2000000;
+    fetch("__SYXT_TODO_URL__", {credentials: "include", headers: {Accept: "application/json"}, redirect: "follow"})
+      .then(async (response) => {
+        const text = await response.text();
+        job.status = response.status;
+        job.truncated = text.length >= cap;
+        job.body = text.slice(0, cap);
+        const head = text.slice(0, 1500);
+        const html = /^\s*</.test(text);
+        job.login = response.status === 401 || response.status === 403 || (html && /登录|统一身份认证|webvpn/i.test(head));
+      })
+      .catch(() => { job.error = "待办读取失败"; })
+      .finally(() => { job.done = true; });
+  }
+  if (!job.done) return {ready: false};
+  return {
+    ready: true,
+    login: !!job.login,
+    status: job.status || 0,
+    truncated: !!job.truncated,
+    body: job.body || "",
+    error: job.error || ""
+  };
+})()

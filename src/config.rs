@@ -7,6 +7,7 @@ pub const GROK_BILLING_URL: &str =
     "https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig";
 pub const ACCOUNT_RESPONSE_LIMIT: usize = 1024 * 1024;
 pub const ACCOUNT_TIMEOUT_SECONDS: u32 = 20;
+pub const SYXT_TODO_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -44,6 +45,9 @@ pub struct Settings {
     pub courses: Vec<Course>,
     #[serde(default)]
     pub accounts: Accounts,
+    /// 思源学堂 2.0 todos through WebVPN. Missing settings stay enabled.
+    #[serde(default = "default_syxt")]
+    pub syxt: bool,
     #[serde(default)]
     pub configured: bool,
 }
@@ -187,6 +191,9 @@ fn default_tool_search_dirs() -> usize {
 fn default_qq_prepare_seconds() -> u64 {
     600
 }
+fn default_syxt() -> bool {
+    true
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Course {
     pub id: String,
@@ -266,12 +273,15 @@ impl Settings {
             .iter()
             .filter(|id| id.starts_with("mooc:"))
             .collect();
-        mooc.is_empty()
+        let mooc_visible = mooc.is_empty()
             || mooc.iter().any(|id| {
                 self.courses
                     .iter()
                     .any(|c| c.enabled && **id == format!("mooc:{}:{}", c.id, c.term_id))
-            })
+            });
+        let syxt_event =
+            event.id.starts_with("syxt:") || event.source_ids.iter().any(|id| id == "syxt");
+        mooc_visible && (!syxt_event || self.syxt)
     }
     pub fn merge_discovered_courses(&mut self, courses: Vec<Course>) {
         for mut course in courses {

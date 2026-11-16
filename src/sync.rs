@@ -15,6 +15,31 @@ pub struct Report {
     pub events: usize,
     pub failures: Vec<String>,
 }
+fn record_syxt(
+    db: &mut Store,
+    result: anyhow::Result<Vec<Event>>,
+    report: &mut Report,
+) -> Result<()> {
+    match result {
+        Ok(events) => {
+            let count = events.len();
+            db.commit_syxt(&events)?;
+            db.status("syxt", "Ok", &format!("待办 {count} 项"))?;
+            report.events += count;
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let state = if message.contains("NeedsLogin") {
+                "NeedsLogin"
+            } else {
+                "Failed"
+            };
+            db.status("syxt", state, &message)?;
+            report.failures.push(format!("syxt: {message}"));
+        }
+    }
+    Ok(())
+}
 fn record(
     db: &mut Store,
     scope: &str,
@@ -99,6 +124,9 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
     }
     if settings.accounts.grok {
         store_account(&mut db, "Grok", crate::accounts::grok(paths), &mut report)?;
+    }
+    if settings.syxt {
+        record_syxt(&mut db, crate::syxt::collect(paths), &mut report)?;
     }
     phase.transition(Phase::Extracting)?;
     db.set_meta("phase", "Extracting")?;

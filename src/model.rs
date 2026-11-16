@@ -22,6 +22,7 @@ pub enum Category {
     Internship,
     QuotaReset,
     Membership,
+    SyxtTodo,
     Other,
 }
 impl Category {
@@ -38,6 +39,7 @@ impl Category {
             Self::Internship => "实习活动",
             Self::QuotaReset => "额度重置",
             Self::Membership => "会员日期",
+            Self::SyxtTodo => "思源待办",
             Self::Other => "其他",
         }
     }

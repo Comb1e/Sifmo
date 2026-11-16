@@ -4,14 +4,14 @@
 
 ## 环境要求
 
-- Windows 11 x64；Microsoft Edge WebView2 Runtime（MOOC / 网页账户连接时使用）。
+- Windows 11 x64；Microsoft Edge WebView2 Runtime（MOOC、思源学堂与网页账户连接时使用）。
 - DeepSeek API Key；默认 `deepseek-flash`，首次启动在本机填写。
 - 聊天采集需要本机 QQ / 微信。微信和 QQ 分开设置：添加账户后点一次「准备账户」，再打开「群聊」选择要监视的群。QQ 不必事先打开，准备账户会自己启动；打包版本附带固定版本 CLI。
 - 编译需要 Rust 1.88+ MSVC 工具链、Visual Studio C++ Build Tools、Git、Python 3。
 
 ## 安装
 
-保留 `dist/Calendar.exe` 与同级 `connectors` 文件夹，复制到固定目录后启动。更新时只替换这两个程序文件。日程、完成状态、API Key、MOOC / Grok 登录和聊天账户配置都在 `%LOCALAPPDATA%\LightCalendar`，替换程序不会清空它们。已经验证过的附带 CLI，在固定版本核对通过后继续使用原来的账户目录，不需要重新登录。自行指定的 CLI 若文件被换掉，需要重新验证，原配置目录仍保留。
+保留 `dist/Calendar.exe` 与同级 `connectors` 文件夹，复制到固定目录后启动。更新时只替换这两个程序文件。日程、完成状态、API Key、MOOC / Grok / 思源学堂登录和聊天账户配置都在 `%LOCALAPPDATA%\LightCalendar`，替换程序不会清空它们。已经验证过的附带 CLI，在固定版本核对通过后继续使用原来的账户目录，不需要重新登录。自行指定的 CLI 若文件被换掉，需要重新验证，原配置目录仍保留。
 
 打开「设置与来源 → 常规与 API」保存 API 与快捷键，按需添加微信或 QQ 账户、MOOC 课程及教学学期，然后点「刷新」。默认快捷键为 `Ctrl+Alt+C`，冲突时可修改。
 
@@ -22,6 +22,8 @@
 群列表只保存群标识和显示名。QQ 行显示群名称，群号只用于精确读取；两个仍在的群如果名称相同，行上会同时标出群号。已退出的群不进入列表。附件目录只读取消息明确引用的本地图片、PDF、Word 文件；微信图片通过群内附件 ID 解码。未下载或无法解码的附件会保留待处理状态。
 
 MOOC 在「MOOC 课程」先连接账户并自行登录，完成后关闭连接窗口，再打开「选择提醒课程 → 读取我的课程列表」。读取包括 MOOC 和 SPOC 的已选课程与教学学期，支持没有学习页链接的新版课程卡片及分页。只勾选需要提醒的课程并保存；新发现课程默认静音。也可粘贴包含 `tid` 的学习页链接。未选课程不会采集，已有事件会隐藏；采集不进入测验作答。测验或作业已有一次作答即标为已完成。
+
+思源学堂 2.0 在「思源学堂」点「连接思源学堂」。在 WebVPN 页面登录并进入学堂后关闭窗口，再点「读取待办」或主窗口「刷新」。待办按返回的截止时间出现在悬浮窗和月历；没有截止时间的仍保留，并出现在月历的待确认里。待办从学堂列表消失后记为已完成。停用后已保存的待办不再显示。
 
 Grok 优先使用已登录的 Grok CLI：在 Grok CLI 完成 `grok login` 后，点「账户日期 → 读取 Grok 重置时间」。程序只读当前用户 `.grok/auth.json`，通过原生 WinHTTP 查询与 CC Switch 相同的账单接口；不启动 CLI / 浏览器、不修改或复制凭据、不经过模型。其他登录文件可在「Grok CLI 登录文件」指定。令牌失效时由 Grok CLI 更新登录，日历保留上次日期；不会推算后续重置。账单周期结束不会当作会员到期，会员日期可单独手动填写。
 
@@ -49,6 +51,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 .\dist\Calendar.exe --check
 .\dist\Calendar.exe --refresh-codex
 .\dist\Calendar.exe --refresh-grok
+.\dist\Calendar.exe --refresh-syxt
 .\dist\Calendar.exe --discover-courses
 .\dist\Calendar.exe --verify-api
 .\dist\Calendar.exe --refresh
