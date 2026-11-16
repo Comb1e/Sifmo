@@ -53,6 +53,7 @@ const REFRESH_SECTION: u32 = 227;
 const SOURCE_SECTION: u32 = 230;
 const SOURCE_DONE: u32 = WM_APP + 3;
 const SYXT_DONE: u32 = WM_APP + 4;
+const SOURCE_STATUS: u32 = WM_APP + 5;
 const SAVE: u32 = 301;
 const CANCEL: u32 = 302;
 const NEW_EVENT: u32 = 401;
@@ -64,6 +65,27 @@ const SHOW_OPEN: u32 = 504;
 const SHOW_DONE: u32 = 505;
 const SHOW_HOT: u32 = 506;
 
+pub(crate) fn source_state_label(state: &str) -> Option<&'static str> {
+    Some(match state {
+        "NeedsLogin" => "请登录",
+        "NeedsSetup" => "待配置",
+        "Failed" => "失败",
+        "Ok" => "已同步",
+        "Incomplete" => "未完成",
+        "Running" => "正在分析",
+        _ => return None,
+    })
+}
+fn post_source_status(hwnd: isize) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut _)),
+            SOURCE_STATUS,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
 fn source_work_scope(kind: u32) -> &'static str {
     match kind {
         DISCOVER_COURSES | LOGIN_MOOC => "MOOC",
@@ -881,6 +903,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             refresh_source_list();
             LRESULT(0)
         }
+        SOURCE_STATUS => {
+            let a = app();
+            if let Ok(db) = Store::open(&a.paths.db()) {
+                if let Ok(events) = db.events() {
+                    a.events = events;
+                }
+                a.db = db;
+            }
+            refresh_source_list();
+            invalidate(a.settings_window);
+            invalidate(a.widget);
+            invalidate(a.calendar);
+            LRESULT(0)
+        }
         TRAY => {
             if l.0 as u32 == WM_LBUTTONDBLCLK {
                 let _ = show_calendar();
@@ -1675,7 +1711,9 @@ unsafe fn start_section_refresh() {
     let hwnd = a.widget.0 as isize;
     let tag = scope_tag(scope);
     std::thread::spawn(move || {
-        let result = crate::sync::refresh_scoped(&paths, &settings, scope);
+        let result = crate::sync::refresh_reporting(&paths, &settings, scope, &mut || {
+            post_source_status(hwnd);
+        });
         if result.is_err() {
             platform::log(&paths, "refresh aborted; cached data retained");
         }
@@ -1750,7 +1788,14 @@ unsafe fn start_work(full: bool, include_syxt: bool) {
             settings.syxt = false;
         }
         if full {
-            let result = crate::sync::refresh(&paths, &settings);
+            let result = crate::sync::refresh_reporting(
+                &paths,
+                &settings,
+                crate::sync::RefreshScope::All,
+                &mut || {
+                    post_source_status(hwnd);
+                },
+            );
             if result.is_err() {
                 platform::log(&paths, "refresh aborted; cached data retained");
             }
@@ -2595,13 +2640,7 @@ unsafe fn refresh_source_list() {
             .map(|(_, state, message)| {
                 format!(
                     "  [{}] {message}",
-                    match state.as_str() {
-                        "NeedsLogin" => "请登录",
-                        "NeedsSetup" => "待配置",
-                        "Failed" => "失败",
-                        "Ok" => "已同步",
-                        _ => state,
-                    }
+                    source_state_label(state).unwrap_or(state)
                 )
             })
             .unwrap_or_default();

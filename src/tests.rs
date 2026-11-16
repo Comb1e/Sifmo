@@ -512,6 +512,275 @@ fn qq_refresh_leaves_other_sources_queued() {
     assert!(sync::refresh_targets(&settings, sync::RefreshScope::Syxt));
 }
 #[test]
+fn public_row_updates_after_that_source_is_analyzed() {
+    let mut settings = Settings::defaults();
+    for source in &mut settings.public_sources {
+        source.enabled = false;
+    }
+    for (id, enabled) in [
+        ("alpha", true),
+        ("beta", true),
+        ("delta", true),
+        ("blank", true),
+        ("long", true),
+    ] {
+        settings.public_sources.push(PublicSource {
+            id: id.into(),
+            name: id.into(),
+            url: format!("https://{id}.example/news"),
+            domains: vec![format!("{id}.example")],
+            query: String::new(),
+            enabled,
+        });
+    }
+    settings.batch_characters = 4;
+    let mut db = store();
+    let mut chat = item("chat:keep", "群消息");
+    chat.scope = "qq:1:2".into();
+    db.enqueue(std::slice::from_ref(&chat)).unwrap();
+    let mut seen = Vec::new();
+    let ticks = std::cell::Cell::new(0);
+    let run = |db: &mut Store,
+               report: &mut sync::Report,
+               scope: &str,
+               fetched: anyhow::Result<connectors::Collected>,
+               key: Option<&str>,
+               analyze: &mut sync::AnalyzeBatch<'_>| {
+        sync::settle_one_public(
+            db,
+            report,
+            sync::PublicJob {
+                settings: &settings,
+                scope,
+                key,
+            },
+            fetched,
+            analyze,
+            &mut || ticks.set(ticks.get() + 1),
+        )
+        .unwrap();
+    };
+    let collected = |items: Vec<SourceItem>| connectors::Collected {
+        items,
+        checkpoint: 10,
+        chat_cursor: None,
+        note: String::new(),
+    };
+    let row = |db: &Store, scope: &str| {
+        db.statuses()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.0 == scope)
+            .map(|row| (row.1, row.2))
+            .unwrap()
+    };
+    let mut report = sync::Report::default();
+    run(
+        &mut db,
+        &mut report,
+        "alpha",
+        Ok(collected(vec![
+            {
+                let mut item = item("public:alpha:a", "一二三四");
+                item.scope = "alpha".into();
+                item
+            },
+            {
+                let mut item = item("public:alpha:b", "五六七八");
+                item.scope = "alpha".into();
+                item
+            },
+        ])),
+        Some("key"),
+        &mut |store, batch, _| {
+            assert!(batch.iter().all(|item| item.scope == "alpha"));
+            assert!(batch.iter().all(|item| !sync::shared_model_item(item)));
+            seen.push(batch[0].id.clone());
+            if batch[0].id.ends_with(":a") {
+                Ok(sync::Analysis::Held("input is out of range".into()))
+            } else {
+                store.commit_analysis(batch, &[])?;
+                Ok(sync::Analysis::Committed)
+            }
+        },
+    );
+    assert_eq!(seen, ["public:alpha:a", "public:alpha:b"]);
+    assert_eq!(ticks.get(), 2);
+    assert_eq!(
+        row(&db, "alpha"),
+        (
+            "Incomplete".into(),
+            "公开活动未完成：input is out of range".into()
+        )
+    );
+    assert!(db
+        .pending()
+        .unwrap()
+        .iter()
+        .any(|item| item.id == "public:alpha:a"));
+    assert!(!db
+        .pending()
+        .unwrap()
+        .iter()
+        .any(|item| item.id == "public:alpha:b"));
+    assert_eq!(
+        report.failures,
+        vec!["alpha: 公开活动未完成：input is out of range".to_string()]
+    );
+    let beta = {
+        let mut item = item("public:beta:a", "已发布");
+        item.scope = "beta".into();
+        item
+    };
+    let failures = report.failures.len();
+    run(
+        &mut db,
+        &mut report,
+        "beta",
+        Ok(collected(vec![beta.clone()])),
+        Some("key"),
+        &mut |store, batch, _| {
+            seen.push(batch[0].id.clone());
+            store.commit_analysis(batch, &[])?;
+            Ok(sync::Analysis::Committed)
+        },
+    );
+    assert_eq!(row(&db, "beta").1.as_str(), "已分析");
+    assert_eq!(report.failures.len(), failures);
+    assert!(!row(&db, "beta").1.contains("待分析队列"));
+    assert_eq!(row(&db, "alpha").0, "Incomplete");
+    ticks.set(0);
+    seen.clear();
+    run(
+        &mut db,
+        &mut report,
+        "beta",
+        Ok(collected(vec![beta])),
+        Some("key"),
+        &mut |_, batch, _| {
+            seen.push(batch[0].id.clone());
+            Ok(sync::Analysis::Committed)
+        },
+    );
+    assert!(seen.is_empty());
+    assert_eq!(ticks.get(), 1);
+    assert_eq!(row(&db, "beta"), ("Ok".into(), "已分析".into()));
+    run(
+        &mut db,
+        &mut report,
+        "gamma",
+        Err(anyhow::Error::msg("页面已变更")),
+        Some("key"),
+        &mut |_, _, _| panic!("读取失败不应分析"),
+    );
+    assert_eq!(row(&db, "gamma"), ("Failed".into(), "页面已变更".into()));
+    run(
+        &mut db,
+        &mut report,
+        "gamma",
+        Err(anyhow::Error::msg("NeedsLogin")),
+        Some("key"),
+        &mut |_, _, _| panic!("读取失败不应分析"),
+    );
+    assert_eq!(row(&db, "gamma").0, "NeedsLogin");
+    let delta = {
+        let mut item = item("public:delta:a", "待分析");
+        item.scope = "delta".into();
+        item
+    };
+    run(
+        &mut db,
+        &mut report,
+        "delta",
+        Ok(collected(vec![delta])),
+        None,
+        &mut |_, _, _| panic!("没有 API Key 不应分析"),
+    );
+    assert_eq!(
+        row(&db, "delta"),
+        (
+            "Incomplete".into(),
+            "公开活动未完成：请在设置中保存 DeepSeek API Key；待分析内容已保留".into()
+        )
+    );
+    assert!(db
+        .pending()
+        .unwrap()
+        .iter()
+        .any(|item| item.id == "public:delta:a"));
+    let long = {
+        let mut item = item("public:long:a", "一二三四五");
+        item.scope = "long".into();
+        item
+    };
+    let mut widths = Vec::new();
+    run(
+        &mut db,
+        &mut report,
+        "long",
+        Ok(collected(vec![long])),
+        Some("key"),
+        &mut |store, batch, _| {
+            widths.push(batch.len());
+            store.commit_analysis(batch, &[])?;
+            Ok(sync::Analysis::Committed)
+        },
+    );
+    assert_eq!(widths, [1]);
+    assert_eq!(row(&db, "long").1.as_str(), "已分析");
+    run(
+        &mut db,
+        &mut report,
+        "blank",
+        Ok(collected(vec![])),
+        Some("key"),
+        &mut |_, _, _| panic!("没有待分析内容时不应请求模型"),
+    );
+    assert_eq!(row(&db, "blank"), ("Ok".into(), "已分析".into()));
+    let omega = {
+        let mut item = item("public:omega:a", "停用来源");
+        item.scope = "omega".into();
+        item
+    };
+    run(
+        &mut db,
+        &mut report,
+        "omega",
+        Ok(collected(vec![omega])),
+        Some("key"),
+        &mut |_, _, _| panic!("未启用的来源不应分析"),
+    );
+    assert_eq!(
+        row(&db, "omega"),
+        ("Incomplete".into(), "公开活动未完成：来源已变更".into())
+    );
+    assert!(db
+        .pending()
+        .unwrap()
+        .iter()
+        .any(|item| item.id == "public:omega:a"));
+    let pending = db.pending().unwrap();
+    assert!(pending.iter().any(|item| item.id == "chat:keep"));
+    assert!(sync::shared_model_item(&chat));
+    assert!(!sync::shared_model_item(
+        pending
+            .iter()
+            .find(|item| item.id == "public:alpha:a")
+            .unwrap()
+    ));
+    assert!(row(&db, "alpha").1.contains("公开活动未完成"));
+    assert!(!row(&db, "beta").1.contains("待分析"));
+}
+#[test]
+fn source_row_names_an_unfinished_public_source() {
+    assert_eq!(ui::source_state_label("Incomplete"), Some("未完成"));
+    assert_eq!(ui::source_state_label("Running"), Some("正在分析"));
+    assert_eq!(ui::source_state_label("Ok"), Some("已同步"));
+    assert_eq!(ui::source_state_label("Failed"), Some("失败"));
+    assert_eq!(ui::source_state_label("NeedsLogin"), Some("请登录"));
+    assert_eq!(ui::source_state_label("其他"), None);
+}
+#[test]
 fn group_revocation_excludes_pending_messages() {
     let mut s = Settings::defaults();
     let mut i = item("chat:i", "内容");

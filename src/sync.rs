@@ -73,14 +73,7 @@ fn record(
         }
         Err(e) => {
             let message = e.to_string();
-            let state = if message.contains("NeedsLogin") {
-                "NeedsLogin"
-            } else if message.contains("NeedsSetup") {
-                "NeedsSetup"
-            } else {
-                "Failed"
-            };
-            db.status(scope, state, &message)?;
+            db.status(scope, failure_state(&message), &message)?;
             report.failures.push(format!("{scope}: {message}"));
         }
     }
@@ -90,6 +83,14 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
     refresh_scoped(paths, settings, RefreshScope::All)
 }
 pub fn refresh_scoped(paths: &Paths, settings: &Settings, scope: RefreshScope) -> Result<Report> {
+    refresh_reporting(paths, settings, scope, &mut || {})
+}
+pub(crate) fn refresh_reporting(
+    paths: &Paths,
+    settings: &Settings,
+    scope: RefreshScope,
+    progress: &mut dyn FnMut(),
+) -> Result<Report> {
     let _update_lock = crate::process::UpdateLock::acquire(&paths.root)?;
     let mut db = Store::open(&paths.db())?;
     let mut phase = Phase::Idle;
@@ -129,10 +130,29 @@ pub fn refresh_scoped(paths: &Paths, settings: &Settings, scope: RefreshScope) -
             record(&mut db, &course_scope, result, &mut report)?;
         }
     }
+    // One public source finishes analysis and its own status before the next fetch starts.
     if matches!(scope, RefreshScope::All | RefreshScope::Public) {
         for p in settings.public_sources.iter().filter(|p| p.enabled) {
-            let result = connectors::public(settings, p, key.as_deref());
-            record(&mut db, &p.id, result, &mut report)?;
+            let fetched = connectors::public(settings, p, key.as_deref());
+            settle_one_public(
+                &mut db,
+                &mut report,
+                PublicJob {
+                    settings,
+                    scope: &p.id,
+                    key: key.as_deref(),
+                },
+                fetched,
+                &mut |store, batch, report| {
+                    let Some(api_key) = key.as_deref() else {
+                        return Ok(Analysis::Held(
+                            "请在设置中保存 DeepSeek API Key；待分析内容已保留".into(),
+                        ));
+                    };
+                    analyze(paths, settings, api_key, store, batch, report)
+                },
+                progress,
+            )?;
         }
     }
     if matches!(scope, RefreshScope::All | RefreshScope::Accounts) {
@@ -156,25 +176,16 @@ pub fn refresh_scoped(paths: &Paths, settings: &Settings, scope: RefreshScope) -
     let pending: Vec<_> = db
         .pending()?
         .into_iter()
-        .filter(|i| scope_selected(i, settings, scope))
+        .filter(|i| scope_selected(i, settings, scope) && shared_model_item(i))
         .collect();
     if !pending.is_empty() {
         if let Some(key) = key {
-            let mut batch = Vec::new();
-            let mut length = 0;
-            for item in pending {
-                if !batch.is_empty()
-                    && length + item.text.chars().count() > settings.batch_characters
+            for batch in split_batches(pending, settings.batch_characters) {
+                if let Analysis::Held(message) =
+                    analyze(paths, settings, &key, &mut db, &batch, &mut report)?
                 {
-                    analyze(paths, settings, &key, &mut db, &batch, &mut report)?;
-                    batch.clear();
-                    length = 0;
+                    report.failures.push(format!("分析未完成：{message}"));
                 }
-                length += item.text.chars().count();
-                batch.push(item);
-            }
-            if !batch.is_empty() {
-                analyze(paths, settings, &key, &mut db, &batch, &mut report)?;
             }
         } else {
             report
@@ -273,6 +284,149 @@ pub(crate) fn scope_allowed(item: &SourceItem, s: &Settings) -> bool {
             .any(|p| p.enabled && p.id == item.scope)
     }
 }
+pub(crate) enum Analysis {
+    Committed,
+    Held(String),
+    Skipped,
+}
+pub(crate) type AnalyzeBatch<'a> =
+    dyn FnMut(&mut Store, &[SourceItem], &mut Report) -> Result<Analysis> + 'a;
+pub(crate) struct PublicJob<'a> {
+    pub settings: &'a Settings,
+    pub scope: &'a str,
+    pub key: Option<&'a str>,
+}
+pub(crate) fn shared_model_item(item: &SourceItem) -> bool {
+    item.id.starts_with("chat:") || item.id.starts_with("mooc:")
+}
+pub(crate) fn settle_one_public(
+    db: &mut Store,
+    report: &mut Report,
+    job: PublicJob<'_>,
+    fetched: anyhow::Result<connectors::Collected>,
+    analyze: &mut AnalyzeBatch<'_>,
+    progress: &mut dyn FnMut(),
+) -> Result<()> {
+    let PublicJob {
+        settings,
+        scope,
+        key,
+    } = job;
+    let batch = match fetched {
+        Ok(batch) => batch,
+        Err(error) => {
+            let message = error.to_string();
+            db.status(scope, failure_state(&message), &message)?;
+            report.failures.push(format!("{scope}: {message}"));
+            progress();
+            return Ok(());
+        }
+    };
+    report.collected += batch.items.len();
+    report.changed += db.enqueue(&batch.items)?;
+    if let Some(cursor) = &batch.chat_cursor {
+        db.set_chat_cursor(scope, cursor)?;
+    }
+    db.set_checkpoint(scope, batch.checkpoint)?;
+    let pending: Vec<_> = db
+        .pending()?
+        .into_iter()
+        .filter(|item| item.scope == scope && scope_allowed(item, settings))
+        .collect();
+    if pending.is_empty() {
+        if db.pending()?.into_iter().any(|item| item.scope == scope) {
+            mark_public_incomplete(db, scope, "来源已变更", report)?;
+        } else {
+            db.status(scope, "Ok", "已分析")?;
+        }
+        progress();
+        return Ok(());
+    }
+    if key.is_none() {
+        mark_public_incomplete(
+            db,
+            scope,
+            "请在设置中保存 DeepSeek API Key；待分析内容已保留",
+            report,
+        )?;
+        progress();
+        return Ok(());
+    }
+    db.status(scope, "Running", "")?;
+    progress();
+    let mut held = None;
+    let mut skipped = false;
+    for batch in split_batches(pending, settings.batch_characters) {
+        match analyze(db, &batch, report)? {
+            Analysis::Committed => {}
+            Analysis::Skipped => skipped = true,
+            Analysis::Held(message) => {
+                report
+                    .failures
+                    .push(format!("{scope}: 公开活动未完成：{message}"));
+                if held.is_none() {
+                    held = Some(message);
+                }
+            }
+        }
+    }
+    if let Some(message) = held {
+        db.status(scope, "Incomplete", &format!("公开活动未完成：{message}"))?;
+    } else if db
+        .pending()?
+        .into_iter()
+        .any(|item| item.scope == scope && scope_allowed(&item, settings))
+    {
+        let detail = if skipped {
+            "来源已变更"
+        } else {
+            "内容已变化"
+        };
+        mark_public_incomplete(db, scope, detail, report)?;
+    } else {
+        db.status(scope, "Ok", "已分析")?;
+    }
+    progress();
+    Ok(())
+}
+fn mark_public_incomplete(
+    db: &Store,
+    scope: &str,
+    detail: &str,
+    report: &mut Report,
+) -> Result<()> {
+    let message = format!("公开活动未完成：{detail}");
+    db.status(scope, "Incomplete", &message)?;
+    report.failures.push(format!("{scope}: {message}"));
+    Ok(())
+}
+fn failure_state(message: &str) -> &'static str {
+    if message.contains("NeedsLogin") {
+        "NeedsLogin"
+    } else if message.contains("NeedsSetup") {
+        "NeedsSetup"
+    } else {
+        "Failed"
+    }
+}
+fn split_batches(items: Vec<SourceItem>, limit: usize) -> Vec<Vec<SourceItem>> {
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut length = 0usize;
+    for item in items {
+        let next = item.text.chars().count();
+        if !batch.is_empty() && length.saturating_add(next) > limit {
+            batches.push(std::mem::take(&mut batch));
+            length = 0;
+        }
+        length = length.saturating_add(next);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
 fn analyze(
     paths: &Paths,
     s: &Settings,
@@ -280,7 +434,7 @@ fn analyze(
     db: &mut Store,
     original: &[SourceItem],
     report: &mut Report,
-) -> Result<()> {
+) -> Result<Analysis> {
     let current = Settings::load(paths)?;
     let batch: Vec<_> = original
         .iter()
@@ -288,7 +442,7 @@ fn analyze(
         .cloned()
         .collect();
     if batch.is_empty() {
-        return Ok(());
+        return Ok(Analysis::Skipped);
     }
     let mut enriched = batch.clone();
     for item in &mut enriched {
@@ -301,28 +455,24 @@ fn analyze(
                 Err(e) => {
                     db.status(&item.scope, "Failed", &format!("附件未处理：{e}"))?;
                     // Leave this item pending: never mark a partially read attachment complete.
-                    report.failures.push(format!("{}: 附件未处理", item.scope));
-                    return Ok(());
+                    return Ok(Analysis::Held(format!("{}: 附件未处理：{e}", item.scope)));
                 }
             }
         }
     }
     let mut events = match crate::deepseek::extract(s, key, &enriched, &db.events()?) {
         Ok(e) => e,
-        Err(e) => {
-            report.failures.push(format!("分析未完成：{e}"));
-            return Ok(());
-        }
+        Err(e) => return Ok(Analysis::Held(e.to_string())),
     };
     // Permissions can change while the network request is in flight.
     let current = Settings::load(paths)?;
     if batch.iter().any(|i| !scope_allowed(i, &current)) {
-        return Ok(());
+        return Ok(Analysis::Skipped);
     }
     connectors::apply_mooc_completion(&mut events, &batch);
     db.commit_analysis(&batch, &events)?;
     report.events += events.len();
-    Ok(())
+    Ok(Analysis::Committed)
 }
 fn sync_mooc_completion(db: &Store) -> Result<()> {
     let items = db.all_items()?;
