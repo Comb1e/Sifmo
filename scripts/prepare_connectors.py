@@ -83,11 +83,34 @@ def prepare(provider):
         text = text.replace('all_msgs.sort_by_key(|m| std::cmp::Reverse(m["timestamp"].as_i64().unwrap_or(0)));', 'all_msgs.sort_by_key(|m| std::cmp::Reverse((m["timestamp"].as_i64().unwrap_or(0), m["local_id"].as_i64().unwrap_or(0))));')
         query.write_text(text, encoding="utf-8")
         # Group picker: id and display name only. No message text, summaries, or private chats.
-        replace(query, "// ─── 内部辅助函数", '''pub async fn q_groups(names: &Names, limit: usize) -> Result<Value> {
+        replace(query, "// ─── 内部辅助函数", '''pub(crate) fn is_current_wechat_group(local_type: i64, delete_flag: i64, in_room: i64, flag: i64) -> bool {
+    // wechat-profile: a room still joined is local_type 2, not deleted, is_in_chat_room 1, and flag bit 1.
+    // Leave writes is_in_chat_room = 2. Zero means the account is not in that room.
+    local_type == 2 && delete_flag == 0 && in_room == 1 && (flag & 2) != 0
+}
+
+#[cfg(test)]
+mod current_group_tests {
+    use super::is_current_wechat_group;
+
+    #[test]
+    fn joined_room_is_kept_and_left_rooms_are_not() {
+        assert!(is_current_wechat_group(2, 0, 1, 2));
+        assert!(is_current_wechat_group(2, 0, 1, 3));
+        assert!(!is_current_wechat_group(2, 0, 2, 2));
+        assert!(!is_current_wechat_group(2, 0, 0, 2));
+        assert!(!is_current_wechat_group(1, 0, 1, 2));
+        assert!(!is_current_wechat_group(2, 1, 1, 2));
+        assert!(!is_current_wechat_group(2, 0, 1, 1));
+        assert!(!is_current_wechat_group(2, 0, 1, 0));
+    }
+}
+
+pub async fn q_groups(names: &Names, limit: usize) -> Result<Value> {
     let mut groups: Vec<Value> = names
         .map
         .iter()
-        .filter(|(username, _)| username.ends_with("@chatroom"))
+        .filter(|(username, _)| names.current_groups.contains(username.as_str()))
         .map(|(username, display)| json!({ "username": username, "display": display.trim() }))
         .collect();
     groups.sort_by(|a, b| a["display"].as_str().unwrap_or("").cmp(b["display"].as_str().unwrap_or("")));
@@ -97,6 +120,114 @@ def prepare(provider):
 }
 
 // ─── 内部辅助函数''')
+        replace(
+            query,
+            '''pub struct Names {
+    /// username -> display_name
+    pub map: HashMap<String, String>,
+''',
+            '''pub struct Names {
+    /// username -> display_name
+    pub map: HashMap<String, String>,
+    /// Chat rooms the account is still in. Left rooms remain in contact until this says otherwise.
+    pub current_groups: HashSet<String>,
+''',
+        )
+        replace(
+            query,
+            '''        let rows: Vec<(String, String, String, i64)> = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
+            let mut stmt =
+                conn.prepare("SELECT username, nick_name, remark, verify_flag FROM contact")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1).unwrap_or_default(),
+                        row.get::<_, String>(2).unwrap_or_default(),
+                        row.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await??;
+
+        for (uname, nick, remark, vf) in rows {''',
+            '''        let loaded: (Vec<(String, String, String, i64)>, HashSet<String>) = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
+            let mut stmt =
+                conn.prepare("SELECT username, nick_name, remark, verify_flag FROM contact")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1).unwrap_or_default(),
+                        row.get::<_, String>(2).unwrap_or_default(),
+                        row.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut membership = conn.prepare(
+                "SELECT username, local_type, delete_flag, is_in_chat_room, flag FROM contact WHERE username LIKE '%@chatroom'",
+            )?;
+            let mut current_groups = HashSet::new();
+            for row in membership.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1).unwrap_or(0),
+                    row.get::<_, i64>(2).unwrap_or(0),
+                    row.get::<_, i64>(3).unwrap_or(0),
+                    row.get::<_, i64>(4).unwrap_or(0),
+                ))
+            })? {
+                let (username, local_type, delete_flag, in_room, flag) = row?;
+                if is_current_wechat_group(local_type, delete_flag, in_room, flag) {
+                    current_groups.insert(username);
+                }
+            }
+            Ok::<_, anyhow::Error>((rows, current_groups))
+        })
+        .await??;
+        let (rows, found_groups) = loaded;
+        current_groups = found_groups;
+
+        for (uname, nick, remark, vf) in rows {''',
+        )
+        replace(
+            query,
+            '''    let mut map = HashMap::new();
+    let mut verify_flags: HashMap<String, i64> = HashMap::new();
+    if let Some(p) = path {''',
+            '''    let mut map = HashMap::new();
+    let mut verify_flags: HashMap<String, i64> = HashMap::new();
+    let mut current_groups = HashSet::new();
+    if let Some(p) = path {''',
+        )
+        replace(
+            query,
+            '''        msg_db_keys: Vec::new(),
+        biz_msg_db_keys: Vec::new(),
+        verify_flags,
+    })
+}''',
+            '''        msg_db_keys: Vec::new(),
+        biz_msg_db_keys: Vec::new(),
+        verify_flags,
+        current_groups,
+    })
+}''',
+        )
+        daemon = dest / "src" / "daemon" / "mod.rs"
+        replace(daemon, "use std::collections::HashMap;", "use std::collections::{HashMap, HashSet};")
+        replace(
+            daemon,
+            '''            verify_flags: HashMap::new(),
+        }''',
+            '''            verify_flags: HashMap::new(),
+            current_groups: HashSet::new(),
+        }''',
+        )
         ipc = dest / "src" / "ipc.rs"
         replace(ipc, '''    Contacts {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -465,33 +596,38 @@ fn open_group_info() -> Option<PathBuf> {
     plaintext_sqlite(&output).then_some(output)
 }
 
-fn list_named_groups(conn: &Connection, query: Option<&str>, contacts: &mut Vec<Contact>) -> Result<()> {
-    let names = group_display_names();
+fn current_group_ids() -> Result<Vec<String>> {
+    let path = open_group_info().context("没有找到 group_info.db，不能列出仍在的群")?;
+    let conn = Connection::open(&path).context("打不开 group_info.db")?;
+    if !table_exists(&conn, "group_list")? {
+        anyhow::bail!("group_info.db 没有当前群列表");
+    }
+    let mut stmt = conn.prepare(r#"SELECT "60001" FROM group_list WHERE "60001" IS NOT NULL"#)?;
+    let mut rows = stmt.query([])?;
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
-    for id in names.keys() {
+    while let Some(row) = rows.next()? {
+        let id = match row.get_ref(0) {
+            Ok(rusqlite::types::ValueRef::Integer(value)) if value > 0 => value.to_string(),
+            Ok(rusqlite::types::ValueRef::Text(bytes)) => {
+                let text = String::from_utf8_lossy(bytes).trim().to_string();
+                if text.is_empty() || text == "0" || !text.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                text
+            }
+            _ => continue,
+        };
         if seen.insert(id.clone()) {
-            ids.push(id.clone());
+            ids.push(id);
         }
     }
-    if table_exists(conn, "group_msg_table")? {
-        let mut stmt = conn.prepare(
-            r#"SELECT DISTINCT CAST("40027" AS TEXT) FROM group_msg_table WHERE "40027" IS NOT NULL AND "40027" != 0"#,
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let Some(id) = row.get::<_, Option<String>>(0)? else {
-                continue;
-            };
-            let id = id.trim().to_string();
-            if id.is_empty() || id == "0" || !id.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            if seen.insert(id.clone()) {
-                ids.push(id);
-            }
-        }
-    }
+    Ok(ids)
+}
+
+fn list_named_groups(_conn: &Connection, query: Option<&str>, contacts: &mut Vec<Contact>) -> Result<()> {
+    let names = group_display_names();
+    let mut ids = current_group_ids()?;
     let needle = query.unwrap_or("").trim().to_lowercase();
     ids.sort_by(|left, right| {
         names

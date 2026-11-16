@@ -45,6 +45,9 @@ const REFRESH_GROK: u32 = 219;
 const CHAT_SETUP: u32 = 220;
 const GROK_AUTH: u32 = 221;
 const LIST_GROUPS: u32 = 222;
+const OPEN_GROUPS: u32 = 223;
+const GROUP_SEARCH: u32 = 224;
+const GROUP_LIST: u32 = 225;
 const SOURCE_SECTION: u32 = 230;
 const SOURCE_DONE: u32 = WM_APP + 3;
 const SAVE: u32 = 301;
@@ -147,6 +150,12 @@ struct App {
     course_window: HWND,
     course_list: HWND,
     course_rows: Vec<usize>,
+    group_window: HWND,
+    group_list: HWND,
+    group_search: HWND,
+    group_caption: HWND,
+    group_account: Option<(String, String)>,
+    group_rows: Vec<usize>,
 }
 static mut APP: *mut App = std::ptr::null_mut();
 fn color(hex: &str) -> COLORREF {
@@ -353,6 +362,12 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             course_window: HWND::default(),
             course_list: HWND::default(),
             course_rows: vec![],
+            group_window: HWND::default(),
+            group_list: HWND::default(),
+            group_search: HWND::default(),
+            group_caption: HWND::default(),
+            group_account: None,
+            group_rows: vec![],
         });
         APP = Box::into_raw(state);
         for class in [
@@ -361,6 +376,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             "LightCalendarSettings",
             "LightCalendarForm",
             "LightCalendarCourses",
+            "LightCalendarGroups",
         ] {
             let class_name = wide(class);
             let wc = WNDCLASSW {
@@ -577,6 +593,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_COMMAND => {
             let id = (w.0 & 0xffff) as u32;
+            if id == GROUP_SEARCH && (w.0 >> 16) as u32 == EN_CHANGE {
+                refresh_group_list();
+                return LRESULT(0);
+            }
             if id == 700 && (w.0 >> 16) as u32 == LBN_DBLCLK {
                 let _ = edit_selected_source();
             } else if let Err(e) = command(hwnd, id) {
@@ -644,6 +664,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             .into();
             refresh_source_list();
             refresh_course_list();
+            refresh_group_list();
             if w.0 != 0 || l.0 as u32 == PREPARE_ACCOUNT || l.0 as u32 == LIST_GROUPS {
                 let scope = source_work_scope(l.0 as u32);
                 if let Ok(statuses) = app().db.statuses() {
@@ -714,6 +735,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 PostQuitMessage(0);
             }
             LRESULT(0)
+        }
+        WM_NOTIFY => {
+            let header = &*(l.0 as *const NMHDR);
+            if header.hwndFrom == app().group_list && header.code == NM_DBLCLK {
+                let view = &*(l.0 as *const NMLISTVIEW);
+                if view.iItem >= 0 {
+                    if let Err(error) = toggle_selected_group() {
+                        notify(hwnd, &error.to_string());
+                    }
+                }
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let dc = HDC(w.0 as *mut _);
@@ -1658,8 +1693,7 @@ fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
             (EDIT_SOURCE, "编辑账户"),
             (PREPARE_ACCOUNT, "准备账户"),
             (CHAT_SETUP, "连接器配置"),
-            (LIST_GROUPS, "获取群列表"),
-            (TOGGLE_SOURCE, "监视 / 取消"),
+            (OPEN_GROUPS, "群聊"),
         ],
         3 => &[
             (COURSE_PICKER, "选择提醒课程"),
@@ -1754,8 +1788,8 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
     }
     let note = match a.settings_section {
         0 => "API Key 由 Windows 保护。更换快捷键后立即生效。",
-        1 => "点「准备账户」查找 db_storage、验证、初始化并列出群。点选后监视。首次从最早读到现在，之后只读未读消息。",
-        2 => "点「准备账户」。不必事先打开 QQ，程序会自己启动并读取密钥。点选后监视。首次从最早读到现在，之后只读未读消息。",
+        1 => "账户在这一页。群聊在单独的窗口里按名称查找，只列出仍在的群。",
+        2 => "账户在这一页。群聊在单独的窗口里按名称查找。已退出的群不列出。",
         3 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
         4 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
         _ => "优先读取官方来源。来源异常时保留已保存的事件。",
@@ -2144,8 +2178,6 @@ unsafe fn refresh_source_list() {
     a.source_keys.clear();
     let statuses = a.db.statuses().unwrap_or_default();
     let accounts = a.settings.chat_accounts.clone();
-    let groups = a.settings.groups.clone();
-    let zone = chrono_tz::Asia::Shanghai;
     let mut entries: Vec<(String, usize, String, String)> = Vec::new();
     if a.settings_section == 1 || a.settings_section == 2 {
         let provider = if a.settings_section == 1 {
@@ -2153,7 +2185,6 @@ unsafe fn refresh_source_list() {
         } else {
             "qq"
         };
-        let mut shown = Vec::new();
         for (i, account) in accounts.iter().enumerate() {
             if account.provider != provider {
                 continue;
@@ -2162,7 +2193,7 @@ unsafe fn refresh_source_list() {
                 "account".into(),
                 i,
                 format!(
-                    "账户 · {} · {}",
+                    "{} · {}",
                     account.account,
                     if account.sha256.is_empty() {
                         "未验证"
@@ -2171,48 +2202,6 @@ unsafe fn refresh_source_list() {
                     }
                 ),
                 account.scope(),
-            ));
-            let mut indexes: Vec<usize> = groups
-                .iter()
-                .enumerate()
-                .filter(|(_, group)| {
-                    group.provider == account.provider && group.account == account.account
-                })
-                .map(|(index, _)| index)
-                .collect();
-            indexes.sort_by_key(|index| groups[*index].name.clone());
-            for index in indexes {
-                shown.push(index);
-                let group = &groups[index];
-                let read = a.db.chat_cursor(&group.scope()).ok().flatten();
-                entries.push((
-                    "group".into(),
-                    index,
-                    format!(
-                        "{} · {} · {}",
-                        if group.enabled { "监视" } else { "未监视" },
-                        group.name,
-                        crate::connectors::format_chat_read(read.as_ref(), zone)
-                    ),
-                    group.scope(),
-                ));
-            }
-        }
-        for (index, group) in groups.iter().enumerate() {
-            if group.provider != provider || shown.contains(&index) {
-                continue;
-            }
-            let read = a.db.chat_cursor(&group.scope()).ok().flatten();
-            entries.push((
-                "group".into(),
-                index,
-                format!(
-                    "{} · {} · {}",
-                    if group.enabled { "监视" } else { "未监视" },
-                    group.name,
-                    crate::connectors::format_chat_read(read.as_ref(), zone)
-                ),
-                group.scope(),
             ));
         }
     }
@@ -2329,10 +2318,15 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         }
         GENERAL => show_general()?,
         ADD_GROUP => show_chat_account(None)?,
-        LIST_GROUPS => list_selected_groups()?,
+        OPEN_GROUPS => show_group_window()?,
+        LIST_GROUPS => list_selected_groups(hwnd)?,
         ADD_COURSE => show_course(None)?,
         EDIT_SOURCE => edit_selected_source()?,
         TOGGLE_SOURCE => {
+            if hwnd == app().group_window {
+                toggle_selected_group()?;
+                return Ok(());
+            }
             if let Some((kind, i)) = selection() {
                 let a = app();
                 match kind.as_str() {
@@ -3376,16 +3370,312 @@ fn prepared_error(notes: &str, error: anyhow::Error) -> anyhow::Error {
         anyhow::anyhow!("{notes}。{error}")
     }
 }
-unsafe fn list_selected_groups() -> Result<()> {
-    if app().busy {
-        bail!("正在读取或初始化，请等待当前任务完成");
+pub(crate) fn group_row_title(name: &str, conversation_id: &str, shared_name: bool) -> String {
+    let trimmed = name.trim();
+    let label = if trimmed.is_empty() {
+        conversation_id
+    } else {
+        trimmed
+    };
+    if shared_name && label != conversation_id {
+        format!("{label} · {conversation_id}")
+    } else {
+        label.to_string()
     }
+}
+pub(crate) fn group_name_matches(name: &str, query: &str) -> bool {
+    let query = query.trim();
+    query.is_empty() || name.to_lowercase().contains(&query.to_lowercase())
+}
+fn shared_group_name(groups: &[Group], group: &Group) -> bool {
+    let name = group.name.trim();
+    !name.is_empty()
+        && groups.iter().any(|other| {
+            other.provider == group.provider
+                && other.account == group.account
+                && other.conversation_id != group.conversation_id
+                && other.name.trim() == name
+        })
+}
+unsafe fn window_text(hwnd: HWND) -> String {
+    let mut buffer = vec![0u16; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+    let count = GetWindowTextW(hwnd, &mut buffer);
+    String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+}
+unsafe fn show_group_window() -> Result<()> {
     let selection = selection();
     let account = crate::chat_setup::selected_account(
-        selection.as_ref().map(|(k, i)| (k.as_str(), *i)),
+        selection
+            .as_ref()
+            .map(|(kind, index)| (kind.as_str(), *index)),
         &app().settings.chat_accounts,
     )?
     .clone();
+    if app().group_window.0.is_null() {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        })
+        .ok()?;
+        let h = create_window(
+            "LightCalendarGroups",
+            "日历 · 群聊",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            WS_EX_DLGMODALFRAME,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            920,
+            700,
+            Some(app().settings_window),
+        )?;
+        app().group_window = h;
+        app().group_caption =
+            control(h, "STATIC", "", 0, 24, 18, 860, 28, WINDOW_STYLE::default())?;
+        app().group_search = control(
+            h,
+            "EDIT",
+            "",
+            GROUP_SEARCH,
+            24,
+            54,
+            420,
+            34,
+            WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        )?;
+        let cue = wide("查找群聊名称");
+        SendMessageW(
+            app().group_search,
+            EM_SETCUEBANNER,
+            WPARAM(0),
+            LPARAM(cue.as_ptr() as isize),
+        );
+        control(
+            h,
+            "BUTTON",
+            "监视 / 取消",
+            TOGGLE_SOURCE,
+            460,
+            54,
+            160,
+            34,
+            WS_TABSTOP,
+        )?;
+        control(
+            h,
+            "BUTTON",
+            "刷新群列表",
+            LIST_GROUPS,
+            636,
+            54,
+            180,
+            34,
+            WS_TABSTOP,
+        )?;
+        let list = control(
+            h,
+            "SysListView32",
+            "",
+            GROUP_LIST,
+            24,
+            104,
+            860,
+            520,
+            WS_BORDER | WS_TABSTOP | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS),
+        )?;
+        app().group_list = list;
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            WPARAM(0),
+            LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize),
+        );
+        for (i, (label, width)) in [("群聊", 460), ("监视", 120), ("已读", 250)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut value = wide(label);
+            let column = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH,
+                cx: (width as f32 * dpi(h)) as i32,
+                pszText: windows::core::PWSTR(value.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                list,
+                LVM_INSERTCOLUMNW,
+                WPARAM(i),
+                LPARAM(&column as *const _ as isize),
+            );
+        }
+    }
+    let title = if account.provider == "qq" {
+        "日历 · QQ 群聊"
+    } else {
+        "日历 · 微信群聊"
+    };
+    let switched =
+        app().group_account.as_ref() != Some(&(account.provider.clone(), account.account.clone()));
+    app().group_account = Some((account.provider.clone(), account.account.clone()));
+    let _ = SetWindowTextW(app().group_window, PCWSTR(wide(title).as_ptr()));
+    let _ = SetWindowTextW(app().group_caption, PCWSTR(wide(&account.account).as_ptr()));
+    if switched {
+        let _ = SetWindowTextW(app().group_search, w!(""));
+    }
+    refresh_group_list();
+    let _ = ShowWindow(app().group_window, SW_SHOW);
+    let _ = SetForegroundWindow(app().group_window);
+    Ok(())
+}
+unsafe fn refresh_group_list() {
+    let list = app().group_list;
+    if list.0.is_null() {
+        return;
+    }
+    let Some((provider, account)) = app().group_account.clone() else {
+        return;
+    };
+    let query = window_text(app().group_search);
+    let selected = selected_group_index();
+    SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+    app().group_rows.clear();
+    let groups = app().settings.groups.clone();
+    let zone = chrono_tz::Asia::Shanghai;
+    let mut indexes: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| {
+            group.provider == provider
+                && group.account == account
+                && group_name_matches(&group.name, &query)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    indexes.sort_by(|left, right| {
+        groups[*left]
+            .name
+            .trim()
+            .cmp(groups[*right].name.trim())
+            .then(
+                groups[*left]
+                    .conversation_id
+                    .cmp(&groups[*right].conversation_id),
+            )
+    });
+    let mut restore = -1i32;
+    for (row, index) in indexes.into_iter().enumerate() {
+        let group = &groups[index];
+        if selected == Some(index) {
+            restore = row as i32;
+        }
+        let mut title = wide(&group_row_title(
+            &group.name,
+            &group.conversation_id,
+            shared_group_name(&groups, group),
+        ));
+        let item = LVITEMW {
+            mask: LVIF_TEXT,
+            iItem: row as i32,
+            pszText: windows::core::PWSTR(title.as_mut_ptr()),
+            ..Default::default()
+        };
+        SendMessageW(
+            list,
+            LVM_INSERTITEMW,
+            WPARAM(0),
+            LPARAM(&item as *const _ as isize),
+        );
+        let mut watch = wide(if group.enabled { "监视" } else { "未监视" });
+        let watch_item = LVITEMW {
+            iSubItem: 1,
+            pszText: windows::core::PWSTR(watch.as_mut_ptr()),
+            ..Default::default()
+        };
+        SendMessageW(
+            list,
+            LVM_SETITEMTEXTW,
+            WPARAM(row),
+            LPARAM(&watch_item as *const _ as isize),
+        );
+        let read = app().db.chat_cursor(&group.scope()).ok().flatten();
+        let mut read_label = wide(&crate::connectors::format_chat_read(read.as_ref(), zone));
+        let read_item = LVITEMW {
+            iSubItem: 2,
+            pszText: windows::core::PWSTR(read_label.as_mut_ptr()),
+            ..Default::default()
+        };
+        SendMessageW(
+            list,
+            LVM_SETITEMTEXTW,
+            WPARAM(row),
+            LPARAM(&read_item as *const _ as isize),
+        );
+        app().group_rows.push(index);
+    }
+    if restore >= 0 {
+        let state = LVITEMW {
+            stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+            state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+            ..Default::default()
+        };
+        SendMessageW(
+            list,
+            LVM_SETITEMSTATE,
+            WPARAM(restore as usize),
+            LPARAM(&state as *const _ as isize),
+        );
+    }
+}
+unsafe fn selected_group_index() -> Option<usize> {
+    let list = app().group_list;
+    if list.0.is_null() {
+        return None;
+    }
+    let row = SendMessageW(
+        list,
+        LVM_GETNEXTITEM,
+        WPARAM(usize::MAX),
+        LPARAM(LVNI_SELECTED as isize),
+    )
+    .0;
+    if row < 0 {
+        None
+    } else {
+        app().group_rows.get(row as usize).copied()
+    }
+}
+unsafe fn toggle_selected_group() -> Result<()> {
+    let Some(index) = selected_group_index() else {
+        bail!("请点选要监视的群");
+    };
+    let enabled = !app().settings.groups[index].enabled;
+    app().settings.groups[index].enabled = enabled;
+    app().settings.save(&app().paths)?;
+    refresh_group_list();
+    invalidate(app().widget);
+    invalidate(app().calendar);
+    Ok(())
+}
+unsafe fn list_selected_groups(hwnd: HWND) -> Result<()> {
+    if app().busy {
+        bail!("正在读取或初始化，请等待当前任务完成");
+    }
+    let account = if hwnd == app().group_window {
+        let (provider, id) = app().group_account.clone().context("请先打开群聊")?;
+        app()
+            .settings
+            .chat_accounts
+            .iter()
+            .find(|item| item.provider == provider && item.account == id)
+            .cloned()
+            .context("账户已变更")?
+    } else {
+        let selection = selection();
+        crate::chat_setup::selected_account(
+            selection.as_ref().map(|(k, i)| (k.as_str(), *i)),
+            &app().settings.chat_accounts,
+        )?
+        .clone()
+    };
     if account.sha256.is_empty() {
         bail!("请先点「准备账户」");
     }

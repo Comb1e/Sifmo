@@ -116,8 +116,10 @@ class ConnectorSetupTests(unittest.TestCase):
             connection.execute('CREATE TABLE group_detail_info_ver1 ("60001" INTEGER, "60007" TEXT)')
             connection.execute("INSERT INTO group_detail_info_ver1 VALUES (10001, '旧名')")
             connection.execute("INSERT INTO group_detail_info_ver1 VALUES (10002, '只有名单')")
+            connection.execute("INSERT INTO group_detail_info_ver1 VALUES (10003, '已退出')")
             connection.execute("INSERT INTO group_list VALUES (10001, '课程群')")
             connection.execute("INSERT INTO group_list VALUES (10002, '只有名单')")
+            connection.execute("INSERT INTO group_list VALUES (10005, '课程群')")
             connection.commit()
         (self.profile / "config.toml").write_text(
             "db_path = " + json.dumps(str(database)) + "\n" + 'db_uin = "' + account + '"\n',
@@ -127,7 +129,11 @@ class ConnectorSetupTests(unittest.TestCase):
         self.assertEqual(listed.returncode, 0, listed.stderr.decode("utf8", "replace"))
         contacts = json.loads(listed.stdout)
         by_id = {item["id"]: item["name"] for item in contacts if item["kind"] == "group"}
-        self.assertEqual(by_id, {"group:10001": "课程群", "group:10002": "只有名单", "group:10003": "10003"})
+        self.assertEqual(
+            by_id,
+            {"group:10001": "课程群", "group:10002": "只有名单", "group:10005": "课程群"},
+        )
+        self.assertNotIn("group:10003", by_id)
         self.assertNotIn("group:u_not_a_group", by_id)
         history = self.invoke("qq", ["history", "group:10001", "--limit", "20", "--json"])
         self.assertEqual(history.returncode, 0, history.stderr.decode("utf8", "replace"))

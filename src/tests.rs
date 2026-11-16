@@ -1789,6 +1789,22 @@ fn chat_cursor_reads_from_the_earliest_message_then_only_unread() {
     );
 }
 #[test]
+fn group_rows_keep_unique_names_and_mark_a_shared_name() {
+    use crate::ui::{group_name_matches, group_row_title};
+    assert_eq!(group_row_title("课程群", "10001", false), "课程群");
+    assert_eq!(group_row_title(" 课程群 ", "10001", false), "课程群");
+    assert_eq!(group_row_title("课程群", "10001", true), "课程群 · 10001");
+    assert_eq!(group_row_title("课程群", "10005", true), "课程群 · 10005");
+    assert_eq!(group_row_title("", "10001", true), "10001");
+    assert_eq!(group_row_title("   ", "10001", true), "10001");
+    assert!(group_name_matches("课程群", ""));
+    assert!(group_name_matches("课程群", "  "));
+    assert!(group_name_matches("课程群", "课程"));
+    assert!(group_name_matches("Course", "course"));
+    assert!(!group_name_matches("课程群", "10001"));
+    assert!(!group_name_matches("课程群", "其他"));
+}
+#[test]
 fn group_lists_keep_exact_ids_and_existing_monitor_choices() {
     use crate::connectors::{merge_listed_groups, parse_group_list, ListedGroup};
     let qq = json!([

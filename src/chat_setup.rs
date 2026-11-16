@@ -21,7 +21,7 @@ pub fn selected_account<'a>(
     accounts: &'a [ChatAccount],
 ) -> Result<&'a ChatAccount> {
     let Some(("account", index)) = selection else {
-        bail!("请先添加账户，并单击列表中的账户，再验证、初始化或获取群列表");
+        bail!("请先添加账户，并单击列表中的账户，再准备账户或打开群聊");
     };
     accounts.get(index).context("账户已变更，请重新选择")
 }
