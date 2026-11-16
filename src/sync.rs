@@ -8,6 +8,16 @@ use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshScope {
+    All,
+    Wechat,
+    Qq,
+    Mooc,
+    Accounts,
+    Public,
+    Syxt,
+}
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Report {
     pub collected: usize,
@@ -77,6 +87,9 @@ fn record(
     Ok(())
 }
 pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
+    refresh_scoped(paths, settings, RefreshScope::All)
+}
+pub fn refresh_scoped(paths: &Paths, settings: &Settings, scope: RefreshScope) -> Result<Report> {
     let _update_lock = crate::process::UpdateLock::acquire(&paths.root)?;
     let mut db = Store::open(&paths.db())?;
     let mut phase = Phase::Idle;
@@ -84,11 +97,15 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
     db.set_meta("phase", "Collecting")?;
     let mut report = Report::default();
     let key = crate::platform::unprotect(paths).ok();
-    for g in settings.groups.iter().filter(|g| g.enabled) {
+    for g in settings
+        .groups
+        .iter()
+        .filter(|g| g.enabled && collects_chat(scope, &g.provider))
+    {
         let chat = connectors::Chat { group: g, settings };
-        let scope = chat.scope();
+        let chat_scope = chat.scope();
         let result = chat.collect(&db);
-        record(&mut db, &scope, result, &mut report)?;
+        record(&mut db, &chat_scope, result, &mut report)?;
         if g.provider == "wechat" {
             // The app's patched CLI uses its own profile/pipe. Never stop an unrelated daemon.
             let _ = crate::process::bounded(
@@ -105,27 +122,33 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
             );
         }
     }
-    for c in settings.courses.iter().filter(|c| c.enabled) {
-        let scope = format!("mooc:{}:{}", c.id, c.term_id);
-        let result = connectors::course(paths, c);
-        record(&mut db, &scope, result, &mut report)?;
+    if matches!(scope, RefreshScope::All | RefreshScope::Mooc) {
+        for c in settings.courses.iter().filter(|c| c.enabled) {
+            let course_scope = format!("mooc:{}:{}", c.id, c.term_id);
+            let result = connectors::course(paths, c);
+            record(&mut db, &course_scope, result, &mut report)?;
+        }
     }
-    for p in settings.public_sources.iter().filter(|p| p.enabled) {
-        let result = connectors::public(settings, p, key.as_deref());
-        record(&mut db, &p.id, result, &mut report)?;
+    if matches!(scope, RefreshScope::All | RefreshScope::Public) {
+        for p in settings.public_sources.iter().filter(|p| p.enabled) {
+            let result = connectors::public(settings, p, key.as_deref());
+            record(&mut db, &p.id, result, &mut report)?;
+        }
     }
-    if settings.accounts.codex {
-        store_account(
-            &mut db,
-            "Codex",
-            crate::accounts::codex(settings, paths),
-            &mut report,
-        )?;
+    if matches!(scope, RefreshScope::All | RefreshScope::Accounts) {
+        if settings.accounts.codex {
+            store_account(
+                &mut db,
+                "Codex",
+                crate::accounts::codex(settings, paths),
+                &mut report,
+            )?;
+        }
+        if settings.accounts.grok {
+            store_account(&mut db, "Grok", crate::accounts::grok(paths), &mut report)?;
+        }
     }
-    if settings.accounts.grok {
-        store_account(&mut db, "Grok", crate::accounts::grok(paths), &mut report)?;
-    }
-    if settings.syxt {
+    if settings.syxt && matches!(scope, RefreshScope::All | RefreshScope::Syxt) {
         record_syxt(&mut db, crate::syxt::collect(paths), &mut report)?;
     }
     phase.transition(Phase::Extracting)?;
@@ -133,7 +156,7 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
     let pending: Vec<_> = db
         .pending()?
         .into_iter()
-        .filter(|i| scope_allowed(i, settings))
+        .filter(|i| scope_selected(i, settings, scope))
         .collect();
     if !pending.is_empty() {
         if let Some(key) = key {
@@ -159,17 +182,22 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
                 .push("请在设置中保存 DeepSeek API Key；待分析内容已保留".into());
         }
     }
-    sync_mooc_completion(&db)?;
+    if matches!(scope, RefreshScope::All | RefreshScope::Mooc) {
+        sync_mooc_completion(&db)?;
+    }
     phase.transition(Phase::Committing)?;
     db.set_meta("phase", "Committing")?;
-    db.set_meta("last_refresh", &Utc::now().timestamp().to_string())?;
-    db.set_meta("last_report", &serde_json::to_string(&report)?)?;
+    if scope == RefreshScope::All {
+        db.set_meta("last_refresh", &Utc::now().timestamp().to_string())?;
+        db.set_meta("last_report", &serde_json::to_string(&report)?)?;
+    }
     phase.transition(Phase::Idle)?;
     db.set_meta("phase", "Idle")?;
     crate::platform::log(
         paths,
         &format!(
-            "refresh collected={} changed={} events={} failures={}",
+            "refresh scope={} collected={} changed={} events={} failures={}",
+            scope_name(scope),
             report.collected,
             report.changed,
             report.events,
@@ -178,6 +206,57 @@ pub fn refresh(paths: &Paths, settings: &Settings) -> Result<Report> {
     );
     paths.clean_tmp()?;
     Ok(report)
+}
+pub(crate) fn refresh_targets(settings: &Settings, scope: RefreshScope) -> bool {
+    match scope {
+        RefreshScope::All => true,
+        RefreshScope::Wechat => settings
+            .groups
+            .iter()
+            .any(|g| g.enabled && g.provider == "wechat"),
+        RefreshScope::Qq => settings
+            .groups
+            .iter()
+            .any(|g| g.enabled && g.provider == "qq"),
+        RefreshScope::Mooc => settings.courses.iter().any(|c| c.enabled),
+        RefreshScope::Accounts => settings.accounts.codex || settings.accounts.grok,
+        RefreshScope::Public => settings.public_sources.iter().any(|p| p.enabled),
+        RefreshScope::Syxt => settings.syxt,
+    }
+}
+pub(crate) fn scope_selected(item: &SourceItem, settings: &Settings, scope: RefreshScope) -> bool {
+    if !scope_allowed(item, settings) {
+        return false;
+    }
+    match scope {
+        RefreshScope::All => true,
+        RefreshScope::Wechat => item.scope.starts_with("wechat:"),
+        RefreshScope::Qq => item.scope.starts_with("qq:"),
+        RefreshScope::Mooc => item.id.starts_with("mooc:"),
+        RefreshScope::Public => !item.id.starts_with("chat:") && !item.id.starts_with("mooc:"),
+        RefreshScope::Accounts | RefreshScope::Syxt => false,
+    }
+}
+fn collects_chat(scope: RefreshScope, provider: &str) -> bool {
+    match scope {
+        RefreshScope::All => true,
+        RefreshScope::Wechat => provider == "wechat",
+        RefreshScope::Qq => provider == "qq",
+        RefreshScope::Mooc | RefreshScope::Accounts | RefreshScope::Public | RefreshScope::Syxt => {
+            false
+        }
+    }
+}
+fn scope_name(scope: RefreshScope) -> &'static str {
+    match scope {
+        RefreshScope::All => "all",
+        RefreshScope::Wechat => "wechat",
+        RefreshScope::Qq => "qq",
+        RefreshScope::Mooc => "mooc",
+        RefreshScope::Accounts => "accounts",
+        RefreshScope::Public => "public",
+        RefreshScope::Syxt => "syxt",
+    }
 }
 pub(crate) fn scope_allowed(item: &SourceItem, s: &Settings) -> bool {
     if item.id.starts_with("chat:") {

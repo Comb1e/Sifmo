@@ -358,6 +358,160 @@ fn attachment_cache_is_content_addressed() {
     assert!(db.attachment(&hash(b"different bytes")).unwrap().is_none());
 }
 #[test]
+fn qq_refresh_leaves_other_sources_queued() {
+    let mut settings = Settings::defaults();
+    for source in &mut settings.public_sources {
+        source.enabled = false;
+    }
+    settings.syxt = false;
+    assert!(!sync::refresh_targets(&settings, sync::RefreshScope::Qq));
+    assert!(!sync::refresh_targets(
+        &settings,
+        sync::RefreshScope::Wechat
+    ));
+    assert!(!sync::refresh_targets(&settings, sync::RefreshScope::Mooc));
+    assert!(!sync::refresh_targets(
+        &settings,
+        sync::RefreshScope::Accounts
+    ));
+    assert!(!sync::refresh_targets(
+        &settings,
+        sync::RefreshScope::Public
+    ));
+    assert!(!sync::refresh_targets(&settings, sync::RefreshScope::Syxt));
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::All));
+    settings.groups.push(Group {
+        provider: "qq".into(),
+        account: "10001".into(),
+        conversation_id: "888".into(),
+        name: "QQ 群".into(),
+        executable: "qq.exe".into(),
+        profile: "qq-profile".into(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    });
+    settings.groups.push(wechat_group("123@chatroom"));
+    settings.courses.push(Course {
+        id: "1".into(),
+        term_id: "2".into(),
+        name: "数学".into(),
+        url: "https://www.icourse163.org/learn/A-1?tid=2".into(),
+        enabled: false,
+    });
+    settings.public_sources.push(PublicSource {
+        id: "qq".into(),
+        name: "同名来源".into(),
+        url: "https://example.com/news".into(),
+        domains: vec!["example.com".into()],
+        query: String::new(),
+        enabled: true,
+    });
+    let mut qq = item("chat:qq-message", "明天交实验");
+    qq.scope = "qq:10001:888".into();
+    let mut wechat = item("chat:wechat-message", "微信里的截止");
+    wechat.scope = "wechat:wxid_fixture:123@chatroom".into();
+    let mut course = item("mooc:1:2", "课程作业");
+    course.scope = "mooc:1:2".into();
+    let mut bulletin = item("public:qq:listing", "模型发布");
+    bulletin.scope = "qq".into();
+    assert!(sync::scope_selected(&qq, &settings, sync::RefreshScope::Qq));
+    assert!(!sync::scope_selected(
+        &wechat,
+        &settings,
+        sync::RefreshScope::Qq
+    ));
+    assert!(!sync::scope_selected(
+        &course,
+        &settings,
+        sync::RefreshScope::Qq
+    ));
+    assert!(!sync::scope_selected(
+        &bulletin,
+        &settings,
+        sync::RefreshScope::Qq
+    ));
+    assert!(sync::scope_selected(
+        &wechat,
+        &settings,
+        sync::RefreshScope::Wechat
+    ));
+    assert!(!sync::scope_selected(
+        &qq,
+        &settings,
+        sync::RefreshScope::Wechat
+    ));
+    assert!(sync::scope_selected(
+        &bulletin,
+        &settings,
+        sync::RefreshScope::Public
+    ));
+    assert!(!sync::scope_selected(
+        &qq,
+        &settings,
+        sync::RefreshScope::Public
+    ));
+    assert!(!sync::scope_selected(
+        &course,
+        &settings,
+        sync::RefreshScope::Public
+    ));
+    assert!(!sync::scope_selected(
+        &qq,
+        &settings,
+        sync::RefreshScope::Accounts
+    ));
+    assert!(!sync::scope_selected(
+        &bulletin,
+        &settings,
+        sync::RefreshScope::Syxt
+    ));
+    assert!(sync::scope_selected(
+        &qq,
+        &settings,
+        sync::RefreshScope::All
+    ));
+    settings.groups[0].enabled = false;
+    assert!(!sync::scope_selected(
+        &qq,
+        &settings,
+        sync::RefreshScope::Qq
+    ));
+    assert!(!sync::refresh_targets(&settings, sync::RefreshScope::Qq));
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::Wechat));
+    settings.courses[0].enabled = true;
+    assert!(sync::scope_selected(
+        &course,
+        &settings,
+        sync::RefreshScope::Mooc
+    ));
+    assert!(!sync::scope_selected(
+        &course,
+        &settings,
+        sync::RefreshScope::Qq
+    ));
+    settings.courses[0].enabled = false;
+    assert!(!sync::refresh_targets(&settings, sync::RefreshScope::Mooc));
+    settings.accounts.grok = true;
+    assert!(sync::refresh_targets(
+        &settings,
+        sync::RefreshScope::Accounts
+    ));
+    settings.accounts.grok = false;
+    settings.accounts.codex = true;
+    assert!(sync::refresh_targets(
+        &settings,
+        sync::RefreshScope::Accounts
+    ));
+    settings.accounts.codex = false;
+    assert!(!sync::refresh_targets(
+        &settings,
+        sync::RefreshScope::Accounts
+    ));
+    settings.syxt = true;
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::Syxt));
+}
+#[test]
 fn group_revocation_excludes_pending_messages() {
     let mut s = Settings::defaults();
     let mut i = item("chat:i", "内容");
@@ -2941,12 +3095,29 @@ fn syxt_snapshot_rejects_a_login_page() {
 }
 
 #[test]
-fn syxt_page_connects_without_a_separate_read_button() {
-    let labels: Vec<_> = ui::section_commands(6)
+fn settings_pages_refresh_one_section_at_a_time() {
+    let refresh = ui::section_commands(2)[0].0;
+    assert!(ui::section_commands(0)
+        .iter()
+        .all(|(id, label)| *id != refresh && !label.contains("刷新")));
+    assert_eq!(ui::section_commands(1)[0], (refresh, "刷新微信"));
+    assert_eq!(ui::section_commands(2)[0], (refresh, "刷新 QQ"));
+    assert_eq!(ui::section_commands(3)[0], (refresh, "刷新课程"));
+    assert_eq!(ui::section_commands(4)[0], (refresh, "刷新账户"));
+    assert_eq!(ui::section_commands(5)[0], (refresh, "刷新公开活动"));
+    let accounts: Vec<_> = ui::section_commands(4)
         .iter()
         .map(|(_, label)| *label)
         .collect();
-    assert_eq!(labels, ["连接思源学堂", "启用 / 停用"]);
+    assert!(accounts.contains(&"读取 Codex 每周额度"));
+    assert!(accounts.contains(&"读取 Grok 重置时间"));
+    assert_eq!(
+        ui::section_commands(6)
+            .iter()
+            .map(|(_, label)| *label)
+            .collect::<Vec<_>>(),
+        ["刷新待办", "连接思源学堂", "启用 / 停用"]
+    );
 }
 
 #[test]

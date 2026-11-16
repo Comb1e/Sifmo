@@ -49,6 +49,7 @@ const OPEN_GROUPS: u32 = 223;
 const GROUP_SEARCH: u32 = 224;
 const GROUP_LIST: u32 = 225;
 const LOGIN_SYXT: u32 = 226;
+const REFRESH_SECTION: u32 = 227;
 const SOURCE_SECTION: u32 = 230;
 const SOURCE_DONE: u32 = WM_APP + 3;
 const SYXT_DONE: u32 = WM_APP + 4;
@@ -874,11 +875,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 a.accounts = db.accounts().unwrap_or_default();
                 a.db = db;
             }
-            a.message = if w.0 == 0 {
-                "已更新".into()
-            } else {
-                "更新未完成 · 查看来源状态".into()
-            };
+            a.message = finish_message(w.0 != 0, l.0).into();
             invalidate(a.widget);
             invalidate(a.calendar);
             refresh_source_list();
@@ -1589,8 +1586,111 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     }
     SelectClipRgn(dc, None);
 }
+fn section_scope(section: usize) -> Option<crate::sync::RefreshScope> {
+    match section {
+        1 => Some(crate::sync::RefreshScope::Wechat),
+        2 => Some(crate::sync::RefreshScope::Qq),
+        3 => Some(crate::sync::RefreshScope::Mooc),
+        4 => Some(crate::sync::RefreshScope::Accounts),
+        5 => Some(crate::sync::RefreshScope::Public),
+        6 => Some(crate::sync::RefreshScope::Syxt),
+        _ => None,
+    }
+}
+fn finish_message(failed: bool, tag: isize) -> &'static str {
+    match (failed, tag) {
+        (false, 1) => "微信已更新",
+        (false, 2) => "QQ 已更新",
+        (false, 3) => "课程已更新",
+        (false, 4) => "账户日期已更新",
+        (false, 5) => "公开活动已更新",
+        (false, _) => "已更新",
+        (true, 1) => "微信未完成 · 查看来源状态",
+        (true, 2) => "QQ 未完成 · 查看来源状态",
+        (true, 3) => "课程未完成 · 查看来源状态",
+        (true, 4) => "账户日期未完成 · 查看来源状态",
+        (true, 5) => "公开活动未完成 · 查看来源状态",
+        (true, _) => "更新未完成 · 查看来源状态",
+    }
+}
+fn idle_message(scope: crate::sync::RefreshScope) -> &'static str {
+    match scope {
+        crate::sync::RefreshScope::Wechat => "没有正在监视的微信群",
+        crate::sync::RefreshScope::Qq => "没有正在监视的 QQ 群",
+        crate::sync::RefreshScope::Mooc => "没有正在提醒的课程",
+        crate::sync::RefreshScope::Accounts => "账户自动读取已停用",
+        crate::sync::RefreshScope::Public => "没有已启用的公开来源",
+        crate::sync::RefreshScope::Syxt => "思源学堂已停用",
+        _ => "没有可刷新的内容",
+    }
+}
+fn working_message(scope: crate::sync::RefreshScope) -> &'static str {
+    match scope {
+        crate::sync::RefreshScope::Wechat => "正在读取微信…",
+        crate::sync::RefreshScope::Qq => "正在读取 QQ…",
+        crate::sync::RefreshScope::Mooc => "正在读取课程…",
+        crate::sync::RefreshScope::Accounts => "正在读取账户日期…",
+        crate::sync::RefreshScope::Public => "正在读取公开活动…",
+        _ => "正在收集更新…",
+    }
+}
+fn scope_tag(scope: crate::sync::RefreshScope) -> isize {
+    match scope {
+        crate::sync::RefreshScope::Wechat => 1,
+        crate::sync::RefreshScope::Qq => 2,
+        crate::sync::RefreshScope::Mooc => 3,
+        crate::sync::RefreshScope::Accounts => 4,
+        crate::sync::RefreshScope::Public => 5,
+        _ => 0,
+    }
+}
 unsafe fn start_refresh() {
     start_work(true, true);
+}
+unsafe fn start_section_refresh() {
+    let a = app();
+    if a.busy {
+        notify(a.settings_window, "请先完成当前连接或读取");
+        return;
+    }
+    let Some(scope) = section_scope(a.settings_section) else {
+        return;
+    };
+    if !crate::sync::refresh_targets(&a.settings, scope) {
+        a.message = idle_message(scope).into();
+        invalidate(a.settings_window);
+        invalidate(a.widget);
+        return;
+    }
+    if scope == crate::sync::RefreshScope::Syxt {
+        start_work(false, true);
+        return;
+    }
+    a.busy = true;
+    a.message = working_message(scope).into();
+    invalidate(a.widget);
+    invalidate(a.settings_window);
+    let paths = a.paths.clone();
+    let settings = a.settings.clone();
+    let hwnd = a.widget.0 as isize;
+    let tag = scope_tag(scope);
+    std::thread::spawn(move || {
+        let result = crate::sync::refresh_scoped(&paths, &settings, scope);
+        if result.is_err() {
+            platform::log(&paths, "refresh aborted; cached data retained");
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                FINISHED,
+                WPARAM(usize::from(
+                    result.as_ref().is_err()
+                        || result.is_ok_and(|report| !report.failures.is_empty()),
+                )),
+                LPARAM(tag),
+            );
+        }
+    });
 }
 unsafe fn start_session(refresh_boot: bool) {
     start_work(refresh_boot, app().settings.syxt);
@@ -1891,7 +1991,16 @@ pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)]
             (VERIFY_API, "验证 API"),
             (DATA_DIR, "打开数据目录"),
         ],
-        1 | 2 => &[
+        1 => &[
+            (REFRESH_SECTION, "刷新微信"),
+            (ADD_GROUP, "添加账户"),
+            (EDIT_SOURCE, "编辑账户"),
+            (PREPARE_ACCOUNT, "准备账户"),
+            (CHAT_SETUP, "连接器配置"),
+            (OPEN_GROUPS, "群聊"),
+        ],
+        2 => &[
+            (REFRESH_SECTION, "刷新 QQ"),
             (ADD_GROUP, "添加账户"),
             (EDIT_SOURCE, "编辑账户"),
             (PREPARE_ACCOUNT, "准备账户"),
@@ -1899,6 +2008,7 @@ pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)]
             (OPEN_GROUPS, "群聊"),
         ],
         3 => &[
+            (REFRESH_SECTION, "刷新课程"),
             (COURSE_PICKER, "选择提醒课程"),
             (LOGIN_MOOC, "连接 MOOC"),
             (ADD_COURSE, "添加课程链接"),
@@ -1906,6 +2016,7 @@ pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)]
             (TOGGLE_SOURCE, "提醒 / 静音"),
         ],
         4 => &[
+            (REFRESH_SECTION, "刷新账户"),
             (REFRESH_CODEX, "读取 Codex 每周额度"),
             (ACCOUNT_CODEX, "Codex 手动日期"),
             (BILLING, "连接订阅页面"),
@@ -1916,10 +2027,15 @@ pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)]
             (TOGGLE_SOURCE, "自动读取 / 停用"),
         ],
         5 => &[
+            (REFRESH_SECTION, "刷新公开活动"),
             (TOGGLE_SOURCE, "启用 / 停用来源"),
             (DATA_DIR, "编辑来源配置"),
         ],
-        _ => &[(LOGIN_SYXT, "连接思源学堂"), (TOGGLE_SOURCE, "启用 / 停用")],
+        _ => &[
+            (REFRESH_SECTION, "刷新待办"),
+            (LOGIN_SYXT, "连接思源学堂"),
+            (TOGGLE_SOURCE, "启用 / 停用"),
+        ],
     }
 }
 unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
@@ -2527,6 +2643,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         }
         MONTH => show_calendar()?,
         REFRESH => start_refresh(),
+        REFRESH_SECTION => start_section_refresh(),
         SETTINGS => show_settings()?,
         QUIT => {
             if app().busy {
