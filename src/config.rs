@@ -13,6 +13,10 @@ pub const SYXT_BROWSER_TIMEOUT_SECONDS: u64 = 45;
 /// WebVPN issues the login ticket as a session cookie. Keep a local copy this long
 /// so a later process, including one started after a program update, can reuse it.
 pub const SYXT_SESSION_COOKIE_SECONDS: u32 = 30 * 24 * 60 * 60;
+/// Public bulletins are kept only inside this many calendar months.
+pub const PUBLIC_LOOKBACK_MONTHS: u32 = 1;
+/// Chat, courses, and other collected items stop at this many calendar months.
+pub const OTHER_LOOKBACK_MONTHS: u32 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {

@@ -149,7 +149,7 @@ pub(crate) fn refresh_reporting(
                             "请在设置中保存 DeepSeek API Key；待分析内容已保留".into(),
                         ));
                     };
-                    analyze(paths, settings, api_key, store, batch, report)
+                    analyze_split(paths, settings, api_key, store, batch, report)
                 },
                 progress,
             )?;
@@ -178,11 +178,19 @@ pub(crate) fn refresh_reporting(
         .into_iter()
         .filter(|i| scope_selected(i, settings, scope) && shared_model_item(i))
         .collect();
+    let other_start =
+        connectors::lookback_date(Utc::now().timestamp(), crate::config::OTHER_LOOKBACK_MONTHS);
+    let (pending, stale): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .partition(|item| connectors::within_lookback(item, other_start));
+    if !stale.is_empty() {
+        db.commit_analysis(&stale, &[])?;
+    }
     if !pending.is_empty() {
         if let Some(key) = key {
             for batch in split_batches(pending, settings.batch_characters) {
                 if let Analysis::Held(message) =
-                    analyze(paths, settings, &key, &mut db, &batch, &mut report)?
+                    analyze_split(paths, settings, &key, &mut db, &batch, &mut report)?
                 {
                     report.failures.push(format!("分析未完成：{message}"));
                 }
@@ -333,6 +341,16 @@ pub(crate) fn settle_one_public(
         .into_iter()
         .filter(|item| item.scope == scope && scope_allowed(item, settings))
         .collect();
+    let start = connectors::lookback_date(
+        Utc::now().timestamp(),
+        crate::config::PUBLIC_LOOKBACK_MONTHS,
+    );
+    let (pending, stale): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .partition(|item| connectors::within_lookback(item, start));
+    if !stale.is_empty() {
+        db.commit_analysis(&stale, &[])?;
+    }
     if pending.is_empty() {
         if db.pending()?.into_iter().any(|item| item.scope == scope) {
             mark_public_incomplete(db, scope, "来源已变更", report)?;
@@ -426,6 +444,37 @@ fn split_batches(items: Vec<SourceItem>, limit: usize) -> Vec<Vec<SourceItem>> {
         batches.push(batch);
     }
     batches
+}
+fn analyze_split(
+    paths: &Paths,
+    s: &Settings,
+    key: &str,
+    db: &mut Store,
+    batch: &[SourceItem],
+    report: &mut Report,
+) -> Result<Analysis> {
+    if batch.is_empty() {
+        return Ok(Analysis::Skipped);
+    }
+    match analyze(paths, s, key, db, batch, report)? {
+        Analysis::Held(message) if batch.len() > 1 && !message.contains("附件未处理") => {
+            let mid = batch.len() / 2;
+            let left = analyze_split(paths, s, key, db, &batch[..mid], report)?;
+            let right = analyze_split(paths, s, key, db, &batch[mid..], report)?;
+            Ok(combine_analysis(left, right))
+        }
+        other => Ok(other),
+    }
+}
+fn combine_analysis(left: Analysis, right: Analysis) -> Analysis {
+    match left {
+        Analysis::Held(message) => Analysis::Held(message),
+        Analysis::Committed => match right {
+            Analysis::Held(message) => Analysis::Held(message),
+            _ => Analysis::Committed,
+        },
+        Analysis::Skipped => right,
+    }
 }
 fn analyze(
     paths: &Paths,

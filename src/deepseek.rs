@@ -48,9 +48,11 @@ pub fn extract(
         .as_str()
         .context("模型未返回 JSON 内容")?;
     let result: Value = serde_json::from_str(content)?;
-    let mut events: Vec<Event> =
+    let events: Vec<Event> =
         serde_json::from_value(result.get("events").context("模型缺少 events")?.clone())?;
-    for (index, e) in events.iter_mut().enumerate() {
+    let mut kept = Vec::new();
+    let mut date_error = None;
+    for (index, mut e) in events.into_iter().enumerate() {
         if e.source_ids.is_empty()
             || e.source_ids
                 .iter()
@@ -80,9 +82,18 @@ pub fn extract(
         if e.uncertain && e.status == "active" {
             e.status = "review".into();
         }
-        e.validate()?;
+        if let Err(error) = e.validate() {
+            date_error = Some(error);
+            continue;
+        }
+        kept.push(e);
     }
-    Ok(events)
+    if kept.is_empty() {
+        if let Some(error) = date_error {
+            return Err(error);
+        }
+    }
+    Ok(kept)
 }
 pub fn attachment_text(
     s: &Settings,

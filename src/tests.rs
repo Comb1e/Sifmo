@@ -583,11 +583,13 @@ fn public_row_updates_after_that_source_is_analyzed() {
             {
                 let mut item = item("public:alpha:a", "一二三四");
                 item.scope = "alpha".into();
+                item.timestamp = 0;
                 item
             },
             {
                 let mut item = item("public:alpha:b", "五六七八");
                 item.scope = "alpha".into();
+                item.timestamp = 0;
                 item
             },
         ])),
@@ -630,6 +632,7 @@ fn public_row_updates_after_that_source_is_analyzed() {
     let beta = {
         let mut item = item("public:beta:a", "已发布");
         item.scope = "beta".into();
+        item.timestamp = 0;
         item
     };
     let failures = report.failures.len();
@@ -686,6 +689,7 @@ fn public_row_updates_after_that_source_is_analyzed() {
     let delta = {
         let mut item = item("public:delta:a", "待分析");
         item.scope = "delta".into();
+        item.timestamp = 0;
         item
     };
     run(
@@ -711,6 +715,7 @@ fn public_row_updates_after_that_source_is_analyzed() {
     let long = {
         let mut item = item("public:long:a", "一二三四五");
         item.scope = "long".into();
+        item.timestamp = 0;
         item
     };
     let mut widths = Vec::new();
@@ -740,6 +745,7 @@ fn public_row_updates_after_that_source_is_analyzed() {
     let omega = {
         let mut item = item("public:omega:a", "停用来源");
         item.scope = "omega".into();
+        item.timestamp = 0;
         item
     };
     run(
@@ -2836,7 +2842,7 @@ fn chat_cursor_reads_from_the_earliest_message_then_only_unread() {
     use crate::connectors::{advance_chat_cursor, format_chat_read, next_chat_window};
     use crate::store::ChatCursor;
     let zone = chrono_tz::Asia::Shanghai;
-    let first = next_chat_window(None, 200);
+    let first = next_chat_window(None, 200, 0);
     assert_eq!((first.since, first.until), (0, 200));
     let open = advance_chat_cursor(None, 200, &[], true);
     assert_eq!(open.covered_through, 200);
@@ -2853,7 +2859,7 @@ fn chat_cursor_reads_from_the_earliest_message_then_only_unread() {
             held_through: Some(100),
         }
     );
-    let older = next_chat_window(Some(&partial), 900);
+    let older = next_chat_window(Some(&partial), 900, 0);
     assert_eq!((older.since, older.until), (0, 49));
     assert_ne!(older.since, -24 * 3600);
     let again = advance_chat_cursor(Some(&partial), 49, &[20, 40], false);
@@ -2866,7 +2872,12 @@ fn chat_cursor_reads_from_the_earliest_message_then_only_unread() {
     let finished = advance_chat_cursor(Some(&partial), 49, &[10, 40], true);
     assert_eq!(finished.covered_through, 100);
     assert!(finished.pending_before.is_none());
-    let next = next_chat_window(Some(&finished), 300);
+    let next = next_chat_window(Some(&finished), 300, 0);
+    let bounded = next_chat_window(None, 900, 100);
+    assert_eq!((bounded.since, bounded.until), (100, 900));
+    let stopped = next_chat_window(Some(&partial), 900, 80);
+    assert_eq!((stopped.since, stopped.until), (80, 49));
+    assert!(stopped.until < stopped.since);
     assert_eq!((next.since, next.until), (100, 300));
     assert_ne!(next.since, 100 - 24 * 3600);
     let stamp = 1_767_225_600;
@@ -2895,6 +2906,120 @@ fn chat_cursor_reads_from_the_earliest_message_then_only_unread() {
         ),
         format!("已读到 {label}，更早的仍在读取")
     );
+}
+#[test]
+fn lookback_keeps_one_public_month_and_one_year_of_the_rest() {
+    use chrono::TimeZone;
+    let zone = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let now = zone
+        .with_ymd_and_hms(2026, 11, 16, 12, 0, 0)
+        .unwrap()
+        .timestamp();
+    let public_start = connectors::lookback_date(now, crate::config::PUBLIC_LOOKBACK_MONTHS);
+    let other_start = connectors::lookback_date(now, crate::config::OTHER_LOOKBACK_MONTHS);
+    assert_eq!(public_start, NaiveDate::from_ymd_opt(2026, 10, 16).unwrap());
+    assert_eq!(other_start, NaiveDate::from_ymd_opt(2025, 11, 16).unwrap());
+    let at = |year, month, day| {
+        zone.with_ymd_and_hms(year, month, day, 0, 0, 0)
+            .unwrap()
+            .timestamp()
+    };
+    let dated = |id: &str, year, month, day| {
+        let mut sample = item(id, "公告");
+        sample.timestamp = at(year, month, day);
+        sample
+    };
+    let boundary = dated("public:boundary", 2026, 10, 16);
+    let day_before = dated("public:before", 2026, 10, 15);
+    let year_boundary = dated("chat:year", 2025, 11, 16);
+    let year_before = dated("chat:before", 2025, 11, 15);
+    assert!(connectors::within_lookback(&boundary, public_start));
+    assert!(!connectors::within_lookback(&day_before, public_start));
+    assert!(connectors::within_lookback(&day_before, other_start));
+    assert!(connectors::within_lookback(&year_boundary, other_start));
+    assert!(!connectors::within_lookback(&year_before, other_start));
+    assert!(!connectors::within_lookback(&year_before, public_start));
+    let mut october = item("public:october", "公告");
+    october.timestamp = 0;
+    october.title = "2026 年 10 月".into();
+    let mut september = item("public:september", "公告");
+    september.timestamp = 0;
+    september.title = "2026 年 9 月".into();
+    let mut february = item("public:february", "公告");
+    february.timestamp = 0;
+    february.title = "2026 年 2 月".into();
+    let mut undated = item("public:plain", "公告");
+    undated.timestamp = 0;
+    undated.title = "发布说明".into();
+    assert!(connectors::within_lookback(&october, public_start));
+    assert!(!connectors::within_lookback(&september, public_start));
+    assert!(!connectors::within_lookback(&february, public_start));
+    assert!(connectors::within_lookback(&undated, public_start));
+
+    let mut settings = Settings::defaults();
+    for source in &mut settings.public_sources {
+        source.enabled = false;
+    }
+    settings.public_sources.push(PublicSource {
+        id: "news".into(),
+        name: "新闻".into(),
+        url: "https://news.example/news".into(),
+        domains: vec!["news.example".into()],
+        query: String::new(),
+        enabled: true,
+    });
+    let mut db = store();
+    let floor = connectors::lookback_floor(chrono::Utc::now().timestamp(), 1);
+    let mut recent = item("public:news:new", "新公告");
+    recent.scope = "news".into();
+    recent.timestamp = floor;
+    let mut old = item("public:news:old", "旧公告");
+    old.scope = "news".into();
+    old.timestamp = floor - 24 * 3600;
+    let mut chat = item("chat:month", "一个月前的群消息");
+    chat.scope = "qq:1:2".into();
+    chat.timestamp = old.timestamp;
+    db.enqueue(std::slice::from_ref(&chat)).unwrap();
+    let mut seen = Vec::new();
+    let mut report = sync::Report::default();
+    sync::settle_one_public(
+        &mut db,
+        &mut report,
+        sync::PublicJob {
+            settings: &settings,
+            scope: "news",
+            key: Some("key"),
+        },
+        Ok(connectors::Collected {
+            items: vec![recent, old],
+            checkpoint: 10,
+            chat_cursor: None,
+            note: String::new(),
+        }),
+        &mut |store, batch, _| {
+            seen.extend(batch.iter().map(|sample| sample.id.clone()));
+            store.commit_analysis(batch, &[])?;
+            Ok(sync::Analysis::Committed)
+        },
+        &mut || {},
+    )
+    .unwrap();
+    assert_eq!(seen, ["public:news:new"]);
+    let pending: Vec<_> = db
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|sample| sample.id)
+        .collect();
+    assert_eq!(pending, ["chat:month"]);
+    let row = db
+        .statuses()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.0 == "news")
+        .unwrap();
+    assert_eq!(row.1, "Ok");
+    assert_eq!(row.2, "已分析");
 }
 #[test]
 fn group_rows_keep_unique_names_and_mark_a_shared_name() {

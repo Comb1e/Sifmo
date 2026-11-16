@@ -4,7 +4,7 @@ use crate::{
     store::{ChatCursor, Store},
 };
 use anyhow::{bail, Context, Result};
-use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Days, FixedOffset, Months, NaiveDate, TimeZone, Utc};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{fs, sync::OnceLock, time::Duration as Timeout};
@@ -19,20 +19,45 @@ pub struct ChatWindow {
     pub since: i64,
     pub until: i64,
 }
-pub fn next_chat_window(cursor: Option<&ChatCursor>, now: i64) -> ChatWindow {
+pub fn next_chat_window(cursor: Option<&ChatCursor>, now: i64, floor: i64) -> ChatWindow {
+    let floor = floor.max(0);
     match cursor {
         None => ChatWindow {
-            since: 0,
-            until: now,
+            since: floor,
+            until: now.max(floor),
         },
         Some(cursor) => ChatWindow {
-            since: cursor.covered_through.max(0),
+            since: cursor.covered_through.max(0).max(floor),
             until: cursor
                 .pending_before
                 .map(|bound| bound.saturating_sub(1))
                 .unwrap_or(now),
         },
     }
+}
+pub(crate) fn lookback_date(now: i64, months: u32) -> NaiveDate {
+    let today = shanghai_date(now).unwrap_or_else(|| Utc::now().date_naive());
+    today
+        .checked_sub_months(Months::new(months))
+        .unwrap_or(today)
+}
+pub(crate) fn lookback_floor(now: i64, months: u32) -> i64 {
+    let date = lookback_date(now, months);
+    shanghai_midnight(date.year() as u32, date.month(), date.day())
+}
+pub(crate) fn within_lookback(item: &SourceItem, start: NaiveDate) -> bool {
+    if item.timestamp > 0 {
+        return shanghai_date(item.timestamp).is_some_and(|day| day >= start);
+    }
+    match heading_horizon(&item.title) {
+        Some(day) => day >= start,
+        None => true,
+    }
+}
+fn shanghai_date(timestamp: i64) -> Option<NaiveDate> {
+    let offset = FixedOffset::east_opt(8 * 3600)?;
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|instant| instant.with_timezone(&offset).date_naive())
 }
 pub fn advance_chat_cursor(
     previous: Option<&ChatCursor>,
@@ -117,7 +142,17 @@ impl Connector for Chat<'_> {
         let scope = self.scope();
         let previous = db.chat_cursor(&scope)?;
         let until_now = Utc::now().timestamp();
-        let window = next_chat_window(previous.as_ref(), until_now);
+        let floor = lookback_floor(until_now, crate::config::OTHER_LOOKBACK_MONTHS);
+        let window = next_chat_window(previous.as_ref(), until_now, floor);
+        if window.until < window.since {
+            let cursor = advance_chat_cursor(previous.as_ref(), window.since, &[], true);
+            return Ok(Collected {
+                items: Vec::new(),
+                checkpoint: cursor.covered_through,
+                chat_cursor: Some(cursor),
+                note: "更早的记录已超出一年，不再追溯".into(),
+            });
+        }
         let since = window.since;
         let until = window.until;
         let date = since.to_string();
@@ -692,6 +727,8 @@ pub fn public(s: &Settings, source: &PublicSource, key: Option<&str>) -> Result<
     if items.is_empty() {
         bail!("该来源未返回可用内容（可能需要登录或页面已变更）");
     }
+    let start = lookback_date(now, crate::config::PUBLIC_LOOKBACK_MONTHS);
+    items.retain(|item| within_lookback(item, start));
     Ok(Collected {
         items,
         checkpoint: now,
@@ -1279,6 +1316,33 @@ fn article_path(url: &str) -> bool {
             "feed",
         ]
         .contains(&slug.as_str())
+}
+fn heading_horizon(title: &str) -> Option<NaiveDate> {
+    let found = bulletin_dates().find(title)?;
+    let value = found.as_str();
+    if !value.contains(['-', '年', '.']) && value.len() == 6 {
+        let year: i32 = value.get(..4)?.parse().ok()?;
+        let month: u32 = value.get(4..)?.parse().ok()?;
+        return month_end(year, month);
+    }
+    let numbers: Vec<u32> = Regex::new(r"\d+")
+        .unwrap()
+        .find_iter(value)
+        .filter_map(|part| part.as_str().parse().ok())
+        .collect();
+    if numbers.len() >= 3 {
+        return NaiveDate::from_ymd_opt(numbers[0] as i32, numbers[1], numbers[2]);
+    }
+    if numbers.len() == 2 {
+        return month_end(numbers[0] as i32, numbers[1]);
+    }
+    None
+}
+fn month_end(year: i32, month: u32) -> Option<NaiveDate> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    first
+        .checked_add_months(Months::new(1))?
+        .checked_sub_days(Days::new(1))
 }
 fn announcement_time(text: &str) -> i64 {
     let Some((start, end)) = dated_spans(text).into_iter().next() else {
