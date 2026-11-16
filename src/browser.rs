@@ -35,25 +35,51 @@ unsafe fn eval_script(web: &ICoreWebView2, script: &str) -> Result<serde_json::V
     hr?;
     serde_json::from_str(&text).context("页面返回无效数据")
 }
-unsafe fn store_syxt_session(paths: &Paths, web: &ICoreWebView2, value: &serde_json::Value) {
-    let body = value["body"].as_str().unwrap_or("").trim_start();
-    if value["ready"] != true
-        || value["login"] == true
-        || !(body.starts_with('{') || body.starts_with('['))
-    {
+fn session_ready(profile: &str, value: &serde_json::Value) -> bool {
+    if value["ready"] != true || value["login"] == true {
+        return false;
+    }
+    match profile {
+        "syxt" => {
+            let body = value["body"].as_str().unwrap_or("").trim_start();
+            body.starts_with('{') || body.starts_with('[')
+        }
+        "jwxt" => value["term"]
+            .as_str()
+            .is_some_and(|term| !term.trim().is_empty()),
+        _ => false,
+    }
+}
+unsafe fn store_saved_session(
+    paths: &Paths,
+    web: &ICoreWebView2,
+    profile: &str,
+    value: &serde_json::Value,
+) {
+    if !session_ready(profile, value) {
         return;
     }
-    let Ok(header) = syxt_cookie_header(web) else {
+    let (file, host, label) = match profile {
+        "syxt" => (
+            crate::syxt::session_file(paths),
+            crate::syxt::COOKIE_HOST,
+            "LightCalendar Syxt",
+        ),
+        "jwxt" => (
+            crate::jwxt::session_file(paths),
+            crate::jwxt::COOKIE_HOST,
+            "LightCalendar Jwxt",
+        ),
+        _ => return,
+    };
+    let url = format!("https://{host}/");
+    let Ok(header) = host_cookies(web, &url) else {
         return;
     };
     let Some(header) = crate::syxt::cookie_header(&header) else {
         return;
     };
-    let _ = crate::platform::seal(
-        crate::syxt::session_file(paths),
-        &header,
-        "LightCalendar Syxt",
-    );
+    let _ = crate::platform::seal(file, &header, label);
 }
 pub fn snapshot_failure(value: &serde_json::Value) -> Option<&str> {
     value
@@ -61,8 +87,13 @@ pub fn snapshot_failure(value: &serde_json::Value) -> Option<&str> {
         .and_then(|item| item.as_str())
         .filter(|text| !text.is_empty())
 }
-unsafe fn install_saved_syxt_cookies(paths: &Paths, web: &ICoreWebView2) {
-    let Ok(header) = crate::platform::unseal(&crate::syxt::session_file(paths)) else {
+unsafe fn install_saved_cookies(paths: &Paths, web: &ICoreWebView2, profile: &str) {
+    let (file, host) = match profile {
+        "syxt" => (crate::syxt::session_file(paths), crate::syxt::COOKIE_HOST),
+        "jwxt" => (crate::jwxt::session_file(paths), crate::jwxt::COOKIE_HOST),
+        _ => return,
+    };
+    let Ok(header) = crate::platform::unseal(&file) else {
         return;
     };
     let Ok(manager) = web
@@ -78,7 +109,7 @@ unsafe fn install_saved_syxt_cookies(paths: &Paths, web: &ICoreWebView2) {
     let Some(expiry) = crate::syxt::persisted_cookie_expiry(now, true, 0.0) else {
         return;
     };
-    let domain = wide(crate::syxt::COOKIE_HOST);
+    let domain = wide(host);
     let path = wide("/");
     for (name, value) in crate::syxt::cookie_pairs(&header) {
         let name_w = wide(&name);
@@ -98,11 +129,12 @@ unsafe fn install_saved_syxt_cookies(paths: &Paths, web: &ICoreWebView2) {
         let _ = manager.AddOrUpdateCookie(&cookie);
     }
 }
-unsafe fn syxt_cookie_header(web: &ICoreWebView2) -> Result<Vec<(String, String)>> {
+unsafe fn host_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<(String, String)>> {
     let manager = web.cast::<ICoreWebView2_2>()?.CookieManager()?;
     let (tx, rx) = mpsc::channel();
+    let url = wide(url);
     manager.GetCookies(
-        w!("https://webvpn.xjtu.edu.cn/"),
+        PCWSTR(url.as_ptr()),
         &GetCookiesCompletedHandler::create(Box::new(move |hr, cookies| {
             let _ = tx.send((hr, cookies));
             Ok(())
@@ -275,11 +307,11 @@ pub fn snapshot(
         })?;
         controller.SetIsVisible(true)?;
         web.Settings()?.SetAreDevToolsEnabled(false)?;
-        if profile == "syxt" {
-            // The profile directory survives an exe update, but WebVPN's ticket is a
+        if profile == "syxt" || profile == "jwxt" {
+            // The profile directory survives an exe update, but the login ticket is a
             // session cookie and a normal close deletes it. Put the saved ticket back
             // before navigation so this process is already logged in.
-            install_saved_syxt_cookies(paths, &web);
+            install_saved_cookies(paths, &web, profile);
         }
         let (tx, rx) = mpsc::channel();
         let mut token = 0;
@@ -358,8 +390,8 @@ pub fn snapshot(
                     latest
                 }
             };
-            if profile == "syxt" {
-                store_syxt_session(paths, &web, &value);
+            if profile == "syxt" || profile == "jwxt" {
+                store_saved_session(paths, &web, profile, &value);
             }
             Ok(value)
         })();

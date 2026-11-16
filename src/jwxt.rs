@@ -99,6 +99,9 @@ pub fn import(paths: &crate::config::Paths) -> Result<String> {
 }
 
 fn read_timetable(paths: &crate::config::Paths) -> Result<Value> {
+    if let Some(value) = timetable_from_saved_session(paths) {
+        return Ok(value);
+    }
     let bytes = process::bounded(
         &std::env::current_exe()?,
         &["--login".into(), "jwxt".into(), TIMETABLE_URL.into()],
@@ -109,6 +112,233 @@ fn read_timetable(paths: &crate::config::Paths) -> Result<Value> {
         8 * 1024 * 1024,
     )?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub const COOKIE_HOST: &str = "jwxt.xjtu.edu.cn";
+
+pub fn session_file(paths: &crate::config::Paths) -> std::path::PathBuf {
+    paths.profile("jwxt").join("session.protected")
+}
+
+/// Replay the sealed login with WinHTTP. A missing or rejected session returns
+/// nothing so the caller can open the login window. The cookie stays in the
+/// data directory and is not cleared by replacing the program.
+pub(crate) fn timetable_from_saved_session(paths: &crate::config::Paths) -> Option<Value> {
+    let path = session_file(paths);
+    let Ok(cookie) = crate::platform::unseal(&path) else {
+        return None;
+    };
+    if cookie.is_empty() {
+        return None;
+    }
+    let term = post_form(&cookie, "/jwapp/sys/wdkb/modules/jshkcb/dqxnxq.do", "").ok()?;
+    let term_body = String::from_utf8_lossy(&term.bytes).into_owned();
+    if auth_rejected(term.status, &term_body) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let schedule_term = match current_term(&term_body) {
+        Ok(term) => term,
+        Err(error) if error.to_string().contains("NeedsLogin") => {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let (year, semester) = term_query(&schedule_term)?;
+    let schedule = post_form(
+        &cookie,
+        "/jwapp/sys/wdkb/modules/xskcb/xskcb.do",
+        &format!("XNXQDM={}", form_escape(&schedule_term)),
+    )
+    .ok()?;
+    let schedule_body = String::from_utf8_lossy(&schedule.bytes).into_owned();
+    if auth_rejected(schedule.status, &schedule_body) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let start = post_form(
+        &cookie,
+        "/jwapp/sys/wdkb/modules/jshkcb/cxjcs.do",
+        &format!("XN={}&XQ={}", form_escape(&year), form_escape(&semester)),
+    )
+    .ok();
+    let start_body = start
+        .as_ref()
+        .filter(|response| {
+            !auth_rejected(response.status, &String::from_utf8_lossy(&response.bytes))
+        })
+        .map(|response| String::from_utf8_lossy(&response.bytes).into_owned());
+    let value = match timetable_from_bodies(
+        term.status,
+        &term_body,
+        schedule.status,
+        &schedule_body,
+        start_body.as_deref(),
+    ) {
+        Ok(value) => value,
+        Err(error) if error.to_string().contains("NeedsLogin") => {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let mut lines = term.set_cookies;
+    lines.extend(schedule.set_cookies);
+    if let Some(start) = start.as_ref().filter(|response| {
+        !auth_rejected(response.status, &String::from_utf8_lossy(&response.bytes))
+    }) {
+        lines.extend(start.set_cookies.clone());
+    }
+    if let Some(updated) = merge_set_cookies(&cookie, &lines) {
+        if updated != cookie {
+            let _ = crate::platform::seal(&path, &updated, "LightCalendar Jwxt");
+        }
+    }
+    Some(value)
+}
+
+fn post_form(cookie: &str, path: &str, body: &str) -> Result<crate::http::Response> {
+    http::request_without_redirect(
+        "POST",
+        &format!("https://{COOKIE_HOST}{path}"),
+        &[
+            (
+                "Accept",
+                "application/json, text/javascript, */*; q=0.01".into(),
+            ),
+            (
+                "Content-Type",
+                "application/x-www-form-urlencoded; charset=UTF-8".into(),
+            ),
+            ("Cookie", cookie.to_string()),
+        ],
+        body.as_bytes(),
+        20,
+        2_000_000,
+    )
+}
+
+pub(crate) fn auth_rejected(status: u32, body: &str) -> bool {
+    status == 401 || status == 403 || (300..400).contains(&status) || looks_like_login_page(body)
+}
+
+fn looks_like_login_page(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let head: String = trimmed.chars().take(1500).collect();
+    trimmed.starts_with('<') && (head.contains("登录") || head.contains("统一身份认证"))
+}
+
+fn current_term(body: &str) -> Result<String> {
+    let value: Value = serde_json::from_str(body).context("课表接口没有返回学期")?;
+    let term = value["datas"]["dqxnxq"]["rows"][0]["DM"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if term.is_empty() {
+        bail!("NeedsLogin: 没有读到本研课表。请在综合教学服务平台登录后再试");
+    }
+    Ok(term)
+}
+
+fn term_query(term: &str) -> Option<(String, String)> {
+    let mut parts = term.split('-');
+    let start = parts.next()?;
+    let end = parts.next()?;
+    let semester = parts.next()?;
+    if parts.next().is_some() || start.is_empty() || end.is_empty() || semester.is_empty() {
+        return None;
+    }
+    Some((format!("{start}-{end}"), semester.to_string()))
+}
+
+fn form_escape(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn timetable_from_bodies(
+    term_status: u32,
+    term_body: &str,
+    schedule_status: u32,
+    schedule_body: &str,
+    start_body: Option<&str>,
+) -> Result<Value> {
+    if auth_rejected(term_status, term_body) || auth_rejected(schedule_status, schedule_body) {
+        bail!("NeedsLogin: 没有读到本研课表。请在综合教学服务平台登录后再试");
+    }
+    let term = current_term(term_body)?;
+    let schedule: Value = serde_json::from_str(schedule_body).context("课表接口没有返回课程")?;
+    let source = schedule["datas"]["xskcb"]["rows"]
+        .as_array()
+        .context("课表接口没有返回课程")?;
+    let rows: Vec<Value> = source
+        .iter()
+        .take(300)
+        .map(|row| {
+            serde_json::json!({
+                "KCM": row["KCM"].as_str().unwrap_or(""),
+                "SKZC": match &row["SKZC"] {
+                    Value::String(text) => Value::String(text.clone()),
+                    Value::Array(items) => Value::Array(items.clone()),
+                    _ => Value::String(String::new()),
+                },
+                "SKXQ": row["SKXQ"].clone(),
+                "KSJC": row["KSJC"].clone(),
+                "JSJC": row["JSJC"].clone(),
+                "JASMC": row["JASMC"].as_str().unwrap_or(""),
+                "SKJS": row["SKJS"].as_str().unwrap_or(""),
+            })
+        })
+        .collect();
+    let term_start = start_body
+        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .and_then(|value| {
+            value["datas"]["cxjcs"]["rows"][0]["XQKSRQ"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "ready": true,
+        "login": false,
+        "term": term,
+        "termStart": term_start,
+        "rows": rows,
+    }))
+}
+
+/// Fold `Set-Cookie` lines into the sealed header. A line that is not a safe
+/// cookie is left out, and the previous value of that name stays.
+pub(crate) fn merge_set_cookies(header: &str, lines: &[String]) -> Option<String> {
+    let mut pairs = crate::syxt::cookie_pairs(header);
+    for line in lines {
+        let Some((name, rest)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = rest.split(';').next().unwrap_or("").trim();
+        if crate::syxt::cookie_header(&[(name.to_string(), value.to_string())]).is_none() {
+            continue;
+        }
+        if let Some(slot) = pairs.iter_mut().find(|(found, _)| found == name) {
+            slot.1 = value.to_string();
+        } else {
+            pairs.push((name.to_string(), value.to_string()));
+        }
+    }
+    crate::syxt::cookie_header(&pairs)
 }
 
 pub(crate) fn parse_term(term: &str) -> Result<(String, usize)> {

@@ -4085,11 +4085,91 @@ fn class_events(rows: &[serde_json::Value], now: &str) -> Vec<Event> {
 }
 
 #[test]
+fn jwxt_saved_session_parses_the_timetable_without_opening_a_browser() {
+    let term = r#"{"datas":{"dqxnxq":{"rows":[{"DM":"2026-2027-1"}]}}}"#;
+    let schedule = r#"{"datas":{"xskcb":{"rows":[
+        {"KCM":"登录设计","SKZC":"11","SKXQ":1,"KSJC":1,"JSJC":2,"JASMC":"主楼","SKJS":"张"},
+        {"KCM":"实验","SKZC":[0,1],"SKXQ":"3","KSJC":"5","JSJC":"6","JASMC":"","SKJS":""}
+    ]}}}"#;
+    let start = r#"{"datas":{"cxjcs":{"rows":[{"XQKSRQ":"2026-09-14 00:00:00"}]}}}"#;
+    let value = jwxt::timetable_from_bodies(200, term, 200, schedule, Some(start)).unwrap();
+    assert_eq!(value["ready"], true);
+    assert_eq!(value["login"], false);
+    assert_eq!(value["term"], "2026-2027-1");
+    assert_eq!(value["termStart"], "2026-09-14 00:00:00");
+    assert_eq!(value["rows"][0]["KCM"], "登录设计");
+    assert_eq!(value["rows"][0]["SKZC"], "11");
+    assert_eq!(value["rows"][1]["SKZC"][1], 1);
+    assert!(
+        jwxt::timetable_from_bodies(200, term, 200, schedule, None).unwrap()["termStart"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    let login =
+        jwxt::timetable_from_bodies(200, "<html>统一身份认证 登录</html>", 200, schedule, None)
+            .unwrap_err()
+            .to_string();
+    assert!(login.contains("NeedsLogin"));
+    let redirected = jwxt::timetable_from_bodies(302, "", 200, schedule, None)
+        .unwrap_err()
+        .to_string();
+    assert!(redirected.contains("NeedsLogin"));
+    let odd = jwxt::timetable_from_bodies(400, "not-json", 200, schedule, None)
+        .unwrap_err()
+        .to_string();
+    assert!(!odd.contains("NeedsLogin"));
+    let mut many = Vec::new();
+    for _ in 0..301 {
+        many.push(json!({"KCM":"课","SKZC":"1","SKXQ":1,"KSJC":1,"JSJC":1}));
+    }
+    let crowded = json!({"datas":{"xskcb":{"rows":many}}}).to_string();
+    assert_eq!(
+        jwxt::timetable_from_bodies(200, term, 200, &crowded, None).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        300
+    );
+    assert_eq!(
+        jwxt::merge_set_cookies(
+            "JSESSIONID=old; route=1",
+            &[
+                "JSESSIONID=new; Path=/; HttpOnly".into(),
+                "bad name=no".into(),
+                "MOD_AUTH_CAS=abc".into()
+            ]
+        )
+        .unwrap(),
+        "JSESSIONID=new; route=1; MOD_AUTH_CAS=abc"
+    );
+    assert_eq!(
+        jwxt::merge_set_cookies("route=1", &["JSESSIONID=a\nb; Path=/".into()]).unwrap(),
+        "route=1"
+    );
+    assert!(jwxt::merge_set_cookies("", &["JSESSIONID=a\nb".into()]).is_none());
+    let root = std::env::temp_dir().join(format!("calendar-jwxt-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = crate::config::Paths { root: root.clone() };
+    std::fs::create_dir_all(paths.profile("jwxt")).unwrap();
+    assert!(jwxt::timetable_from_saved_session(&paths).is_none());
+    assert_eq!(
+        jwxt::session_file(&paths),
+        paths.profile("jwxt").join("session.protected")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn timetable_uses_the_calendar_week_and_the_bell_schedule() {
     let script = jwxt::timetable_script();
     assert!(script.contains("/jwapp/sys/wdkb/modules/jshkcb/dqxnxq.do"));
     assert!(script.contains("/jwapp/sys/wdkb/modules/xskcb/xskcb.do"));
     assert!(script.contains("/jwapp/sys/wdkb/modules/jshkcb/cxjcs.do"));
+    assert!(script.contains("job.started = false"));
+    assert!(script.contains("JSON.parse"));
+    assert!(script.contains("AbortController"));
+    assert!(!script.contains("loginFailed"));
     assert!(!script.to_ascii_lowercase().contains("password"));
     assert_eq!(
         jwxt::parse_term("2026-2027-1").unwrap(),

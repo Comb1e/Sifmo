@@ -15,6 +15,7 @@ pub struct Response {
     pub bytes: Vec<u8>,
     pub grpc_status: Option<i64>,
     pub grpc_message: String,
+    pub set_cookies: Vec<String>,
 }
 pub fn request(
     method: &str,
@@ -23,6 +24,29 @@ pub fn request(
     body: &[u8],
     timeout: u32,
     limit: usize,
+) -> Result<Response> {
+    request_inner(method, url, headers, body, timeout, limit, true)
+}
+/// A caller that sends its own `Cookie` header uses this so the cookie cannot
+/// follow a redirect onto another host.
+pub fn request_without_redirect(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout: u32,
+    limit: usize,
+) -> Result<Response> {
+    request_inner(method, url, headers, body, timeout, limit, false)
+}
+fn request_inner(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout: u32,
+    limit: usize,
+    follow_redirects: bool,
 ) -> Result<Response> {
     let u = url::Url::parse(url)?;
     if u.scheme() != "https" {
@@ -74,9 +98,10 @@ pub fn request(
             bail!("HTTP 请求创建失败");
         }
         // Credentials must never follow a redirect to a different endpoint.
-        if headers
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("Authorization"))
+        if !follow_redirects
+            || headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("Authorization"))
         {
             let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             WinHttpSetOption(
@@ -162,8 +187,40 @@ pub fn request(
             bytes,
             grpc_status: header("grpc-status").parse().ok(),
             grpc_message: header("grpc-message"),
+            set_cookies: set_cookie_headers(req.0),
         })
     }
+}
+fn set_cookie_headers(request: *mut std::ffi::c_void) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut index = 0u32;
+    while values.len() < 32 {
+        let mut buffer = vec![0u16; 4096];
+        let mut size = (buffer.len() * 2) as u32;
+        let result = unsafe {
+            WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_SET_COOKIE,
+                None,
+                Some(buffer.as_mut_ptr() as *mut _),
+                &mut size,
+                &mut index,
+            )
+        };
+        if result.is_err() {
+            break;
+        }
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        let text = String::from_utf16_lossy(&buffer[..end]);
+        if text.is_empty() {
+            break;
+        }
+        values.push(text);
+    }
+    values
 }
 pub fn json(
     settings: &crate::config::Settings,
