@@ -155,17 +155,23 @@ impl Event {
     /// those two dates only. A deadline occupies its own date and does not fill the span.
     pub fn marks_on(&self, day: NaiveDate, zone: Tz) -> CalendarMark {
         let source_zone = self.timezone.parse().unwrap_or(zone);
-        let start = self
-            .start
-            .as_ref()
-            .and_then(|moment| calendar_day(moment, source_zone, zone));
-        let end = self
-            .end
-            .as_ref()
-            .and_then(|moment| calendar_day(moment, source_zone, zone));
+        let reset = self.category == Category::QuotaReset;
+        let start = if reset {
+            None
+        } else {
+            self.start
+                .as_ref()
+                .and_then(|moment| calendar_day(moment, source_zone, zone))
+        };
+        let end = if reset {
+            None
+        } else {
+            self.end
+                .as_ref()
+                .and_then(|moment| calendar_day(moment, source_zone, zone))
+        };
         let deadline = self
-            .deadline
-            .as_ref()
+            .shown_deadline()
             .and_then(|moment| calendar_day(moment, source_zone, zone));
         CalendarMark {
             start: start == Some(day),
@@ -175,7 +181,11 @@ impl Event {
     }
     /// One annotation for the card. `role` is the day's 开始 / 结束 mark.
     /// Without a role, a real span still reads 开始-结束 and a lone start reads 开始.
+    /// A quota reset is only a deadline, including rows saved earlier as a same-instant span.
     pub fn placement_note(&self, role: Option<&str>, zone: Tz) -> Option<String> {
+        if self.category == Category::QuotaReset {
+            return None;
+        }
         let role = match role {
             Some(role) => role,
             None if self.start.is_some() && self.end.is_some() => "开始-结束",
@@ -216,8 +226,7 @@ impl Event {
     pub fn completion_rank(&self) -> (u8, i64, String) {
         let tz = self.timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
         let deadline = self
-            .deadline
-            .as_ref()
+            .shown_deadline()
             .and_then(|m| m.timestamp(tz).ok())
             .unwrap_or(i64::MAX);
         (
@@ -227,8 +236,7 @@ impl Event {
         )
     }
     pub fn deadline_label(&self, zone: Tz) -> String {
-        self.deadline
-            .as_ref()
+        self.shown_deadline()
             .map(|m| {
                 if m.date_only {
                     format!("{} · 时间未注明", m.label(zone))
@@ -237,6 +245,18 @@ impl Event {
                 }
             })
             .unwrap_or_else(|| "未注明".into())
+    }
+    /// Deadline drawn on the card. Quota resets keep the cutoff even when an older
+    /// snapshot stored that instant as both the start and the end.
+    fn shown_deadline(&self) -> Option<&Moment> {
+        if self.category == Category::QuotaReset {
+            self.deadline
+                .as_ref()
+                .or(self.end.as_ref())
+                .or(self.start.as_ref())
+        } else {
+            self.deadline.as_ref()
+        }
     }
 }
 
@@ -349,9 +369,9 @@ impl AccountSnapshot {
                 ),
                 title: format!("{} · {} 重置", self.provider, q.label),
                 category: Category::QuotaReset,
-                start: Some(Moment::instant(q.resets_at)),
-                end: Some(Moment::instant(q.resets_at)),
-                deadline: None,
+                start: None,
+                end: None,
+                deadline: Some(Moment::instant(q.resets_at)),
                 quota_window_minutes: q.window_minutes,
                 timezone: default_zone(),
                 status: active(),

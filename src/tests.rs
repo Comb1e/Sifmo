@@ -480,6 +480,63 @@ fn codex_keeps_only_weekly_windows_in_any_bucket_position() {
     assert!(unknown.resets.is_empty());
 }
 #[test]
+fn quota_reset_is_labeled_as_a_deadline() {
+    let zone = chrono_tz::Asia::Shanghai;
+    let when = moment("2027-01-04 09:30").unwrap();
+    let resets_at = when.timestamp(zone).unwrap();
+    let snapshot = AccountSnapshot {
+        provider: "Codex".into(),
+        account: "test".into(),
+        resets: vec![Quota {
+            id: "weekly".into(),
+            label: "每周额度".into(),
+            resets_at,
+            window_minutes: Some(CODEX_WEEKLY_WINDOW_MINUTES),
+            used_percent: None,
+        }],
+        membership_date: moment("2027-02-01"),
+        membership_kind: "expiry".into(),
+        ..Default::default()
+    };
+    let events = snapshot.events();
+    let reset = events
+        .iter()
+        .find(|event| event.category == Category::QuotaReset)
+        .unwrap();
+    assert!(reset.start.is_none());
+    assert!(reset.end.is_none());
+    assert_eq!(reset.deadline_label(zone), "2027-01-04 09:30");
+    let day = date("2027-01-04");
+    let mark = reset.marks_on(day, zone);
+    assert!(mark.deadline);
+    assert!(!mark.start && !mark.end);
+    assert_eq!(mark.span_label(), None);
+    assert!(reset.placement_note(Some("开始-结束"), zone).is_none());
+    assert!(!reset.overlaps(date("2027-01-05"), date("2027-01-06"), zone));
+    assert_eq!(reset.completion_rank().1, resets_at);
+    let mut legacy = reset.clone();
+    legacy.deadline = None;
+    legacy.start = Some(when.clone());
+    legacy.end = Some(when);
+    assert!(legacy.marks_on(day, zone).deadline);
+    assert_eq!(legacy.marks_on(day, zone).span_label(), None);
+    assert_eq!(legacy.deadline_label(zone), "2027-01-04 09:30");
+    assert!(legacy.placement_note(None, zone).is_none());
+    assert_eq!(legacy.completion_rank().1, resets_at);
+    let membership = events
+        .iter()
+        .find(|event| event.category == Category::Membership)
+        .unwrap();
+    assert!(membership.deadline.is_none());
+    assert_eq!(
+        membership.marks_on(date("2027-02-01"), zone).span_label(),
+        Some("结束")
+    );
+    let span = event("2027-01-04 09:30", "2027-01-04 09:30");
+    assert_eq!(span.marks_on(day, zone).span_label(), Some("开始-结束"));
+    assert_eq!(span.deadline_label(zone), "未注明");
+}
+#[test]
 fn cached_short_codex_resets_are_hidden_but_grok_and_membership_remain() {
     let db = store();
     let mut a = AccountSnapshot {
