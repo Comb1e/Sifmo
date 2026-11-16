@@ -51,6 +51,7 @@ const GROUP_LIST: u32 = 225;
 const LOGIN_SYXT: u32 = 226;
 const SOURCE_SECTION: u32 = 230;
 const SOURCE_DONE: u32 = WM_APP + 3;
+const SYXT_DONE: u32 = WM_APP + 4;
 const SAVE: u32 = 301;
 const CANCEL: u32 = 302;
 const NEW_EVENT: u32 = 401;
@@ -146,6 +147,7 @@ struct App {
     calendar_completed: bool,
     review: bool,
     busy: bool,
+    refresh_pending: bool,
     message: String,
     instance: HINSTANCE,
     source_list: HWND,
@@ -391,6 +393,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             calendar_completed: false,
             review: false,
             busy: false,
+            refresh_pending: false,
             message: "尚未更新".into(),
             instance,
             source_list: HWND::default(),
@@ -499,8 +502,9 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
         } else {
             platform::startup(a.settings.startup)?;
             let boot = platform::boot_identity();
-            if a.db.claim_boot(&boot)? {
-                start_refresh();
+            let refresh_boot = a.db.claim_boot(&boot)?;
+            if a.settings.syxt || refresh_boot {
+                start_session(refresh_boot);
             }
         }
         let mut msg = MSG::default();
@@ -712,6 +716,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                 }
             }
+            invalidate(app().settings_window);
+            invalidate(app().widget);
+            invalidate(app().calendar);
+            if app().refresh_pending {
+                app().refresh_pending = false;
+                start_work(true, false);
+            }
+            LRESULT(0)
+        }
+        SYXT_DONE => {
+            if let Ok(db) = Store::open(&app().paths.db()) {
+                app().events = db.events().unwrap_or_default();
+                app().db = db;
+            }
+            let need_login = w.0 == 2;
+            let continue_refresh = l.0 != 0;
+            if need_login {
+                app().busy = false;
+                app().refresh_pending = continue_refresh;
+                login("syxt", &crate::syxt::login_url());
+            } else if !continue_refresh {
+                app().busy = false;
+                app().message = if w.0 == 0 {
+                    "思源待办已更新".into()
+                } else {
+                    "思源待办未读取".into()
+                };
+            }
+            refresh_source_list();
             invalidate(app().settings_window);
             invalidate(app().widget);
             invalidate(app().calendar);
@@ -1520,30 +1553,80 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     SelectClipRgn(dc, None);
 }
 unsafe fn start_refresh() {
+    start_work(true, true);
+}
+unsafe fn start_session(refresh_boot: bool) {
+    start_work(refresh_boot, app().settings.syxt);
+}
+unsafe fn start_work(full: bool, include_syxt: bool) {
     let a = app();
-    if a.busy {
+    if a.busy || (!full && !include_syxt) {
         return;
     }
     a.busy = true;
-    a.message = "正在收集更新…".into();
+    a.message = if full {
+        "正在收集更新…".into()
+    } else {
+        "正在读取思源待办…".into()
+    };
     invalidate(a.widget);
+    invalidate(a.settings_window);
     let paths = a.paths.clone();
-    let settings = a.settings.clone();
+    let mut settings = a.settings.clone();
     let hwnd = a.widget.0 as isize;
     std::thread::spawn(move || {
-        let result = crate::sync::refresh(&paths, &settings);
-        if result.is_err() {
-            platform::log(&paths, "refresh aborted; cached data retained");
+        if include_syxt && settings.syxt {
+            let code = match (|| -> Result<()> {
+                let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+                crate::syxt::commit(&paths)?;
+                Ok(())
+            })() {
+                Ok(()) => 0,
+                Err(error) => {
+                    let message = error.to_string();
+                    let code = usize::from(message.contains("NeedsLogin"));
+                    let code = if code == 1 { 2 } else { 1 };
+                    if let Ok(db) = Store::open(&paths.db()) {
+                        let _ = db.status(
+                            "syxt",
+                            if code == 2 { "NeedsLogin" } else { "Failed" },
+                            &message,
+                        );
+                    }
+                    code
+                }
+            };
+            let continue_refresh = full && code != 2;
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    SYXT_DONE,
+                    WPARAM(code),
+                    LPARAM(if continue_refresh { 1 } else { 0 }),
+                );
+            }
+            if code == 2 {
+                return;
+            }
+            settings.syxt = false;
+        } else if !include_syxt {
+            settings.syxt = false;
         }
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(hwnd as *mut _)),
-                FINISHED,
-                WPARAM(usize::from(
-                    result.as_ref().is_err() || result.is_ok_and(|r| !r.failures.is_empty()),
-                )),
-                LPARAM(0),
-            );
+        if full {
+            let result = crate::sync::refresh(&paths, &settings);
+            if result.is_err() {
+                platform::log(&paths, "refresh aborted; cached data retained");
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    FINISHED,
+                    WPARAM(usize::from(
+                        result.as_ref().is_err() || result.is_ok_and(|r| !r.failures.is_empty()),
+                    )),
+                    LPARAM(0),
+                );
+            }
         }
     });
 }
@@ -1877,7 +1960,7 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
         3 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
         4 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
         5 => "优先读取官方来源。来源异常时保留已保存的事件。",
-        _ => "关闭连接窗口后读取待办。从列表消失的待办记为已完成。",
+        _ => "登录成功后窗口自动关闭，并读取待办。之后每次打开程序都会读取。从列表消失的待办记为已完成。",
     };
     text(
         dc,
@@ -2590,15 +2673,24 @@ unsafe fn login(profile: &str, url: &str) {
         };
         let scope = source_work_scope(kind);
         let mut reading = false;
+        let script = if profile == "syxt" {
+            Some(crate::syxt::login_script())
+        } else {
+            None
+        };
         let result = (|| -> Result<()> {
             let bytes = crate::process::bounded(
                 &std::env::current_exe()?,
                 &["--login".into(), profile.clone(), url],
                 &paths.root,
                 &[],
-                None,
+                script,
                 std::time::Duration::from_secs(660),
-                65536,
+                if profile == "syxt" {
+                    8 * 1024 * 1024
+                } else {
+                    65536
+                },
             )?;
             let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             if let Some(error) = value["error"].as_str() {
@@ -2607,11 +2699,12 @@ unsafe fn login(profile: &str, url: &str) {
             if profile == "syxt" {
                 reading = true;
                 let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
-                let events = crate::syxt::collect(&paths)?;
-                let count = events.len();
-                let mut db = Store::open(&paths.db())?;
-                db.commit_syxt(&events)?;
-                db.status("syxt", "Ok", &format!("待办 {count} 项"))?;
+                let events = if value["ready"] == true && value["login"] != true {
+                    crate::syxt::events_from_snapshot(&value)?
+                } else {
+                    crate::syxt::collect(&paths)?
+                };
+                crate::syxt::store(&paths, &events)?;
             } else {
                 Store::open(&paths.db())?.status(
                     scope,
@@ -2664,7 +2757,7 @@ unsafe fn edit_selected_source() -> Result<()> {
             ),
             "syxt" => notify(
                 app().settings_window,
-                "点「连接思源学堂」。关闭窗口后读取待办。",
+                "点「连接思源学堂」。登录成功后窗口会自己关闭。",
             ),
             _ => {}
         }

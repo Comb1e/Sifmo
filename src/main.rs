@@ -61,12 +61,17 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Some("--login") => {
+            use std::io::Read;
+            let mut script = String::new();
+            let _ = std::io::stdin()
+                .take(1024 * 1024)
+                .read_to_string(&mut script);
             let result = browser::snapshot(
                 &paths,
                 args.get(2)
                     .ok_or_else(|| anyhow::anyhow!("missing profile"))?,
                 args.get(3).ok_or_else(|| anyhow::anyhow!("missing URL"))?,
-                "",
+                &script,
                 true,
             );
             match result {
@@ -119,11 +124,7 @@ fn run() -> anyhow::Result<()> {
         }
         Some("--refresh-syxt") => {
             let _lock = process::UpdateLock::acquire(&paths.root)?;
-            let events = syxt::collect(&paths)?;
-            let count = events.len();
-            let mut db = store::Store::open(&paths.db())?;
-            db.commit_syxt(&events)?;
-            db.status("syxt", "Ok", &format!("待办 {count} 项"))?;
+            let count = syxt::commit(&paths)?;
             println!("{}", serde_json::json!({"todos": count}));
             Ok(())
         }

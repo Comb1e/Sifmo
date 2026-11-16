@@ -1,7 +1,12 @@
 (() => {
-  const job = window.__syxtTodos || (window.__syxtTodos = {started: false, done: false});
+  const job = window.__syxtTodos || (window.__syxtTodos = {started: false, done: false, login: false});
+  if (job.done && job.login) {
+    job.started = false;
+    job.done = false;
+  }
   if (!job.started) {
     job.started = true;
+    job.login = false;
     const cap = 2000000;
     fetch("__SYXT_TODO_URL__", {credentials: "include", headers: {Accept: "application/json"}, redirect: "follow"})
       .then(async (response) => {

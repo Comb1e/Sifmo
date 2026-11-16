@@ -2257,6 +2257,36 @@ fn qq_key_stdin_wrapper_keeps_the_marker_without_braces() {
 }
 
 #[test]
+fn syxt_login_script_retries_until_the_session_can_read() {
+    let script = include_str!("../assets/syxt_todos.js");
+    assert!(script.contains("job.done && job.login"));
+    assert!(script.contains("job.started = false"));
+    assert!(syxt::login_script().contains("/api/todos?no-intercept=true"));
+    let header = syxt::cookie_header(&[
+        ("wengine_vpn_ticket".into(), "abc".into()),
+        ("bad name".into(), "no".into()),
+        ("show_vpn".into(), "1".into()),
+    ])
+    .unwrap();
+    assert_eq!(header, "wengine_vpn_ticket=abc; show_vpn=1");
+    assert!(syxt::cookie_header(&[("a".into(), "x\ny".into())]).is_none());
+}
+
+#[test]
+fn syxt_snapshot_rejects_a_login_page() {
+    let error = syxt::events_from_snapshot(&serde_json::json!({
+        "ready": true,
+        "login": true,
+        "status": 200,
+        "body": "<html>统一身份认证 登录</html>",
+        "truncated": false
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("NeedsLogin"));
+}
+
+#[test]
 fn syxt_page_connects_without_a_separate_read_button() {
     let labels: Vec<_> = ui::section_commands(6)
         .iter()

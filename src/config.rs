@@ -8,6 +8,8 @@ pub const GROK_BILLING_URL: &str =
 pub const ACCOUNT_RESPONSE_LIMIT: usize = 1024 * 1024;
 pub const ACCOUNT_TIMEOUT_SECONDS: u32 = 20;
 pub const SYXT_TODO_LIMIT: usize = 500;
+pub const SYXT_HTTP_TIMEOUT_SECONDS: u32 = 20;
+pub const SYXT_BROWSER_TIMEOUT_SECONDS: u64 = 45;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {

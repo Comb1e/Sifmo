@@ -47,16 +47,27 @@ pub fn replace_file(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 pub fn protect(paths: &crate::config::Paths, secret: &str) -> Result<()> {
+    seal(paths.secret(), secret, "LightCalendar DeepSeek")
+}
+pub fn unprotect(paths: &crate::config::Paths) -> Result<String> {
+    unseal(&paths.secret()).context("请先在设置中保存 DeepSeek API Key")
+}
+pub fn seal(path: impl AsRef<Path>, secret: &str, description: &str) -> Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let data = secret.as_bytes();
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
         pbData: data.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
+    let wide_description = wide(description);
     unsafe {
         CryptProtectData(
             &input,
-            w!("LightCalendar DeepSeek"),
+            PCWSTR(wide_description.as_ptr()),
             None,
             None,
             None,
@@ -64,14 +75,14 @@ pub fn protect(paths: &crate::config::Paths, secret: &str) -> Result<()> {
             &mut output,
         )?;
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let result = fs::write(paths.secret(), bytes);
+        let result = fs::write(path, bytes);
         let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
         result?;
     }
     Ok(())
 }
-pub fn unprotect(paths: &crate::config::Paths) -> Result<String> {
-    let mut data = fs::read(paths.secret()).context("请先在设置中保存 DeepSeek API Key")?;
+pub fn unseal(path: &Path) -> Result<String> {
+    let mut data = fs::read(path)?;
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
         pbData: data.as_mut_ptr(),
@@ -91,6 +102,7 @@ pub fn unprotect(paths: &crate::config::Paths) -> Result<String> {
         let result = String::from_utf8(bytes.to_vec());
         std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
         let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
+        data.fill(0);
         Ok(result?)
     }
 }

@@ -21,9 +21,124 @@ fn proxied(path: &str) -> String {
     format!("https://webvpn.xjtu.edu.cn/https/{LMS_CIPHER}{path}")
 }
 
+pub fn login_script() -> String {
+    include_str!("../assets/syxt_todos.js").replace("__SYXT_TODO_URL__", &todos_url())
+}
+
+pub fn document_script() -> String {
+    r#"(() => {
+  const root = document.body || document.documentElement;
+  const text = root ? (root.innerText || root.textContent || "") : "";
+  const sample = text.slice(0, 1500);
+  const html = /^\s*</.test(sample);
+  return {
+    ready: text.length > 0,
+    login: html && /登录|统一身份认证|webvpn/i.test(sample),
+    status: 200,
+    truncated: text.length >= 2000000,
+    body: text.slice(0, 2000000),
+    error: ""
+  };
+})()"#
+        .into()
+}
+
+pub fn session_file(paths: &crate::config::Paths) -> std::path::PathBuf {
+    paths.profile("syxt").join("session.protected")
+}
+
+pub fn cookie_header(pairs: &[(String, String)]) -> Option<String> {
+    let mut header = String::new();
+    let mut count = 0usize;
+    for (name, value) in pairs {
+        if count == 32 {
+            break;
+        }
+        if !(1..=64).contains(&name.len()) || value.is_empty() || value.len() > 2048 {
+            continue;
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            continue;
+        }
+        if value
+            .chars()
+            .any(|c| c.is_control() || c == ';' || c == ',')
+        {
+            continue;
+        }
+        if !header.is_empty() {
+            header.push_str("; ");
+        }
+        header.push_str(name);
+        header.push('=');
+        header.push_str(value);
+        count += 1;
+    }
+    if header.is_empty() || header.len() > 8192 {
+        None
+    } else {
+        Some(header)
+    }
+}
+
+pub fn commit(paths: &crate::config::Paths) -> Result<usize> {
+    store(paths, &collect(paths)?)
+}
+
+pub fn store(paths: &crate::config::Paths, events: &[Event]) -> Result<usize> {
+    let count = events.len();
+    let mut db = crate::store::Store::open(&paths.db())?;
+    db.commit_syxt(events)?;
+    db.status("syxt", "Ok", &format!("待办 {count} 项"))?;
+    Ok(count)
+}
+
 pub fn collect(paths: &crate::config::Paths) -> Result<Vec<Event>> {
-    let script = include_str!("../assets/syxt_todos.js").replace("__SYXT_TODO_URL__", &todos_url());
-    let result = crate::browser::run(paths, "syxt", &login_url(), &script)?;
+    if let Some(events) = events_from_saved_session(paths)? {
+        return Ok(events);
+    }
+    let result = crate::browser::run_timed(
+        paths,
+        "syxt",
+        &todos_url(),
+        &document_script(),
+        std::time::Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS),
+    )?;
+    events_from_snapshot(&result)
+}
+
+fn events_from_saved_session(paths: &crate::config::Paths) -> Result<Option<Vec<Event>>> {
+    let path = session_file(paths);
+    let cookie = match crate::platform::unseal(&path) {
+        Ok(cookie) => cookie,
+        Err(_) => return Ok(None),
+    };
+    let response = match crate::http::request(
+        "GET",
+        &todos_url(),
+        &[("Accept", "application/json".into()), ("Cookie", cookie)],
+        &[],
+        crate::config::SYXT_HTTP_TIMEOUT_SECONDS,
+        2_000_000,
+    ) {
+        Ok(response) => response,
+        Err(_) => return Ok(None),
+    };
+    let body = String::from_utf8_lossy(&response.bytes);
+    match events_from_todo_body(response.status as i64, &body, false) {
+        Ok(events) => Ok(Some(events)),
+        Err(error) if error.to_string().contains("NeedsLogin") => {
+            let _ = std::fs::remove_file(path);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn events_from_snapshot(result: &Value) -> Result<Vec<Event>> {
     if result["login"] == true {
         bail!("NeedsLogin: 请在设置中连接思源学堂");
     }

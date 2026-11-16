@@ -22,6 +22,71 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
     DefWindowProcW(hwnd, msg, w, l)
 }
+unsafe fn eval_script(web: &ICoreWebView2, script: &str) -> Result<serde_json::Value> {
+    let (tx, rx) = mpsc::channel();
+    web.ExecuteScript(
+        PCWSTR(wide(script).as_ptr()),
+        &ExecuteScriptCompletedHandler::create(Box::new(move |hr, text| {
+            let _ = tx.send((hr, text.to_string()));
+            Ok(())
+        })),
+    )?;
+    let (hr, text) = pump_until(&rx, Duration::from_secs(10))?;
+    hr?;
+    serde_json::from_str(&text).context("页面返回无效数据")
+}
+unsafe fn store_syxt_session(paths: &Paths, web: &ICoreWebView2, value: &serde_json::Value) {
+    let body = value["body"].as_str().unwrap_or("").trim_start();
+    if value["ready"] != true
+        || value["login"] == true
+        || !(body.starts_with('{') || body.starts_with('['))
+    {
+        return;
+    }
+    let Ok(header) = syxt_cookie_header(web) else {
+        return;
+    };
+    let Some(header) = crate::syxt::cookie_header(&header) else {
+        return;
+    };
+    let _ = crate::platform::seal(
+        crate::syxt::session_file(paths),
+        &header,
+        "LightCalendar Syxt",
+    );
+}
+unsafe fn syxt_cookie_header(web: &ICoreWebView2) -> Result<Vec<(String, String)>> {
+    let manager = web.cast::<ICoreWebView2_2>()?.CookieManager()?;
+    let (tx, rx) = mpsc::channel();
+    manager.GetCookies(
+        w!("https://webvpn.xjtu.edu.cn/"),
+        &GetCookiesCompletedHandler::create(Box::new(move |hr, cookies| {
+            let _ = tx.send((hr, cookies));
+            Ok(())
+        })),
+    )?;
+    let (hr, cookies) = pump_until(&rx, Duration::from_secs(5))?;
+    hr?;
+    let Some(cookies) = cookies else {
+        return Ok(Vec::new());
+    };
+    let mut count = 0;
+    cookies.Count(&mut count)?;
+    let mut pairs = Vec::new();
+    for i in 0..count {
+        let cookie = cookies.GetValueAtIndex(i)?;
+        let mut name = PWSTR::null();
+        cookie.Name(&mut name)?;
+        let name_text = name.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(name.0 as *const _));
+        let mut value = PWSTR::null();
+        cookie.Value(&mut value)?;
+        let value_text = value.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(value.0 as *const _));
+        pairs.push((name_text, value_text));
+    }
+    Ok(pairs)
+}
 fn pump_until<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
     let start = Instant::now();
     loop {
@@ -100,7 +165,11 @@ pub fn snapshot(
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
-            w!("日历 · 账户连接（完成登录后关闭窗口）"),
+            if profile == "syxt" {
+                w!("日历 · 思源学堂")
+            } else {
+                w!("日历 · 账户连接（完成登录后关闭窗口）")
+            },
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -168,7 +237,7 @@ pub fn snapshot(
             if !pump_until(&rx, Duration::from_secs(45))? {
                 bail!("页面无法加载，请检查网络");
             }
-            if login {
+            let value = if login && script.is_empty() {
                 let start = Instant::now();
                 while IsWindow(Some(hwnd)).as_bool() && start.elapsed() < Duration::from_secs(600) {
                     let mut msg = MSG::default();
@@ -178,44 +247,57 @@ pub fn snapshot(
                     }
                     let _ = MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT);
                 }
-                return Ok(serde_json::json!({"login_window_closed":true}));
-            }
-            // Poll the bounded helper's DOM while an SPA hydrates; never poll from the resident widget.
-            // Use only the scoped session's CSRF value; never return cookies to stdout or the model.
-            let script = if profile == "mooc" && url.starts_with("https://www.icourse163.org/") {
-                format!(
-                    "window.__calendarCsrf={};\n{}",
-                    serde_json::to_string(&mooc_csrf(&web).unwrap_or_default())?,
-                    script
-                )
+                serde_json::json!({"login_window_closed":true})
             } else {
-                script.to_string()
-            };
-            let start = Instant::now();
-            let mut latest = serde_json::Value::Null;
-            while start.elapsed() < Duration::from_secs(30) {
-                let (tx, rx) = mpsc::channel();
-                web.ExecuteScript(
-                    PCWSTR(wide(&script).as_ptr()),
-                    &ExecuteScriptCompletedHandler::create(Box::new(move |hr, s| {
-                        let _ = tx.send((hr, s.to_string()));
-                        Ok(())
-                    })),
-                )?;
-                let (hr, text) = pump_until(&rx, Duration::from_secs(10))?;
-                hr?;
-                latest = serde_json::from_str(&text).context("页面返回无效数据")?;
-                if latest.get("ready").and_then(|x| x.as_bool()) == Some(true) {
-                    return Ok(latest);
+                // Poll the bounded helper's DOM while an SPA hydrates; never poll from the resident widget.
+                // Use only the scoped session's CSRF value; never return cookies to stdout or the model.
+                let script = if profile == "mooc" && url.starts_with("https://www.icourse163.org/")
+                {
+                    format!(
+                        "window.__calendarCsrf={};\n{}",
+                        serde_json::to_string(&mooc_csrf(&web).unwrap_or_default())?,
+                        script
+                    )
+                } else {
+                    script.to_string()
+                };
+                let limit = if login {
+                    Duration::from_secs(600)
+                } else {
+                    Duration::from_secs(20)
+                };
+                let pause = if login { 1000 } else { 400 };
+                let start = Instant::now();
+                let mut latest = serde_json::Value::Null;
+                while start.elapsed() < limit && (!login || IsWindow(Some(hwnd)).as_bool()) {
+                    match eval_script(&web, &script) {
+                        Ok(value) => latest = value,
+                        Err(_) if login => {}
+                        Err(error) => return Err(error),
+                    }
+                    if latest["ready"] == true && (!login || latest["login"] != true) {
+                        break;
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(pause));
+                        let _ = tx.send(());
+                    });
+                    let _ = pump_until(&rx, Duration::from_secs(2));
                 }
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(700));
-                    let _ = tx.send(());
-                });
-                pump_until(&rx, Duration::from_secs(2))?;
+                if login
+                    && !IsWindow(Some(hwnd)).as_bool()
+                    && !(latest["ready"] == true && latest["login"] != true)
+                {
+                    serde_json::json!({"login_window_closed":true})
+                } else {
+                    latest
+                }
+            };
+            if profile == "syxt" {
+                store_syxt_session(paths, &web, &value);
             }
-            Ok(latest)
+            Ok(value)
         })();
         let _ = web.remove_NavigationCompleted(token);
         let _ = controller.Close();
@@ -240,6 +322,15 @@ pub fn snapshot(
 }
 
 pub fn run(paths: &Paths, profile: &str, url: &str, script: &str) -> Result<serde_json::Value> {
+    run_timed(paths, profile, url, script, Duration::from_secs(110))
+}
+pub fn run_timed(
+    paths: &Paths,
+    profile: &str,
+    url: &str,
+    script: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     let exe = std::env::current_exe()?;
     let bytes = crate::process::bounded(
         &exe,
@@ -247,7 +338,7 @@ pub fn run(paths: &Paths, profile: &str, url: &str, script: &str) -> Result<serd
         &paths.root,
         &[],
         Some(script.into()),
-        Duration::from_secs(110),
+        timeout,
         8 * 1024 * 1024,
     )?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
