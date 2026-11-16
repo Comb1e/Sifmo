@@ -3,7 +3,12 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 pub(crate) fn exposed_to_model(event: &Event) -> bool {
-    !event.id.starts_with("syxt:") && event.source_ids.iter().all(|id| id != "syxt")
+    !event.id.starts_with("syxt:")
+        && !event.id.starts_with("jwxt:")
+        && event
+            .source_ids
+            .iter()
+            .all(|id| id != "syxt" && !id.starts_with("jwxt:"))
 }
 pub fn check_key(s: &Settings, key: &str) -> Result<()> {
     let response = http::request(
@@ -65,6 +70,9 @@ pub fn extract(
         }
         if e.id.starts_with("syxt:") || e.source_ids.iter().any(|id| id == "syxt") {
             bail!("模型不能改写思源待办");
+        }
+        if e.id.starts_with("jwxt:") || e.source_ids.iter().any(|id| id.starts_with("jwxt:")) {
+            bail!("模型不能改写课程");
         }
         if e.id.is_empty() {
             e.id = format!(

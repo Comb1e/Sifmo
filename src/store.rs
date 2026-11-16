@@ -167,6 +167,53 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    pub fn commit_jwxt(&mut self, term: &str, events: &[Event]) -> Result<()> {
+        if events.is_empty() {
+            bail!("本学期课表是空的");
+        }
+        let prefix = jwxt_term_prefix(term)?;
+        let mut seen = std::collections::HashSet::new();
+        for event in events {
+            event.validate()?;
+            if event.manually_edited
+                || !event.id.starts_with(&prefix)
+                || !seen.insert(event.id.clone())
+            {
+                bail!("课表标识无效");
+            }
+        }
+        let tx = self.db.transaction()?;
+        let existing: Vec<(String, i64, String)> = {
+            let mut query = tx.prepare("SELECT id, manual, body FROM events WHERE id LIKE ?1")?;
+            let rows = query.query_map(params![format!("{prefix}%")], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for event in events {
+            tx.execute(
+                "INSERT INTO events VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE events.manual=0",
+                params![event.id, serde_json::to_string(event)?],
+            )?;
+        }
+        for (id, manual, body) in existing {
+            if manual != 0 || events.iter().any(|event| event.id == id) {
+                continue;
+            }
+            let mut event: Event = serde_json::from_str(&body)?;
+            if event.status != "active" {
+                continue;
+            }
+            event.status = "completed".into();
+            event.manually_edited = false;
+            tx.execute(
+                "UPDATE events SET body=? WHERE id=? AND manual=0",
+                params![serde_json::to_string(&event)?, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn save_generated(&self, event: &Event) -> Result<bool> {
         event.validate()?;
         let changed = self.db.execute(
@@ -291,4 +338,23 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn jwxt_term_prefix(term: &str) -> Result<String> {
+    let parts: Vec<&str> = term.split('-').collect();
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 4
+        || !parts
+            .iter()
+            .all(|part| part.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        bail!("学期编号无法识别");
+    }
+    let start: i32 = parts[0].parse()?;
+    let end: i32 = parts[1].parse()?;
+    if end != start + 1 || !matches!(parts[2], "1" | "2" | "3") {
+        bail!("学期编号无法识别");
+    }
+    Ok(format!("jwxt:{term}:"))
 }

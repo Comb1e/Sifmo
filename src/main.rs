@@ -9,6 +9,7 @@ mod connectors;
 mod deepseek;
 mod grok;
 mod http;
+mod jwxt;
 mod model;
 mod platform;
 mod process;

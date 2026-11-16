@@ -89,6 +89,7 @@ dependencies = [
  "url",
  "webview2-com",
  "windows",
+ "windows-future",
 ]
 
 [[package]]

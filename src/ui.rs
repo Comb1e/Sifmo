@@ -50,6 +50,7 @@ const GROUP_SEARCH: u32 = 224;
 const GROUP_LIST: u32 = 225;
 const LOGIN_SYXT: u32 = 226;
 const REFRESH_SECTION: u32 = 227;
+const IMPORT_TIMETABLE: u32 = 228;
 const SOURCE_SECTION: u32 = 230;
 const SOURCE_DONE: u32 = WM_APP + 3;
 const SYXT_DONE: u32 = WM_APP + 4;
@@ -145,6 +146,7 @@ fn source_status_name(settings: &Settings, scope: &str) -> String {
         "Codex" => "Codex".into(),
         "Grok" => "Grok".into(),
         "syxt" => "思源学堂".into(),
+        "jwxt" => "本研课表".into(),
         "MOOC" => "MOOC".into(),
         _ if scope.starts_with("wechat:") => "微信".into(),
         _ if scope.starts_with("qq:") => "QQ".into(),
@@ -178,6 +180,7 @@ fn source_work_scope(kind: u32) -> &'static str {
         DISCOVER_COURSES | LOGIN_MOOC => "MOOC",
         LOGIN_GROK | REFRESH_GROK => "Grok",
         LOGIN_SYXT => "syxt",
+        IMPORT_TIMETABLE => "jwxt",
         VERIFY_API => "DeepSeek",
         PREPARE_ACCOUNT => "ChatInit",
         LIST_GROUPS => "ChatList",
@@ -974,6 +977,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if !app().course_list.0.is_null() {
                 let _ = EnableWindow(app().course_list, true);
             }
+            if l.0 as u32 == IMPORT_TIMETABLE {
+                if let Ok(db) = Store::open(&app().paths.db()) {
+                    app().db = db;
+                }
+            }
             if let Ok(settings) = Settings::load(&app().paths) {
                 app().settings = settings;
             }
@@ -983,12 +991,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if let Ok(events) = app().db.events() {
                 app().events = events;
             }
-            app().message = if w.0 == 0 {
-                "已更新"
+            app().message = if l.0 as u32 == IMPORT_TIMETABLE {
+                app()
+                    .db
+                    .statuses()
+                    .ok()
+                    .and_then(|rows| {
+                        rows.into_iter()
+                            .find(|(scope, _, _)| scope == "jwxt")
+                            .map(|(_, _, message)| message)
+                    })
+                    .unwrap_or_else(|| {
+                        if w.0 == 0 {
+                            "课表已写入".into()
+                        } else {
+                            "课表未读取".into()
+                        }
+                    })
+            } else if w.0 == 0 {
+                "已更新".into()
             } else {
-                "读取未完成"
-            }
-            .into();
+                "读取未完成".into()
+            };
             refresh_source_list();
             refresh_course_list();
             refresh_group_list();
@@ -2191,7 +2215,7 @@ unsafe fn draw_control_button(item: &DRAWITEMSTRUCT) {
     );
     SelectObject(item.hDC, old_font);
 }
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "常规与 API",
     "微信",
     "QQ",
@@ -2199,6 +2223,7 @@ const SECTIONS: [&str; 7] = [
     "账户日期",
     "公开活动",
     "思源学堂",
+    "本研课表",
 ];
 pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
     match section {
@@ -2247,11 +2272,12 @@ pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)]
             (TOGGLE_SOURCE, "启用 / 停用来源"),
             (DATA_DIR, "编辑来源配置"),
         ],
-        _ => &[
+        6 => &[
             (REFRESH_SECTION, "刷新待办"),
             (LOGIN_SYXT, "连接思源学堂"),
             (TOGGLE_SOURCE, "启用 / 停用"),
         ],
+        _ => &[(IMPORT_TIMETABLE, "读取本学期课表")],
     }
 }
 unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
@@ -2333,7 +2359,8 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
         3 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
         4 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
         5 => "优先读取官方来源。来源异常时保留已保存的事件。",
-        _ => "登录成功后窗口自动关闭，并读取待办。之后每次打开程序都会读取。从列表消失的待办记为已完成。",
+        6 => "登录成功后窗口自动关闭，并读取待办。之后每次打开程序都会读取。从列表消失的待办记为已完成。",
+        _ => "读取综合教学服务平台的本学期课表。日期来自教务处当年校历。每个学期按一次；再按会更新这一学期，改过的课保留。",
     };
     text(
         dc,
@@ -2410,7 +2437,7 @@ unsafe fn show_settings() -> Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             980,
-            735,
+            900,
             None,
         )?;
         app().settings_window = h;
@@ -2846,6 +2873,7 @@ unsafe fn refresh_source_list() {
         ),
         "syxt".into(),
     ));
+    entries.push(("jwxt".into(), 0, "本学期课表".into(), "jwxt".into()));
     for (provider, enabled) in [
         ("Codex", a.settings.accounts.codex),
         ("Grok", a.settings.accounts.grok),
@@ -2871,6 +2899,7 @@ unsafe fn refresh_source_list() {
             "course" => 3,
             "Codex" | "Grok" => 4,
             "syxt" => 6,
+            "jwxt" => 7,
             _ => 5,
         };
         if section != a.settings_section {
@@ -2970,6 +2999,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         }
         LOGIN_MOOC => login("mooc", "https://www.icourse163.org/"),
         LOGIN_SYXT => login("syxt", &crate::syxt::login_url()),
+        IMPORT_TIMETABLE => import_timetable(),
         LOGIN_GROK => login("grok", "https://grok.com/"),
         BILLING => login(
             "codex-billing",
@@ -3091,6 +3121,41 @@ unsafe fn shell_open(url: &str) {
         SW_SHOWNORMAL,
     );
 }
+unsafe fn import_timetable() {
+    if app().busy {
+        notify(app().settings_window, "请先完成当前连接或读取");
+        return;
+    }
+    app().busy = true;
+    app().message = "正在读取本研课表…".into();
+    invalidate(app().settings_window);
+    invalidate(app().widget);
+    let paths = app().paths.clone();
+    let hwnd = app().widget.0 as isize;
+    std::thread::spawn(move || {
+        let result = crate::jwxt::import(&paths);
+        if let Err(error) = &result {
+            if let Ok(db) = Store::open(&paths.db()) {
+                let message = error.to_string();
+                let _ = db.status(
+                    "jwxt",
+                    if message.contains("NeedsLogin") {
+                        "NeedsLogin"
+                    } else {
+                        "Failed"
+                    },
+                    &message,
+                );
+            }
+        }
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut _)),
+            SOURCE_DONE,
+            WPARAM(usize::from(result.is_err())),
+            LPARAM(IMPORT_TIMETABLE as isize),
+        );
+    });
+}
 unsafe fn login(profile: &str, url: &str) {
     if app().busy {
         notify(app().settings_window, "请先完成当前连接或读取");
@@ -3211,6 +3276,7 @@ unsafe fn edit_selected_source() -> Result<()> {
                 app().settings_window,
                 "点「连接思源学堂」。登录成功后窗口会自己关闭。",
             ),
+            "jwxt" => notify(app().settings_window, "点「读取本学期课表」。"),
             _ => {}
         }
     }
@@ -3605,6 +3671,7 @@ unsafe fn show_event(id: Option<String>) -> Result<()> {
                     ("quota_reset", "额度重置"),
                     ("membership", "会员日期"),
                     ("syxt_todo", "思源待办"),
+                    ("course", "课程"),
                     ("other", "其他"),
                 ],
             ),

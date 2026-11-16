@@ -1,8 +1,9 @@
 //! Persistent verification belongs to CI; no local-only test scripts are retained.
 use crate::{
-    accounts, browser, config::*, connectors, deepseek, model::*, store::Store, sync, syxt, ui,
+    accounts, browser, config::*, connectors, deepseek, jwxt, model::*, store::Store, sync, syxt,
+    ui,
 };
-use chrono::{Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use serde_json::json;
 
 fn date(s: &str) -> NaiveDate {
@@ -3815,6 +3816,14 @@ fn settings_pages_refresh_one_section_at_a_time() {
             .collect::<Vec<_>>(),
         ["刷新待办", "连接思源学堂", "启用 / 停用"]
     );
+    assert_eq!(
+        ui::section_commands(7)
+            .iter()
+            .map(|(_, label)| *label)
+            .collect::<Vec<_>>(),
+        ["读取本学期课表"]
+    );
+    assert_ne!(ui::section_commands(7)[0].0, refresh);
 }
 
 #[test]
@@ -3983,4 +3992,384 @@ fn syxt_saved(id: &str, status: &str) -> Event {
         .unwrap();
     event.status = status.into();
     event
+}
+
+fn box_word(text: &str, cx: i32, cy: i32) -> jwxt::Word {
+    jwxt::Word {
+        text: text.into(),
+        x: cx - 20,
+        y: cy - 8,
+        w: 40,
+        h: 16,
+    }
+}
+
+fn calendar_words(second_gap: bool) -> Vec<jwxt::Word> {
+    let mut words = vec![
+        box_word("2026-2027", 200, 10),
+        box_word("9月", 220, 40),
+        box_word("10月", 300, 40),
+        box_word("2月", 520, 40),
+        box_word("3月", 640, 40),
+        box_word("周次", 30, 400),
+        box_word("放假", 200, 160),
+    ];
+    for (index, label) in [
+        "星期一",
+        "星期二",
+        "星期三",
+        "星期四",
+        "星期五",
+        "星期六",
+        "星期日",
+    ]
+    .iter()
+    .enumerate()
+    {
+        words.push(box_word(label, 30, 100 + 40 * index as i32));
+    }
+    let mut fill = |monday: NaiveDate, columns: &[i32], shift: bool| {
+        for (week, x) in columns.iter().enumerate() {
+            let mut start = monday + Duration::days(7 * week as i64);
+            if shift && week > 0 {
+                start += Duration::days(7);
+            }
+            for day in 0..7 {
+                let date = start + Duration::days(day);
+                words.push(box_word(&date.day().to_string(), *x, 100 + 40 * day as i32));
+            }
+            words.push(box_word(&(week as u8 + 1).to_string(), *x, 400));
+        }
+    };
+    fill(date("2026-09-14"), &[200, 240, 280, 320], second_gap);
+    fill(date("2027-02-22"), &[520, 600, 640, 680], false);
+    words
+}
+
+fn four_weeks(monday: &str) -> jwxt::Semester {
+    let monday = date(monday);
+    jwxt::Semester {
+        weeks: (0..4)
+            .map(|week| {
+                let start = monday + Duration::days(7 * week);
+                let mut days = [start; 7];
+                for (offset, day) in days.iter_mut().enumerate() {
+                    *day = start + Duration::days(offset as i64);
+                }
+                jwxt::TeachingWeek { days }
+            })
+            .collect(),
+    }
+}
+
+fn class_row(name: &str, weeks: &str, day: u8, start: u8, end: u8) -> serde_json::Value {
+    json!({
+        "KCM": name,
+        "SKZC": weeks,
+        "SKXQ": day,
+        "KSJC": start,
+        "JSJC": end,
+        "JASMC": "主楼A",
+        "SKJS": "张老师"
+    })
+}
+
+fn class_events(rows: &[serde_json::Value], now: &str) -> Vec<Event> {
+    jwxt::meetings_to_events(
+        rows,
+        &four_weeks("2026-09-14"),
+        "2026-2027-1",
+        date(now).and_hms_opt(8, 0, 0).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn timetable_uses_the_calendar_week_and_the_bell_schedule() {
+    let script = jwxt::timetable_script();
+    assert!(script.contains("/jwapp/sys/wdkb/modules/jshkcb/dqxnxq.do"));
+    assert!(script.contains("/jwapp/sys/wdkb/modules/xskcb/xskcb.do"));
+    assert!(script.contains("/jwapp/sys/wdkb/modules/jshkcb/cxjcs.do"));
+    assert!(!script.to_ascii_lowercase().contains("password"));
+    assert_eq!(
+        jwxt::parse_term("2026-2027-1").unwrap(),
+        ("2026-2027".into(), 0)
+    );
+    assert_eq!(jwxt::parse_term("2026-2027-3").unwrap().1, 2);
+    assert!(jwxt::parse_term("2026-2028-1").is_err());
+    assert!(jwxt::parse_term("2026-2027-4").is_err());
+    assert!(jwxt::parse_term("2026-2027-1%").is_err());
+    let monday = date("2026-09-14");
+    assert!(jwxt::term_start_agrees(monday, date("2026-09-12")));
+    assert!(jwxt::term_start_agrees(monday, date("2026-09-14")));
+    assert!(jwxt::term_start_agrees(monday, date("2026-09-20")));
+    assert!(!jwxt::term_start_agrees(monday, date("2026-09-11")));
+    assert!(!jwxt::term_start_agrees(monday, date("2026-09-21")));
+    let mismatch = jwxt::reject_term_start(monday, date("2026-09-07"))
+        .unwrap_err()
+        .to_string();
+    assert!(mismatch.contains("2026-09-14"));
+    assert!(mismatch.contains("2026-09-07"));
+    assert!(!jwxt::summer_timetable(date("2026-04-30")));
+    assert!(jwxt::summer_timetable(date("2026-05-01")));
+    assert!(jwxt::summer_timetable(date("2026-09-30")));
+    assert!(!jwxt::summer_timetable(date("2026-10-01")));
+    assert_eq!(jwxt::period_bounds(5, false).unwrap(), (14, 0, 14, 50));
+    assert_eq!(jwxt::period_bounds(5, true).unwrap(), (14, 30, 15, 20));
+    assert_eq!(jwxt::period_bounds(11, false).unwrap(), (21, 10, 22, 0));
+    assert_eq!(jwxt::period_bounds(11, true).unwrap(), (21, 40, 22, 30));
+    assert!(jwxt::period_bounds(0, false).is_err());
+    assert!(jwxt::period_bounds(12, true).is_err());
+
+    let semesters = jwxt::teaching_semesters(&calendar_words(false), "2026-2027").unwrap();
+    assert_eq!(semesters.len(), 2);
+    assert_eq!(semesters[0].weeks[0].days[0], date("2026-09-14"));
+    assert_eq!(semesters[0].weeks[1].days[0], date("2026-09-21"));
+    assert_eq!(semesters[1].weeks[0].days[0], date("2027-02-22"));
+    assert!(jwxt::semester_at(&semesters, 2)
+        .unwrap_err()
+        .to_string()
+        .contains("小学期"));
+    assert!(jwxt::teaching_semesters(&calendar_words(true), "2026-2027")
+        .unwrap_err()
+        .to_string()
+        .contains("相差 7 天"));
+    let mut wrong_day = calendar_words(false);
+    let monday_cell = wrong_day
+        .iter_mut()
+        .find(|word| word.text == "14" && word.x == 180)
+        .unwrap();
+    monday_cell.text = "2".into();
+    let repaired = jwxt::teaching_semesters(&wrong_day, "2026-2027").unwrap();
+    assert_eq!(repaired[0].weeks[0].days[0], date("2026-09-14"));
+    assert_eq!(repaired[0].weeks[0].days[6], date("2026-09-20"));
+    let mut broken = calendar_words(false);
+    for word in &mut broken {
+        if word.x == 180 && matches!(word.text.as_str(), "14" | "15" | "16") {
+            word.text = "x".into();
+        }
+    }
+    assert!(jwxt::teaching_semesters(&broken, "2026-2027")
+        .unwrap_err()
+        .to_string()
+        .contains("没有读出日期"));
+    let mut wrong_year = calendar_words(false);
+    wrong_year[0].text = "2025-2026".into();
+    assert!(jwxt::teaching_semesters(&wrong_year, "2026-2027")
+        .unwrap_err()
+        .to_string()
+        .contains("2025-2026"));
+    let mut skipped = calendar_words(false);
+    let fourth = skipped
+        .iter_mut()
+        .find(|word| word.text == "4" && word.y == 392 && word.x == 300)
+        .unwrap();
+    fourth.text = "5".into();
+    assert!(jwxt::teaching_semesters(&skipped, "2026-2027")
+        .unwrap_err()
+        .to_string()
+        .contains("不是从第 1 周连续"));
+    let mut short = calendar_words(false);
+    short.retain(|word| !(word.y == 392 && word.x >= 260));
+    assert!(jwxt::teaching_semesters(&short, "2026-2027").is_err());
+
+    let images = jwxt::parse_calendar_images(
+        r#"<a href="../2026-2027.jpg" title="2026-2027学年校历"><img src="a"></a>
+           <a href="../2025-2026-new.png"><img></a>
+           <a href="http://dean.xjtu.edu.cn/old.jpg"><img alt="校历"></a>
+           <a href="notes.htm">文字</a>"#,
+        jwxt::CALENDAR_PAGE,
+    );
+    assert_eq!(images[0].year.as_deref(), Some("2026-2027"));
+    assert_eq!(images[1].year.as_deref(), Some("2025-2026"));
+    assert_eq!(images[2].year.as_deref(), Some("2024-2025"));
+    assert!(images[2].url.starts_with("https://"));
+    let picked = jwxt::calendar_image(&images, "2026-2027").unwrap();
+    assert!(picked.url.ends_with("2026-2027.jpg"));
+    assert!(jwxt::calendar_image(&images, "2030-2031").is_err());
+
+    let rows = [
+        class_row("高等数学", "1100", 1, 1, 2),
+        class_row("高等数学", "1100", 1, 1, 2),
+        class_row("大学物理", "0010", 3, 5, 6),
+    ];
+    let events = class_events(&rows, "2026-09-01");
+    assert_eq!(events.len(), 3);
+    let math = events
+        .iter()
+        .find(|event| event.title == "高等数学" && event.notes.contains("第1周"))
+        .unwrap();
+    assert_eq!(math.category, Category::Course);
+    assert!(math.on_calendar());
+    assert!(math.tracks_completion());
+    assert!(!math.is_hotspot());
+    assert!(math.deadline.is_none());
+    assert!(!math.start.as_ref().unwrap().date_only);
+    assert!(math
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("T08:00:00+08:00"));
+    assert!(math.end.as_ref().unwrap().value.contains("T09:50:00+08:00"));
+    assert!(math.notes.contains("2026-2027学年第一学期"));
+    assert!(math.notes.contains("主楼A"));
+    assert!(math.notes.contains("张老师"));
+    assert!(math.id.starts_with("jwxt:2026-2027-1:"));
+    assert_eq!(math.source_ids, vec!["jwxt:2026-2027-1".to_string()]);
+    let zone = chrono_tz::Asia::Shanghai;
+    assert_eq!(
+        math.marks_on(date("2026-09-14"), zone).span_label(),
+        Some("开始-结束")
+    );
+    assert!(!math.marks_on(date("2026-09-15"), zone).visible());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.title == "高等数学")
+            .count(),
+        2
+    );
+    let physics = events
+        .iter()
+        .find(|event| event.title == "大学物理")
+        .unwrap();
+    assert!(physics
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("T14:30:00+08:00"));
+    assert!(physics
+        .end
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("T16:20:00+08:00"));
+    assert!(physics.notes.contains("第3周"));
+    let ended = class_events(&rows, "2026-10-01");
+    assert!(ended.iter().all(|event| event.status == "completed"));
+    let boundary = jwxt::meetings_to_events(
+        &[class_row("高等数学", "1000", 1, 1, 1)],
+        &four_weeks("2026-09-14"),
+        "2026-2027-1",
+        date("2026-09-14").and_hms_opt(8, 50, 0).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(boundary[0].status, "active");
+    let winter = jwxt::meetings_to_events(
+        &[class_row("线代", "0001", 1, 5, 5)],
+        &four_weeks("2026-09-14"),
+        "2026-2027-1",
+        date("2026-09-01").and_hms_opt(8, 0, 0).unwrap(),
+    )
+    .unwrap();
+    assert!(winter[0]
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("T14:00:00+08:00"));
+    assert!(jwxt::meetings_to_events(
+        &[class_row("高等数学", "0000", 1, 1, 2)],
+        &four_weeks("2026-09-14"),
+        "2026-2027-1",
+        date("2026-09-01").and_hms_opt(8, 0, 0).unwrap(),
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("没有标出上课周"));
+    assert!(jwxt::meetings_to_events(
+        &[class_row("高等数学", "00001", 1, 1, 2)],
+        &four_weeks("2026-09-14"),
+        "2026-2027-1",
+        date("2026-09-01").and_hms_opt(8, 0, 0).unwrap(),
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("不在校历"));
+    assert!(jwxt::meetings_to_events(
+        &[class_row("高等数学", "1000", 1, 3, 2)],
+        &four_weeks("2026-09-14"),
+        "2026-2027-1",
+        date("2026-09-01").and_hms_opt(8, 0, 0).unwrap(),
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("结束节次早于开始节次"));
+    let masked = jwxt::meetings_to_events(
+        &[json!({"KCM":"英语","SKZC":[0,1],"SKXQ":"2","KSJC":"11","JSJC":"11","JASMC":"","SKJS":""})],
+        &four_weeks("2026-09-14"),
+        "2026-2027-1",
+        date("2026-09-01").and_hms_opt(8, 0, 0).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(masked.len(), 1);
+    assert!(masked[0]
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("2026-09-22T21:40:00+08:00"));
+    assert!(!deepseek::exposed_to_model(&masked[0]));
+}
+
+#[test]
+fn timetable_import_replaces_one_term_and_keeps_manual_edits() {
+    let mut db = store();
+    let first = class_events(
+        &[
+            class_row("高等数学", "1000", 1, 1, 2),
+            class_row("大学物理", "0100", 3, 5, 6),
+        ],
+        "2026-09-01",
+    );
+    db.commit_jwxt("2026-2027-1", &first).unwrap();
+    db.commit_jwxt("2026-2027-1", &first).unwrap();
+    assert_eq!(db.events().unwrap().len(), 2);
+    let mut edited = db
+        .events()
+        .unwrap()
+        .into_iter()
+        .find(|event| event.title == "高等数学")
+        .unwrap();
+    edited.notes = "改过地点".into();
+    edited.manually_edited = true;
+    db.save_event(&edited).unwrap();
+    let again = class_events(&[class_row("高等数学", "1000", 1, 1, 2)], "2026-09-01");
+    db.commit_jwxt("2026-2027-1", &again).unwrap();
+    let saved = db.events().unwrap();
+    let math = saved
+        .iter()
+        .find(|event| event.title == "高等数学")
+        .unwrap();
+    assert_eq!(math.notes, "改过地点");
+    assert_eq!(math.status, "active");
+    let physics = saved
+        .iter()
+        .find(|event| event.title == "大学物理")
+        .unwrap();
+    assert_eq!(physics.status, "completed");
+    let other = class_events(&[class_row("线代", "1000", 2, 1, 1)], "2026-09-01");
+    let mut other = other;
+    for event in &mut other {
+        event.id = event.id.replacen("2026-2027-1", "2026-2027-2", 2);
+        event.source_ids = vec!["jwxt:2026-2027-2".into()];
+    }
+    db.commit_jwxt("2026-2027-2", &other).unwrap();
+    db.commit_jwxt("2026-2027-1", &again).unwrap();
+    assert_eq!(
+        db.events()
+            .unwrap()
+            .iter()
+            .filter(|event| event.title == "线代" && event.status == "active")
+            .count(),
+        1
+    );
+    assert!(db.commit_jwxt("2026-2027-1", &[]).is_err());
+    assert_eq!(db.events().unwrap().len(), 3);
+    let mut duplicate = again.clone();
+    duplicate.push(again[0].clone());
+    assert!(db.commit_jwxt("2026-2027-1", &duplicate).is_err());
+    assert!(db.commit_jwxt("2026-2027-9", &again).is_err());
 }

@@ -224,6 +224,8 @@ pub fn snapshot(
             class,
             if profile == "syxt" {
                 w!("日历 · 思源学堂")
+            } else if profile == "jwxt" {
+                w!("日历 · 本研课表")
             } else {
                 w!("日历 · 账户连接（完成登录后关闭窗口）")
             },
@@ -293,7 +295,7 @@ pub fn snapshot(
             &mut token,
         )?;
         web.Navigate(PCWSTR(wide(url).as_ptr()))?;
-        if login {
+        if login && profile != "jwxt" {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let result = (|| -> Result<serde_json::Value> {
@@ -333,6 +335,9 @@ pub fn snapshot(
                         Ok(value) => latest = value,
                         Err(_) if login => {}
                         Err(error) => return Err(error),
+                    }
+                    if profile == "jwxt" && latest["login"] == true {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
                     }
                     if latest["ready"] == true && (!login || latest["login"] != true) {
                         break;
