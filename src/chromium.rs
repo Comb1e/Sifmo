@@ -140,6 +140,40 @@ impl Cdp {
     }
 }
 
+pub fn open_in_chrome(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).context("原网页地址无效")?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        bail!("原网页必须是 HTTPS");
+    }
+    let exe = chrome_executable().context("未找到 Chrome")?;
+    Command::new(exe)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("无法打开 Chrome")?;
+    Ok(())
+}
+fn chrome_executable() -> Option<PathBuf> {
+    for (variable, relative) in [
+        ("ProgramFiles", "Google/Chrome/Application/chrome.exe"),
+        ("ProgramFiles(x86)", "Google/Chrome/Application/chrome.exe"),
+        ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
+    ] {
+        if let Some(base) = std::env::var_os(variable) {
+            let path = PathBuf::from(base).join(relative);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
 fn executable() -> Result<PathBuf> {
     for (variable, relative) in [
         ("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"),

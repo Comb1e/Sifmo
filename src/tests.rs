@@ -2049,6 +2049,30 @@ fn completion_columns_split_status_and_keep_deadline_order() {
         .iter()
         .any(|event| event.category == Category::ModelRelease));
 }
+#[test]
+fn hotspot_page_is_https_without_credentials() {
+    let mut release = event("", "");
+    release.category = Category::ModelRelease;
+    release.source_url = "https://docs.x.ai/docs/release-notes".into();
+    assert_eq!(
+        release.page_url(),
+        Some("https://docs.x.ai/docs/release-notes")
+    );
+    for blocked in [
+        "http://docs.x.ai/docs/release-notes",
+        "https://user:secret@docs.x.ai/docs",
+        "https://:secret@docs.x.ai/docs",
+        "javascript:alert(1)",
+        "chrome://settings",
+        "",
+    ] {
+        release.source_url = blocked.into();
+        assert_eq!(release.page_url(), None, "{blocked}");
+    }
+    release.source_url = "https://www.anthropic.com/news/claude".into();
+    release.category = Category::Internship;
+    assert_eq!(release.page_url(), None);
+}
 fn mooc_event(title: &str, category: Category) -> Event {
     let mut event = event("", "");
     event.title = title.into();

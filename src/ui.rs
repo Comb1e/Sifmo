@@ -80,6 +80,7 @@ enum Action {
     Command(u32),
     Day(NaiveDate),
     Edit(String),
+    Open(String),
     Complete(String),
 }
 #[derive(Clone)]
@@ -729,6 +730,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         Ok(())
                     }
                     Action::Edit(id) => show_event(Some(id)),
+                    Action::Open(id) => open_source_page(&id),
                     Action::Complete(id) => mark_completed(&id),
                 };
                 if let Err(e) = result {
@@ -1282,7 +1284,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         if let Some(hit) = visible_hit(r, view_top, view_bottom) {
             hits.push(Hit {
                 rect: hit,
-                action: Action::Edit(event.id.clone()),
+                action: card_action(event),
             });
         }
         if actionable {
@@ -1572,7 +1574,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         if let Some(hit) = visible_hit(r, view_top, client.bottom) {
             hits.push(Hit {
                 rect: hit,
-                action: Action::Edit(event.id.clone()),
+                action: card_action(&event),
             });
         }
         if toggleable {
@@ -3110,6 +3112,24 @@ unsafe fn show_account(provider: &str) -> Result<()> {
             ),
         ],
     )
+}
+fn card_action(event: &Event) -> Action {
+    if event.page_url().is_some() {
+        Action::Open(event.id.clone())
+    } else {
+        Action::Edit(event.id.clone())
+    }
+}
+unsafe fn open_source_page(id: &str) -> Result<()> {
+    let url = app()
+        .events
+        .iter()
+        .find(|event| event.id == id)
+        .context("事件已变更，请刷新")?
+        .page_url()
+        .context("这条热点没有可打开的原网页")?
+        .to_string();
+    crate::chromium::open_in_chrome(&url)
 }
 unsafe fn mark_completed(id: &str) -> Result<()> {
     let a = app();

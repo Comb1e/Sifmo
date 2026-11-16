@@ -226,6 +226,23 @@ impl Event {
     pub fn is_hotspot(&self) -> bool {
         self.category == Category::ModelRelease
     }
+    /// HTTPS announcement page opened by the installed Chrome. Other events stay editable.
+    pub fn page_url(&self) -> Option<&str> {
+        if !self.is_hotspot() {
+            return None;
+        }
+        let url = self.source_url.trim();
+        let parsed = url::Url::parse(url).ok()?;
+        if parsed.scheme() == "https"
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+        {
+            Some(url)
+        } else {
+            None
+        }
+    }
     /// Incomplete items precede completed ones. Each group orders by deadline, earliest first.
     pub fn completion_rank(&self) -> (u8, i64, String) {
         let tz = self.timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
