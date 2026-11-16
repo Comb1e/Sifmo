@@ -558,15 +558,8 @@ fn store_account(
             db.status(provider, "Ok", "已读取账户快照")?;
         }
         Err(e) => {
-            db.status(
-                provider,
-                if e.to_string().contains("NeedsLogin") {
-                    "NeedsLogin"
-                } else {
-                    "Failed"
-                },
-                &e.to_string(),
-            )?;
+            let message = e.to_string();
+            db.status(provider, failure_state(&message), &message)?;
             report.failures.push(format!("{provider}: {e}"));
             if let Some(mut a) = db.accounts()?.into_iter().find(|a| a.provider == provider) {
                 a.stale = true;

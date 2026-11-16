@@ -1986,6 +1986,179 @@ fn wechat_history_accepts_only_the_named_group() {
     );
     assert!(qq.contains("退出码 7"));
     assert!(!qq.contains("secret"));
+    let stale = cli_failure(
+        &Group {
+            provider: "qq".into(),
+            ..wechat_group("1")
+        },
+        &Captured {
+            success: false,
+            code: 1,
+            stdout: vec![],
+            stderr: b"file is not a database secret".to_vec(),
+        },
+    );
+    assert!(stale.contains("数据库副本已过期"));
+    assert!(!stale.contains("secret"));
+    assert!(crate::connectors::wechat_image_skipped(
+        "错误: V2 .dat: 需要 image AES key（codex 的 image_key 模块尚未填充）"
+    ));
+    assert!(!crate::connectors::wechat_image_skipped("找不到联系人"));
+}
+#[test]
+fn qq_decrypt_tracks_the_live_database_mtime() {
+    use crate::connectors::qq_decrypt_is_current;
+    let root = std::env::temp_dir().join(format!("calendar-qq-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let decrypted = root.join("decrypted");
+    std::fs::create_dir_all(&decrypted).unwrap();
+    let source = root.join("nt_msg.db");
+    std::fs::write(&source, b"sqlite-bytes").unwrap();
+    std::fs::write(decrypted.join("nt_msg_decrypted.db"), b"plain").unwrap();
+    let meta = std::fs::metadata(&source).unwrap();
+    let modified = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let canonical = std::fs::canonicalize(&source).unwrap();
+    let binding = serde_json::json!({
+        "source_path": canonical.to_string_lossy(),
+        "source_size": meta.len(),
+        "source_modified_secs": modified,
+        "account": "1"
+    });
+    std::fs::write(
+        decrypted.join("nt_msg_decrypted.binding.json"),
+        binding.to_string(),
+    )
+    .unwrap();
+    assert!(qq_decrypt_is_current(&root));
+    let stale = serde_json::json!({
+        "source_path": canonical.to_string_lossy(),
+        "source_size": meta.len(),
+        "source_modified_secs": modified + 10,
+        "account": "1"
+    });
+    std::fs::write(
+        decrypted.join("nt_msg_decrypted.binding.json"),
+        stale.to_string(),
+    )
+    .unwrap();
+    assert!(!qq_decrypt_is_current(&root));
+    std::fs::remove_file(decrypted.join("nt_msg_decrypted.db")).unwrap();
+    assert!(!qq_decrypt_is_current(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+#[test]
+fn stale_qq_decrypt_is_parked_and_restored() {
+    use crate::connectors::{park_stale_qq_decrypt, restore_parked_files};
+    let root = std::env::temp_dir().join(format!("calendar-qq-park-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let decrypted = root.join("decrypted");
+    std::fs::create_dir_all(&decrypted).unwrap();
+    let db = decrypted.join("nt_msg_decrypted.db");
+    std::fs::write(&db, b"plain").unwrap();
+    std::fs::write(format!("{}-wal", db.display()), b"wal").unwrap();
+    let parked = park_stale_qq_decrypt(&root).unwrap();
+    assert!(!db.exists());
+    assert!(std::path::Path::new(&format!("{}.stale", db.display())).is_file());
+    std::fs::write(&db, b"partial").unwrap();
+    restore_parked_files(&parked);
+    assert_eq!(std::fs::read(&db).unwrap(), b"plain");
+    assert_eq!(
+        std::fs::read(format!("{}-wal", db.display())).unwrap(),
+        b"wal"
+    );
+    assert!(park_stale_qq_decrypt(&root).unwrap().len() == 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+#[test]
+fn missing_codex_executable_uses_the_fallback_file() {
+    use crate::accounts::choose_executable;
+    let root = std::env::temp_dir().join(format!("calendar-codex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let missing = root.join("old").join("codex.exe");
+    let fallback = root.join("codex.exe");
+    std::fs::write(&fallback, b"x").unwrap();
+    let absent = root.join("nope.exe");
+    assert_eq!(choose_executable(&missing, &fallback), fallback);
+    assert_eq!(choose_executable(&fallback, &missing), fallback);
+    assert_eq!(choose_executable(&missing, &absent), missing);
+    let _ = std::fs::remove_dir_all(&root);
+}
+#[test]
+fn incomplete_refresh_opens_only_the_failed_sources() {
+    use crate::ui::{failure_rows, status_view, StatusView};
+    assert_eq!(status_view("更新未完成"), Some(StatusView::All));
+    assert_eq!(status_view("微信未完成"), Some(StatusView::Wechat));
+    assert_eq!(status_view("读取未完成"), Some(StatusView::All));
+    assert!(status_view("已更新").is_none());
+    assert!(status_view("更新未完成 · 查看来源状态").is_none());
+    let mut settings = Settings::defaults();
+    settings.groups.push(Group {
+        provider: "qq".into(),
+        account: "1".into(),
+        conversation_id: "9".into(),
+        name: "自动化2401".into(),
+        executable: std::path::PathBuf::new(),
+        profile: std::path::PathBuf::new(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    });
+    settings.groups.push(Group {
+        provider: "wechat".into(),
+        account: "a".into(),
+        conversation_id: "b@chatroom".into(),
+        name: "自动控制原理".into(),
+        executable: std::path::PathBuf::new(),
+        profile: std::path::PathBuf::new(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    });
+    let statuses = vec![
+        (
+            "qq:1:9".into(),
+            "NeedsSetup".into(),
+            "数据库副本已过期".into(),
+        ),
+        (
+            "Codex".into(),
+            "NeedsSetup".into(),
+            "未找到可用的 Codex CLI".into(),
+        ),
+        ("openai".into(), "Ok".into(), "已分析".into()),
+        (
+            "wechat:a:b@chatroom".into(),
+            "Failed".into(),
+            "微信图片未解码".into(),
+        ),
+    ];
+    let all = failure_rows(&settings, &statuses, StatusView::All);
+    assert!(all.iter().any(|row| {
+        row.contains("QQ · 自动化2401")
+            && row.contains("[待配置]")
+            && row.contains("数据库副本已过期")
+    }));
+    assert!(all.iter().any(|row| row.starts_with("Codex  [待配置]")));
+    assert!(all.iter().all(|row| !row.contains("已分析")));
+    assert_eq!(failure_rows(&settings, &statuses, StatusView::Qq).len(), 1);
+    assert!(failure_rows(&settings, &statuses, StatusView::Wechat)
+        .iter()
+        .all(|row| row.starts_with("微信 · 自动控制原理")));
+    assert!(failure_rows(&settings, &statuses, StatusView::Accounts)
+        .iter()
+        .all(|row| row.starts_with("Codex")));
+    assert!(failure_rows(
+        &settings,
+        &[("openai".into(), "Ok".into(), "已分析".into())],
+        StatusView::All
+    )
+    .is_empty());
 }
 #[test]
 fn qq_blank_path_binds_only_the_named_account_database() {
@@ -3504,6 +3677,38 @@ fn syxt_blank_script_error_still_reads_todos() {
         "body": r#"{"todo_list":[]}"#,
         "error": ""
     });
+    assert_eq!(
+        browser::snapshot_poll_limit(true, "mooc", "https://www.icourse163.org/learn/X"),
+        std::time::Duration::from_secs(600)
+    );
+    assert_eq!(
+        browser::snapshot_poll_limit(
+            false,
+            "mooc",
+            "https://www.icourse163.org/learn/XJTU-46018?tid=1"
+        ),
+        std::time::Duration::from_secs(45)
+    );
+    assert_eq!(
+        browser::snapshot_poll_limit(
+            false,
+            "mooc",
+            "https://www.icourse163.org/spoc/learn/XJTU-1"
+        ),
+        std::time::Duration::from_secs(45)
+    );
+    assert_eq!(
+        browser::snapshot_poll_limit(
+            false,
+            "mooc",
+            "https://www.icourse163.org/home.htm#/home/course"
+        ),
+        std::time::Duration::from_secs(20)
+    );
+    assert_eq!(
+        browser::snapshot_poll_limit(false, "grok", "https://www.icourse163.org/learn/X"),
+        std::time::Duration::from_secs(20)
+    );
     assert!(browser::snapshot_failure(&value).is_none());
     assert!(syxt::events_from_snapshot(&value).unwrap().is_empty());
     assert_eq!(

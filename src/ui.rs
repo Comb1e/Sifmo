@@ -64,7 +64,94 @@ const TODAY: u32 = 503;
 const SHOW_OPEN: u32 = 504;
 const SHOW_DONE: u32 = 505;
 const SHOW_HOT: u32 = 506;
+const SHOW_STATUS: u32 = 107;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusView {
+    All,
+    Wechat,
+    Qq,
+    Mooc,
+    Accounts,
+    Public,
+}
+pub(crate) fn status_view(message: &str) -> Option<StatusView> {
+    Some(match message {
+        "更新未完成" | "读取未完成" => StatusView::All,
+        "微信未完成" => StatusView::Wechat,
+        "QQ 未完成" => StatusView::Qq,
+        "课程未完成" => StatusView::Mooc,
+        "账户日期未完成" => StatusView::Accounts,
+        "公开活动未完成" => StatusView::Public,
+        _ => return None,
+    })
+}
+pub(crate) fn failure_rows(
+    settings: &Settings,
+    statuses: &[(String, String, String)],
+    view: StatusView,
+) -> Vec<String> {
+    statuses
+        .iter()
+        .filter(|(scope, state, _)| {
+            state != "Ok" && state != "Running" && scope_in_status(settings, scope, view)
+        })
+        .map(|(scope, state, message)| {
+            format!(
+                "{}  [{}]  {message}",
+                source_status_name(settings, scope),
+                source_state_label(state).unwrap_or(state)
+            )
+        })
+        .collect()
+}
+fn scope_in_status(settings: &Settings, scope: &str, view: StatusView) -> bool {
+    match view {
+        StatusView::All => !matches!(scope, "ChatInit" | "ChatList" | "DeepSeek"),
+        StatusView::Wechat => scope.starts_with("wechat:") || scope.starts_with("account:wechat:"),
+        StatusView::Qq => scope.starts_with("qq:") || scope.starts_with("account:qq:"),
+        StatusView::Mooc => scope.starts_with("mooc:") || scope == "MOOC",
+        StatusView::Accounts => scope == "Codex" || scope == "Grok",
+        StatusView::Public => settings
+            .public_sources
+            .iter()
+            .any(|source| source.id == scope),
+    }
+}
+fn source_status_name(settings: &Settings, scope: &str) -> String {
+    if let Some(group) = settings.groups.iter().find(|group| group.scope() == scope) {
+        let provider = if group.provider == "qq" {
+            "QQ"
+        } else {
+            "微信"
+        };
+        return format!("{provider} · {}", group.name);
+    }
+    if let Some(course) = settings
+        .courses
+        .iter()
+        .find(|course| format!("mooc:{}:{}", course.id, course.term_id) == scope)
+    {
+        return format!("MOOC · {}", course.name);
+    }
+    if let Some(source) = settings
+        .public_sources
+        .iter()
+        .find(|source| source.id == scope)
+    {
+        return source.name.clone();
+    }
+    match scope {
+        "Codex" => "Codex".into(),
+        "Grok" => "Grok".into(),
+        "syxt" => "思源学堂".into(),
+        "MOOC" => "MOOC".into(),
+        _ if scope.starts_with("wechat:") => "微信".into(),
+        _ if scope.starts_with("qq:") => "QQ".into(),
+        _ if scope.starts_with("mooc:") => "MOOC".into(),
+        _ => scope.to_string(),
+    }
+}
 pub(crate) fn source_state_label(state: &str) -> Option<&'static str> {
     Some(match state {
         "NeedsLogin" => "请登录",
@@ -174,6 +261,7 @@ struct App {
     busy: bool,
     refresh_pending: bool,
     message: String,
+    failure_filter: Option<StatusView>,
     instance: HINSTANCE,
     source_list: HWND,
     source_keys: Vec<(String, usize)>,
@@ -258,6 +346,41 @@ unsafe fn text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, sc
     );
     SelectObject(dc, old);
     let _ = DeleteObject(font.into());
+}
+unsafe fn underline(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, scale: f32) -> i32 {
+    let font = CreateFontW(
+        -(size as f32 * scale) as i32,
+        0,
+        0,
+        0,
+        app().settings.theme.text_weight(false),
+        0,
+        1,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH.0 as u32 | FF_ROMAN.0 as u32,
+        PCWSTR(wide(&app().settings.theme.font_family).as_ptr()),
+    );
+    let old = SelectObject(dc, font.into());
+    let _ = SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, c);
+    let chars = s.encode_utf16().collect::<Vec<_>>();
+    let mut extent = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &chars, &mut extent);
+    let mut draw = r;
+    let mut owned = chars;
+    let _ = DrawTextW(
+        dc,
+        &mut owned,
+        &mut draw,
+        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    SelectObject(dc, old);
+    let _ = DeleteObject(font.into());
+    extent.cx
 }
 unsafe fn button(
     dc: HDC,
@@ -533,6 +656,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             busy: false,
             refresh_pending: false,
             message: "尚未更新".into(),
+            failure_filter: None,
             instance,
             source_list: HWND::default(),
             source_keys: vec![],
@@ -731,6 +855,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 DefWindowProcW(hwnd, msg, w, l)
             }
         }
+        WM_SETCURSOR => {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool() {
+                let over = app().hits.get(&(hwnd.0 as isize)).is_some_and(|hits| {
+                    hits.iter().any(|hit| {
+                        matches!(hit.action, Action::Command(SHOW_STATUS))
+                            && point.x >= hit.rect.left
+                            && point.x < hit.rect.right
+                            && point.y >= hit.rect.top
+                            && point.y < hit.rect.bottom
+                    })
+                });
+                if over {
+                    if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(Some(cursor));
+                    }
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         WM_LBUTTONUP => {
             let x = l.0 as u16 as i16 as i32;
             let y = (l.0 >> 16) as u16 as i16 as i32;
@@ -841,7 +986,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             app().message = if w.0 == 0 {
                 "已更新"
             } else {
-                "读取未完成，查看来源状态"
+                "读取未完成"
             }
             .into();
             refresh_source_list();
@@ -1332,15 +1477,36 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     }
     SelectClipRgn(dc, None);
     fill(dc, rect(0, footer, width, 43, s), color(&t.background));
-    text(
-        dc,
-        &format!("{}  ·  {}", a.message, a.settings.hotkey),
-        rect(23, footer + 13, width - 46, 23, s),
-        10,
-        color(&t.muted),
-        false,
-        s,
-    );
+    let message = a.message.clone();
+    let hotkey = a.settings.hotkey.clone();
+    if status_view(&message).is_some() {
+        let line = rect(23, footer + 13, width - 46, 23, s);
+        let px = underline(dc, &message, line, 10, color(&t.blue), s);
+        let logical = ((px as f32 / s) as i32).clamp(1, width - 46);
+        hits.push(Hit {
+            rect: rect(23, footer + 13, logical, 23, s),
+            action: Action::Command(SHOW_STATUS),
+        });
+        text(
+            dc,
+            &format!("  ·  {hotkey}"),
+            rect(23 + logical, footer + 13, width - 46 - logical, 23, s),
+            10,
+            color(&t.muted),
+            false,
+            s,
+        );
+    } else {
+        text(
+            dc,
+            &format!("{message}  ·  {hotkey}"),
+            rect(23, footer + 13, width - 46, 23, s),
+            10,
+            color(&t.muted),
+            false,
+            s,
+        );
+    }
 }
 unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let a = app();
@@ -1641,12 +1807,12 @@ fn finish_message(failed: bool, tag: isize) -> &'static str {
         (false, 4) => "账户日期已更新",
         (false, 5) => "公开活动已更新",
         (false, _) => "已更新",
-        (true, 1) => "微信未完成 · 查看来源状态",
-        (true, 2) => "QQ 未完成 · 查看来源状态",
-        (true, 3) => "课程未完成 · 查看来源状态",
-        (true, 4) => "账户日期未完成 · 查看来源状态",
-        (true, 5) => "公开活动未完成 · 查看来源状态",
-        (true, _) => "更新未完成 · 查看来源状态",
+        (true, 1) => "微信未完成",
+        (true, 2) => "QQ 未完成",
+        (true, 3) => "课程未完成",
+        (true, 4) => "账户日期未完成",
+        (true, 5) => "公开活动未完成",
+        (true, _) => "更新未完成",
     }
 }
 fn idle_message(scope: crate::sync::RefreshScope) -> &'static str {
@@ -1684,11 +1850,12 @@ unsafe fn start_refresh() {
     start_work(true, true);
 }
 unsafe fn start_section_refresh() {
-    let a = app();
-    if a.busy {
-        notify(a.settings_window, "请先完成当前连接或读取");
+    if app().busy {
+        notify(app().settings_window, "请先完成当前连接或读取");
         return;
     }
+    heal_codex_executable();
+    let a = app();
     let Some(scope) = section_scope(a.settings_section) else {
         return;
     };
@@ -1734,6 +1901,7 @@ unsafe fn start_session(refresh_boot: bool) {
     start_work(refresh_boot, app().settings.syxt);
 }
 unsafe fn start_work(full: bool, include_syxt: bool) {
+    heal_codex_executable();
     let a = app();
     if a.busy || (!full && !include_syxt) {
         return;
@@ -2121,14 +2289,18 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
     }
     text(
         dc,
-        SECTIONS[a.settings_section],
+        if a.failure_filter.is_some() {
+            "来源状态"
+        } else {
+            SECTIONS[a.settings_section]
+        },
         rect(220, 30, 690, 40, s),
         25,
         color(&t.text),
         true,
         s,
     );
-    if a.settings_section == 0 {
+    if a.settings_section == 0 && a.failure_filter.is_none() {
         rounded(dc, rect(220, 190, 705, 330, s), color(&t.card), s);
         let details = format!(
             "DeepSeek\n{}  ·  {}\n\n显示 / 隐藏\n{}\n\n启动与数据\n{}\n北京时间 · 数据保存在本机",
@@ -2169,19 +2341,61 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
         false,
         s,
     );
-    text(
-        dc,
-        if a.busy {
-            "正在读取，请稍候…"
-        } else {
-            &a.message
-        },
-        rect(222, 637, 700, 30, s),
-        11,
-        color(&t.blue),
-        false,
-        s,
+    let message = if a.busy {
+        "正在读取，请稍候…".to_string()
+    } else {
+        a.message.clone()
+    };
+    if !a.busy && status_view(&message).is_some() {
+        let line = rect(222, 637, 700, 30, s);
+        let px = underline(dc, &message, line, 11, color(&t.blue), s);
+        let logical = ((px as f32 / s) as i32).clamp(1, 700);
+        hits.push(Hit {
+            rect: rect(222, 637, logical, 30, s),
+            action: Action::Command(SHOW_STATUS),
+        });
+    } else {
+        text(
+            dc,
+            &message,
+            rect(222, 637, 700, 30, s),
+            11,
+            color(&t.blue),
+            false,
+            s,
+        );
+    }
+}
+unsafe fn show_failure_status() -> Result<()> {
+    let view = status_view(&app().message).unwrap_or(StatusView::All);
+    show_settings()?;
+    app().failure_filter = Some(view);
+    let _ = ShowWindow(app().source_list, SW_SHOW);
+    let rows = section_commands(app().settings_section).len().div_ceil(3) as i32;
+    let top = 88 + rows * 48 + 18;
+    let height = (556 - top).max(160);
+    let r = rect(220, top, 705, height, dpi(app().settings_window));
+    let _ = SetWindowPos(
+        app().source_list,
+        None,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    refresh_source_list();
+    invalidate(app().settings_window);
+    let _ = SetForegroundWindow(app().settings_window);
+    Ok(())
+}
+unsafe fn heal_codex_executable() {
+    let a = app();
+    let resolved = crate::accounts::usable_codex_executable(&a.settings.accounts.codex_executable);
+    if resolved != a.settings.accounts.codex_executable {
+        a.settings.accounts.codex_executable = resolved;
+        let _ = a.settings.save(&a.paths);
+    }
 }
 unsafe fn show_settings() -> Result<()> {
     if app().settings_window.0.is_null() {
@@ -2215,6 +2429,7 @@ unsafe fn show_settings() -> Result<()> {
     Ok(())
 }
 unsafe fn set_settings_section(section: usize) -> Result<()> {
+    app().failure_filter = None;
     app().settings_section = section.min(SECTIONS.len() - 1);
     let old = std::mem::take(&mut app().settings_buttons);
     for (_, h) in old {
@@ -2542,6 +2757,30 @@ unsafe fn refresh_source_list() {
     let selected = SendMessageW(a.source_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
     SendMessageW(a.source_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
     a.source_keys.clear();
+    if let Some(view) = a.failure_filter {
+        let statuses = a.db.statuses().unwrap_or_default();
+        let mut rows = failure_rows(&a.settings, &statuses, view);
+        if rows.is_empty() {
+            rows.push("没有未完成的来源".into());
+        }
+        for row in rows {
+            let value = wide(&row);
+            SendMessageW(
+                a.source_list,
+                LB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(value.as_ptr() as isize),
+            );
+            a.source_keys.push(("status".into(), 0));
+        }
+        SendMessageW(
+            a.source_list,
+            LB_SETCURSEL,
+            WPARAM(selected.max(0) as usize),
+            LPARAM(0),
+        );
+        return;
+    }
     let statuses = a.db.statuses().unwrap_or_default();
     let accounts = a.settings.chat_accounts.clone();
     let mut entries: Vec<(String, usize, String, String)> = Vec::new();
@@ -2684,6 +2923,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         REFRESH => start_refresh(),
         REFRESH_SECTION => start_section_refresh(),
         SETTINGS => show_settings()?,
+        SHOW_STATUS => show_failure_status()?,
         QUIT => {
             if app().busy {
                 notify(hwnd, "更新仍在进行，完成后可退出。");

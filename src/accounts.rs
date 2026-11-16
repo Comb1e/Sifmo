@@ -89,8 +89,27 @@ pub fn default_codex_executable() -> std::path::PathBuf {
     "codex".into()
 }
 
+pub fn choose_executable(
+    configured: &std::path::Path,
+    fallback: &std::path::Path,
+) -> std::path::PathBuf {
+    if configured.is_file() {
+        configured.to_path_buf()
+    } else if fallback.is_file() {
+        fallback.to_path_buf()
+    } else {
+        configured.to_path_buf()
+    }
+}
+
+/// A saved Codex package path expires when the Store updates the folder name.
+pub fn usable_codex_executable(configured: &std::path::Path) -> std::path::PathBuf {
+    choose_executable(configured, &default_codex_executable())
+}
+
 pub fn codex(settings: &Settings, paths: &Paths) -> Result<AccountSnapshot> {
-    let mut child = Command::new(&settings.accounts.codex_executable)
+    let executable = usable_codex_executable(&settings.accounts.codex_executable);
+    let mut child = Command::new(&executable)
         .args(["app-server", "--listen", "stdio://"])
         .current_dir(&paths.root)
         .creation_flags(0x08000000)

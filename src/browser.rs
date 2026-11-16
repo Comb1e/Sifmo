@@ -324,11 +324,7 @@ pub fn snapshot(
                 } else {
                     script.to_string()
                 };
-                let limit = if login {
-                    Duration::from_secs(600)
-                } else {
-                    Duration::from_secs(20)
-                };
+                let limit = snapshot_poll_limit(login, profile, url);
                 let pause = if login { 1000 } else { 400 };
                 let start = Instant::now();
                 let mut latest = serde_json::Value::Null;
@@ -384,6 +380,17 @@ pub fn snapshot(
     }
 }
 
+/// Course outline calls often return just after the generic page budget.
+/// Login waits for the person. Catalogue and other pages keep the short poll.
+pub(crate) fn snapshot_poll_limit(login: bool, profile: &str, url: &str) -> Duration {
+    if login {
+        Duration::from_secs(600)
+    } else if profile == "mooc" && (url.contains("/learn/") || url.contains("/spoc/learn/")) {
+        Duration::from_secs(45)
+    } else {
+        Duration::from_secs(20)
+    }
+}
 pub fn run(paths: &Paths, profile: &str, url: &str, script: &str) -> Result<serde_json::Value> {
     run_timed(paths, profile, url, script, Duration::from_secs(110))
 }

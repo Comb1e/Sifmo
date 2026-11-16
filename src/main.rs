@@ -182,7 +182,13 @@ fn preserve_account_logins(
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    if chat_setup::retain_verified_connectors(&mut settings, &install) {
+    let codex = accounts::usable_codex_executable(&settings.accounts.codex_executable);
+    let mut changed = chat_setup::retain_verified_connectors(&mut settings, &install);
+    if codex != settings.accounts.codex_executable {
+        settings.accounts.codex_executable = codex;
+        changed = true;
+    }
+    if changed {
         settings.save(paths)?;
     }
     Ok(settings)

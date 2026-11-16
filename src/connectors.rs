@@ -139,6 +139,13 @@ impl Connector for Chat<'_> {
             bail!("NeedsSetup: CLI 校验值与设置不符，请重新验证。已保存的账户配置和登录数据仍在");
         }
         fs::create_dir_all(&g.profile)?;
+        if g.provider == "qq" {
+            refresh_qq_database(
+                g,
+                Timeout::from_secs(s.qq_prepare_seconds),
+                s.max_response_bytes,
+            )?;
+        }
         let scope = self.scope();
         let previous = db.chat_cursor(&scope)?;
         let until_now = Utc::now().timestamp();
@@ -261,16 +268,22 @@ impl Connector for Chat<'_> {
                 break;
             }
         }
+        let mut skipped_images = 0;
         if g.provider == "wechat" {
-            items.extend(wechat_images(g, s, &environment, since, until)?);
+            let (images, skipped) = wechat_images(g, s, &environment, since, until)?;
+            items.extend(images);
+            skipped_images = skipped;
         }
         let cursor = advance_chat_cursor(previous.as_ref(), until, &seen, reached_end);
-        let note = if cursor.pending_before.is_some() {
+        let mut note = if cursor.pending_before.is_some() {
             "本次读取达到上限，已记下进度，下次继续更早的记录".to_string()
         } else {
             let label = Moment::instant(cursor.covered_through).label(chrono_tz::Asia::Shanghai);
             format!("已读到 {label}，之后只读取新的消息")
         };
+        if skipped_images > 0 {
+            note.push_str(&format!("；{skipped_images} 张图片因缺少解码密钥未收入"));
+        }
         let checkpoint = cursor.covered_through;
         Ok(Collected {
             items,
@@ -282,10 +295,16 @@ impl Connector for Chat<'_> {
 }
 pub(crate) fn cli_failure(g: &Group, output: &crate::process::Captured) -> String {
     if g.provider != "wechat" {
-        return format!(
-            "NeedsSetup: 连接器退出码 {}，请完成本地初始化或重新登录",
-            output.code
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail =
+            if stderr.contains("file is not a database") || stderr.contains("already exists") {
+                "数据库副本已过期"
+            } else if stderr.contains("解密失败") || stderr.contains("sqlcipher") {
+                "数据库解密失败，请重新准备账户"
+            } else {
+                "请完成本地初始化或重新登录"
+            };
+        return format!("NeedsSetup: 连接器退出码 {}，{detail}", output.code);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = if stderr.contains("找不到联系人") {
@@ -299,6 +318,119 @@ pub(crate) fn cli_failure(g: &Group, output: &crate::process::Captured) -> Strin
         "连接器未能读取该群，请确认已初始化并且名称与聊天列表完全一致"
     };
     format!("NeedsSetup: {detail}")
+}
+#[derive(serde::Deserialize)]
+struct QqBinding {
+    source_path: String,
+    source_size: u64,
+    source_modified_secs: Option<u64>,
+}
+/// The decrypted copy matches the live QQ database. A newer write with the same
+/// size still counts as stale, because QQ preallocates the file.
+pub(crate) fn qq_decrypt_is_current(profile: &std::path::Path) -> bool {
+    let decrypted = profile.join("decrypted").join("nt_msg_decrypted.db");
+    let binding_path = profile
+        .join("decrypted")
+        .join("nt_msg_decrypted.binding.json");
+    if !decrypted.is_file() {
+        return false;
+    }
+    let Some(binding) = fs::read_to_string(&binding_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<QqBinding>(&text).ok())
+    else {
+        return false;
+    };
+    let source = std::path::Path::new(&binding.source_path);
+    let Ok(meta) = fs::metadata(source) else {
+        return false;
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    let canonical = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    canonical.to_string_lossy() == binding.source_path
+        && meta.len() == binding.source_size
+        && modified == binding.source_modified_secs
+}
+pub(crate) fn qq_decrypt_sidecars(profile: &std::path::Path) -> [std::path::PathBuf; 3] {
+    let decrypted = profile.join("decrypted").join("nt_msg_decrypted.db");
+    [
+        decrypted.clone(),
+        std::path::PathBuf::from(format!("{}-wal", decrypted.display())),
+        std::path::PathBuf::from(format!("{}-shm", decrypted.display())),
+    ]
+}
+/// Move a stale plaintext database aside. `sqlcipher_export` fails when the
+/// destination already has tables, and a failed export must not discard the
+/// previous copy.
+pub(crate) fn park_stale_qq_decrypt(
+    profile: &std::path::Path,
+) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+    let mut parked = Vec::new();
+    for path in qq_decrypt_sidecars(profile) {
+        if !path.is_file() {
+            continue;
+        }
+        let aside = std::path::PathBuf::from(format!("{}.stale", path.display()));
+        if aside.is_file() {
+            fs::remove_file(&aside)?;
+        }
+        fs::rename(&path, &aside)?;
+        parked.push((path, aside));
+    }
+    Ok(parked)
+}
+pub(crate) fn restore_parked_files(parked: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    for (path, aside) in parked.iter().rev() {
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::rename(aside, path);
+    }
+}
+fn refresh_qq_database(group: &Group, timeout: Timeout, limit: usize) -> Result<()> {
+    if qq_decrypt_is_current(&group.profile) {
+        return Ok(());
+    }
+    let parked = park_stale_qq_decrypt(&group.profile)?;
+    // Init is not a group history query, so it must not carry the group gate.
+    let output = crate::process::capture(
+        &group.executable,
+        &[
+            "init".into(),
+            "--account".into(),
+            group.account.clone(),
+            "--consent-decrypt".into(),
+            "--json".into(),
+        ],
+        &group.profile,
+        &[
+            (
+                "CALENDAR_CONNECTOR_HOME",
+                group.profile.to_string_lossy().into_owned(),
+            ),
+            ("CALENDAR_ACCOUNT", group.account.clone()),
+        ],
+        None,
+        timeout,
+        limit,
+    );
+    let current = qq_decrypt_is_current(&group.profile);
+    if !current {
+        restore_parked_files(&parked);
+    } else {
+        for (_, aside) in &parked {
+            let _ = fs::remove_file(aside);
+        }
+    }
+    match output {
+        Ok(captured) if captured.success && current => Ok(()),
+        Ok(captured) => bail!("{}", cli_failure(group, &captured)),
+        Err(error) => Err(error),
+    }
 }
 pub(crate) fn confirm_wechat_group(group: &Group, value: &Value) -> Result<()> {
     let expected = group.conversation_id.as_str();
@@ -599,14 +731,18 @@ pub(crate) fn allowed_attachments(g: &Group, m: &Value, max_bytes: usize) -> Vec
     out
 }
 
+pub(crate) fn wechat_image_skipped(stderr: &str) -> bool {
+    stderr.contains("image AES key") || stderr.contains("V2 .dat")
+}
 fn wechat_images(
     g: &Group,
     s: &Settings,
     environment: &[(&str, String)],
     since: i64,
     until: i64,
-) -> Result<Vec<SourceItem>> {
+) -> Result<(Vec<SourceItem>, usize)> {
     let mut items = Vec::new();
+    let mut skipped = 0;
     let folder = g.profile.join("attachments");
     fs::create_dir_all(&folder)?;
     let mut offset = 0;
@@ -655,7 +791,7 @@ fn wechat_images(
                     path.to_string_lossy().into_owned(),
                     "--json".into(),
                 ];
-                crate::process::bounded(
+                let extracted = crate::process::capture(
                     &g.executable,
                     &args,
                     &g.profile,
@@ -663,8 +799,14 @@ fn wechat_images(
                     None,
                     Timeout::from_secs(60),
                     s.max_response_bytes,
-                )
-                .context("微信图片未解码，保留检查点等待重试")?;
+                )?;
+                if !extracted.success {
+                    if wechat_image_skipped(&String::from_utf8_lossy(&extracted.stderr)) {
+                        skipped += 1;
+                        continue;
+                    }
+                    bail!("微信图片未解码，保留检查点等待重试");
+                }
             }
             if fs::metadata(&path)?.len() > s.max_attachment_bytes as u64 {
                 bail!("微信图片超过附件上限");
@@ -692,7 +834,7 @@ fn wechat_images(
             break;
         }
     }
-    Ok(items)
+    Ok((items, skipped))
 }
 pub fn public(s: &Settings, source: &PublicSource, key: Option<&str>) -> Result<Collected> {
     let response = crate::http::request(
