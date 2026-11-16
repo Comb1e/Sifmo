@@ -1330,7 +1330,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         text(
             dc,
             &day.day().to_string(),
-            rect(x + 10, y + 6, cell - 18, 22, s),
+            rect(x + 10, y + 9, cell - 18, 28, s),
             16,
             color(if day.month() != a.month.month() {
                 &t.muted
@@ -1340,41 +1340,21 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             day == today(),
             s,
         );
-        let mut count = 0;
-        let mut role = CalendarMark::default();
-        for event in &a.events {
-            if !(a.settings.event_visible(event)
-                && event.status != "dismissed"
-                && event.status != "cancelled")
-            {
-                continue;
-            }
-            let mark = event.marks_on(day, chrono_tz::Asia::Shanghai);
-            if !mark.visible() {
-                continue;
-            }
-            count += 1;
-            role.start |= mark.start;
-            role.end |= mark.end;
-        }
-        let mut line_y = y + 28;
-        if let Some(label) = role.span_label() {
-            text(
-                dc,
-                label,
-                rect(x + 10, line_y, cell - 18, 18, s),
-                10,
-                color(&t.amber),
-                true,
-                s,
-            );
-            line_y += 16;
-        }
+        let count = a
+            .events
+            .iter()
+            .filter(|event| {
+                a.settings.event_visible(event)
+                    && event.status != "dismissed"
+                    && event.status != "cancelled"
+                    && event.overlaps(day, day + Duration::days(1), chrono_tz::Asia::Shanghai)
+            })
+            .count();
         if count > 0 {
             text(
                 dc,
                 &format!("{count} 项"),
-                rect(x + 10, line_y, cell - 18, 18, s),
+                rect(x + 10, y + 39, cell - 18, 22, s),
                 10,
                 color(&t.blue),
                 false,
