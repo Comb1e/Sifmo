@@ -1388,6 +1388,75 @@ fn completion_orders_open_items_before_finished_ones_by_deadline() {
         ["early", "late", "missing", "done"]
     );
 }
+#[test]
+fn completion_columns_split_status_and_keep_deadline_order() {
+    let mut open_late = event("", "");
+    open_late.id = "late".into();
+    open_late.deadline = moment("2026-11-20");
+    open_late.title = "a".into();
+    let mut open_early = event("", "");
+    open_early.id = "early".into();
+    open_early.deadline = moment("2026-11-01");
+    open_early.title = "z".into();
+    let mut open_missing = event("", "");
+    open_missing.id = "missing".into();
+    open_missing.title = "缺".into();
+    let mut cancelled = event("", "");
+    cancelled.id = "cancelled".into();
+    cancelled.status = "cancelled".into();
+    cancelled.deadline = moment("2026-10-15");
+    cancelled.title = "取消".into();
+    let mut review = event("", "");
+    review.id = "review".into();
+    review.status = "review".into();
+    review.title = "待确认".into();
+    let mut done_late = event("", "");
+    done_late.id = "done-late".into();
+    done_late.status = "completed".into();
+    done_late.deadline = moment("2026-09-01");
+    done_late.title = "a".into();
+    let mut done_early = event("", "");
+    done_early.id = "done-early".into();
+    done_early.status = "completed".into();
+    done_early.deadline = moment("2026-08-01");
+    done_early.title = "z".into();
+    let mut done_missing = event("", "");
+    done_missing.id = "done-missing".into();
+    done_missing.status = "completed".into();
+    done_missing.title = "完成缺".into();
+    let rows = [
+        done_late,
+        open_missing,
+        open_late,
+        cancelled,
+        done_missing,
+        review,
+        done_early,
+        open_early,
+    ];
+    assert!(completion_column(&[], false).is_empty());
+    assert!(completion_column(&[], true).is_empty());
+    assert_eq!(
+        completion_column(&rows, false)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["cancelled", "early", "late", "review", "missing"]
+    );
+    assert_eq!(
+        completion_column(&rows, true)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["done-early", "done-late", "done-missing"]
+    );
+    assert!(completion_column(&rows, false)
+        .iter()
+        .all(|event| event.status != "completed"));
+    assert!(completion_column(&rows, true)
+        .iter()
+        .all(|event| event.status == "completed"));
+}
 fn mooc_event(title: &str, category: Category) -> Event {
     let mut event = event("", "");
     event.title = title.into();

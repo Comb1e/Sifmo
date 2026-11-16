@@ -233,6 +233,18 @@ impl Event {
     }
 }
 
+/// One completion column. Open rows exclude completed items; the other column keeps only those.
+/// Each column orders by deadline, earliest first, and leaves a missing deadline last.
+pub fn completion_column(events: &[Event], completed: bool) -> Vec<Event> {
+    let mut rows: Vec<Event> = events
+        .iter()
+        .filter(|event| (event.status == "completed") == completed)
+        .cloned()
+        .collect();
+    rows.sort_by_key(Event::completion_rank);
+    rows
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
     pub path: String,
