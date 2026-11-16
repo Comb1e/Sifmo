@@ -151,9 +151,17 @@ impl Event {
         }
         Ok(())
     }
+    /// MOOC peer review is kept in the store and is not drawn on any date.
+    pub fn on_calendar(&self) -> bool {
+        self.category != Category::PeerReview
+    }
     /// Calendar placement for one local date. A start and an end together occupy
     /// those two dates only. A deadline occupies its own date and does not fill the span.
+    /// A peer-review window occupies no date.
     pub fn marks_on(&self, day: NaiveDate, zone: Tz) -> CalendarMark {
+        if !self.on_calendar() {
+            return CalendarMark::default();
+        }
         let source_zone = self.timezone.parse().unwrap_or(zone);
         let reset = self.category == Category::QuotaReset;
         let start = if reset {
@@ -227,7 +235,7 @@ impl Event {
         self.category == Category::ModelRelease
     }
     /// Pending and done columns, plus the complete control. A MOOC peer-review
-    /// window stays on its start and end dates without either label.
+    /// window is omitted from those columns and from the calendar.
     pub fn tracks_completion(&self) -> bool {
         !self.is_hotspot() && self.category != Category::PeerReview
     }
@@ -323,7 +331,7 @@ pub enum ScheduleColumn {
 }
 
 /// One schedule column. Model releases always use [`ScheduleColumn::Hot`].
-/// MOOC peer review is omitted; [`schedule_view`] appends those windows after the column.
+/// MOOC peer review is omitted from every column.
 /// Open and done order by deadline, earliest first, and leave a missing deadline last.
 /// Hotspot rows order by time, newest first, and leave a missing time last.
 pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
@@ -350,18 +358,9 @@ pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
     rows
 }
 
-/// Column rows, then MOOC peer-review windows ordered by deadline. The windows
-/// are not members of 未完成, 已完成, or 热点信息.
+/// Rows drawn for one column. MOOC peer review is left out of the list.
 pub fn schedule_view(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
-    let mut rows = schedule_column(events, column);
-    let mut reviews: Vec<Event> = events
-        .iter()
-        .filter(|event| event.category == Category::PeerReview)
-        .cloned()
-        .collect();
-    reviews.sort_by_key(|event| (event.sort_time(), event.title.clone()));
-    rows.extend(reviews);
-    rows
+    schedule_column(events, column)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

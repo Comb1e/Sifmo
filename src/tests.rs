@@ -167,6 +167,47 @@ fn deadline_inside_a_span_does_not_fill_the_middle() {
     );
 }
 #[test]
+fn peer_review_is_absent_from_every_calendar_day() {
+    let zone = chrono_tz::Asia::Shanghai;
+    let mut review = event("2027-01-01 09:00", "2027-01-06 18:00");
+    review.category = Category::PeerReview;
+    review.deadline = moment("2027-01-04 23:30");
+    assert!(!review.on_calendar());
+    for day in 1..=7 {
+        let d = date(&format!("2027-01-{day:02}"));
+        assert!(!review.marks_on(d, zone).visible(), "{day}");
+    }
+    assert!(!review.overlaps(date("2026-12-31"), date("2027-01-08"), zone));
+    let mut undated = event("", "");
+    undated.category = Category::PeerReview;
+    undated.status = "review".into();
+    assert!(!undated.marks_on(date("2027-01-01"), zone).visible());
+    assert!(!undated.overlaps(date("2027-01-01"), date("2027-01-02"), zone));
+    let quiz = event("2027-01-01", "2027-01-06");
+    assert!(quiz.on_calendar());
+    assert!(quiz.marks_on(date("2027-01-01"), zone).start);
+    assert!(quiz.marks_on(date("2027-01-06"), zone).end);
+    assert!(!quiz.marks_on(date("2027-01-03"), zone).visible());
+    let rows = [review, quiz];
+    for column in [
+        ScheduleColumn::Open,
+        ScheduleColumn::Done,
+        ScheduleColumn::Hot,
+    ] {
+        let view = schedule_view(&rows, column);
+        assert!(view
+            .iter()
+            .all(|event| event.category != Category::PeerReview));
+        match column {
+            ScheduleColumn::Open => {
+                assert_eq!(view.len(), 1);
+                assert_eq!(view[0].category, Category::LabReport);
+            }
+            ScheduleColumn::Done | ScheduleColumn::Hot => assert!(view.is_empty()),
+        }
+    }
+}
+#[test]
 fn instant_on_left_boundary_is_included() {
     let e = event("2027-01-01 00:00", "2027-01-01 00:00");
     assert!(e.overlaps(
@@ -2680,12 +2721,11 @@ fn completion_columns_split_status_and_keep_deadline_order() {
             view.iter()
                 .map(|event| event.id.as_str())
                 .collect::<Vec<_>>(),
-            column_ids
-                .iter()
-                .map(String::as_str)
-                .chain(["peer-done", "peer-open"])
-                .collect::<Vec<_>>()
+            column_ids.iter().map(String::as_str).collect::<Vec<_>>()
         );
+        assert!(view
+            .iter()
+            .all(|event| event.category != Category::PeerReview));
     }
 }
 #[test]

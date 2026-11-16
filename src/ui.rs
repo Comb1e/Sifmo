@@ -1364,6 +1364,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         .iter()
         .filter(|e| {
             a.settings.event_visible(e)
+                && e.on_calendar()
                 && matches!(e.status.as_str(), "active" | "completed")
                 && e.overlaps(from, until, chrono_tz::Asia::Shanghai)
                 && !matches!(e.category, Category::QuotaReset | Category::Membership)
@@ -1618,6 +1619,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             .iter()
             .filter(|event| {
                 a.settings.event_visible(event)
+                    && event.on_calendar()
                     && event.status != "dismissed"
                     && event.status != "cancelled"
                     && event.overlaps(day, day + Duration::days(1), chrono_tz::Asia::Shanghai)
@@ -1659,6 +1661,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         .iter()
         .filter(|e| {
             a.settings.event_visible(e)
+                && e.on_calendar()
                 && e.status != "dismissed"
                 && if a.review {
                     e.status == "review"
