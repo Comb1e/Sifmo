@@ -222,6 +222,10 @@ impl Event {
             .and_then(|m| m.timestamp(tz).ok())
             .unwrap_or(i64::MAX)
     }
+    /// Model releases are announcements. They stay out of the completion columns.
+    pub fn is_hotspot(&self) -> bool {
+        self.category == Category::ModelRelease
+    }
     /// Incomplete items precede completed ones. Each group orders by deadline, earliest first.
     pub fn completion_rank(&self) -> (u8, i64, String) {
         let tz = self.timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
@@ -288,15 +292,38 @@ impl CalendarMark {
     }
 }
 
-/// One completion column. Open rows exclude completed items; the other column keeps only those.
-/// Each column orders by deadline, earliest first, and leaves a missing deadline last.
-pub fn completion_column(events: &[Event], completed: bool) -> Vec<Event> {
+/// Which schedule list is on screen. The two windows remember this independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleColumn {
+    Open,
+    Done,
+    Hot,
+}
+
+/// One schedule column. Model releases always use [`ScheduleColumn::Hot`].
+/// Open and done order by deadline, earliest first, and leave a missing deadline last.
+/// Hotspot rows order by time, newest first, and leave a missing time last.
+pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
     let mut rows: Vec<Event> = events
         .iter()
-        .filter(|event| (event.status == "completed") == completed)
+        .filter(|event| match column {
+            ScheduleColumn::Hot => event.is_hotspot(),
+            ScheduleColumn::Done => !event.is_hotspot() && event.status == "completed",
+            ScheduleColumn::Open => !event.is_hotspot() && event.status != "completed",
+        })
         .cloned()
         .collect();
-    rows.sort_by_key(Event::completion_rank);
+    match column {
+        ScheduleColumn::Hot => rows.sort_by_key(|event| {
+            let time = event.sort_time();
+            (
+                u8::from(time == i64::MAX),
+                std::cmp::Reverse(if time == i64::MAX { 0 } else { time }),
+                event.title.clone(),
+            )
+        }),
+        ScheduleColumn::Open | ScheduleColumn::Done => rows.sort_by_key(Event::completion_rank),
+    }
     rows
 }
 

@@ -61,6 +61,7 @@ const NEXT: u32 = 502;
 const TODAY: u32 = 503;
 const SHOW_OPEN: u32 = 504;
 const SHOW_DONE: u32 = 505;
+const SHOW_HOT: u32 = 506;
 
 fn source_work_scope(kind: u32) -> &'static str {
     match kind {
@@ -143,8 +144,8 @@ struct App {
     month: NaiveDate,
     scroll: i32,
     agenda_scroll: i32,
-    widget_completed: bool,
-    calendar_completed: bool,
+    widget_column: ScheduleColumn,
+    calendar_column: ScheduleColumn,
     review: bool,
     busy: bool,
     refresh_pending: bool,
@@ -290,6 +291,101 @@ unsafe fn switch_button(
     );
     hits.push(Hit { rect: r, action });
 }
+unsafe fn schedule_switches(
+    dc: HDC,
+    origin_x: i32,
+    y: i32,
+    width: i32,
+    column: ScheduleColumn,
+    counts: (usize, usize, usize),
+    hits: &mut Vec<Hit>,
+    s: f32,
+    theme: &Theme,
+) {
+    let (open, done, hot) = counts;
+    let specs = [
+        (
+            format!("未完成 {open}"),
+            SHOW_OPEN,
+            column == ScheduleColumn::Open,
+        ),
+        (
+            format!("已完成 {done}"),
+            SHOW_DONE,
+            column == ScheduleColumn::Done,
+        ),
+        (
+            format!("热点信息 {hot}"),
+            SHOW_HOT,
+            column == ScheduleColumn::Hot,
+        ),
+    ];
+    let gap = 6;
+    let count = specs.len() as i32;
+    let each = (width - gap * (count - 1)) / count;
+    for (index, (label, command, selected)) in specs.into_iter().enumerate() {
+        let x = origin_x + index as i32 * (each + gap);
+        let button_width = if index as i32 + 1 == count {
+            width - index as i32 * (each + gap)
+        } else {
+            each
+        };
+        switch_button(
+            dc,
+            &label,
+            rect(x, y, button_width, 32, s),
+            Action::Command(command),
+            hits,
+            s,
+            theme,
+            selected,
+        );
+    }
+}
+fn card_heading(event: &Event) -> String {
+    if event.is_hotspot() {
+        return match event.status.as_str() {
+            "cancelled" => format!("{}  ·  已取消", event.category.label()),
+            "review" => format!("{}  ·  待确认", event.category.label()),
+            _ => event.category.label().into(),
+        };
+    }
+    format!(
+        "{}  ·  {}",
+        event.category.label(),
+        match event.status.as_str() {
+            "completed" => "已完成",
+            "cancelled" => "已取消",
+            "review" => "待确认",
+            _ => "进行中",
+        }
+    )
+}
+fn column_empty(column: ScheduleColumn, widget: bool) -> &'static str {
+    match (widget, column) {
+        (true, ScheduleColumn::Done) => "这三天暂无已完成",
+        (true, ScheduleColumn::Hot) => "这三天暂无热点信息",
+        (true, ScheduleColumn::Open) => "这三天暂无未完成",
+        (false, ScheduleColumn::Done) => "暂无已完成",
+        (false, ScheduleColumn::Hot) => "暂无热点信息",
+        (false, ScheduleColumn::Open) => "暂无未完成",
+    }
+}
+fn schedule_counts(events: &[Event]) -> (usize, usize, usize) {
+    let mut open = 0;
+    let mut done = 0;
+    let mut hot = 0;
+    for event in events {
+        if event.is_hotspot() {
+            hot += 1;
+        } else if event.status == "completed" {
+            done += 1;
+        } else {
+            open += 1;
+        }
+    }
+    (open, done, hot)
+}
 unsafe fn chip(dc: HDC, label: &str, r: RECT, s: f32, theme: &Theme) {
     let brush = CreateSolidBrush(color("#EEF3FE"));
     let pen = CreatePen(PS_SOLID, (s.max(1.0)) as i32, color(&theme.blue));
@@ -407,8 +503,8 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             month: today().with_day(1).unwrap(),
             scroll: 0,
             agenda_scroll: 0,
-            widget_completed: false,
-            calendar_completed: false,
+            widget_column: ScheduleColumn::Open,
+            calendar_column: ScheduleColumn::Open,
             review: false,
             busy: false,
             refresh_pending: false,
@@ -1094,40 +1190,10 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         })
         .cloned()
         .collect();
-    let open_count = upcoming.iter().filter(|e| e.status != "completed").count();
-    let done_count = upcoming.len() - open_count;
-    let gap = 8;
-    let button_width = (width - 32 - gap) / 2;
-    let open_label = format!("未完成 {open_count}");
-    let done_label = format!("已完成 {done_count}");
-    switch_button(
-        dc,
-        &open_label,
-        rect(16, y, button_width, 32, s),
-        Action::Command(SHOW_OPEN),
-        hits,
-        s,
-        &t,
-        !a.widget_completed,
-    );
-    switch_button(
-        dc,
-        &done_label,
-        rect(
-            16 + button_width + gap,
-            y,
-            width - 32 - button_width - gap,
-            32,
-            s,
-        ),
-        Action::Command(SHOW_DONE),
-        hits,
-        s,
-        &t,
-        a.widget_completed,
-    );
+    let counts = schedule_counts(&upcoming);
+    schedule_switches(dc, 16, y, width - 32, a.widget_column, counts, hits, s, &t);
     y += 44;
-    let shown = completion_column(&upcoming, a.widget_completed);
+    let shown = schedule_column(&upcoming, a.widget_column);
     let area_top = y;
     let footer = (client.bottom as f32 / s) as i32 - 43;
     let _ = IntersectClipRect(
@@ -1164,11 +1230,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         rounded(dc, rect(16, y, width - 32, 72, s), color(&t.card), s);
         text(
             dc,
-            if a.widget_completed {
-                "这三天暂无已完成"
-            } else {
-                "这三天暂无未完成"
-            },
+            column_empty(a.widget_column, true),
             rect(30, y + 22, width - 60, 28, s),
             16,
             color(&t.text),
@@ -1180,17 +1242,25 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let view_bottom = (footer as f32 * s) as i32;
     for event in &shown {
         rounded(dc, rect(16, y, width - 32, 140, s), color(&t.card), s);
-        let action_label = if event.status == "completed" {
-            "恢复"
-        } else {
-            "已完成"
-        };
+        let actionable = !event.is_hotspot();
         let chip_rect = rect(width - 104, y + 14, 76, 28, s);
-        chip(dc, action_label, chip_rect, s, &t);
+        if actionable {
+            chip(
+                dc,
+                if event.status == "completed" {
+                    "恢复"
+                } else {
+                    "已完成"
+                },
+                chip_rect,
+                s,
+                &t,
+            );
+        }
         text(
             dc,
             &event.title,
-            rect(29, y + 10, width - 150, 38, s),
+            rect(29, y + 10, width - if actionable { 150 } else { 58 }, 38, s),
             14,
             color(&t.text),
             true,
@@ -1215,11 +1285,13 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
                 action: Action::Edit(event.id.clone()),
             });
         }
-        if let Some(hit) = visible_hit(chip_rect, view_top, view_bottom) {
-            hits.push(Hit {
-                rect: hit,
-                action: Action::Complete(event.id.clone()),
-            });
+        if actionable {
+            if let Some(hit) = visible_hit(chip_rect, view_top, view_bottom) {
+                hits.push(Hit {
+                    rect: hit,
+                    action: Action::Complete(event.id.clone()),
+                });
+            }
         }
         y += 152;
     }
@@ -1400,33 +1472,9 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         })
         .cloned()
         .collect();
-    let open_count = relevant.iter().filter(|e| e.status != "completed").count();
-    let done_count = relevant.len() - open_count;
-    let gap = 8;
-    let button_width = (w - gap) / 2;
-    let open_label = format!("未完成 {open_count}");
-    let done_label = format!("已完成 {done_count}");
-    switch_button(
-        dc,
-        &open_label,
-        rect(x, 124, button_width, 32, s),
-        Action::Command(SHOW_OPEN),
-        hits,
-        s,
-        &t,
-        !a.calendar_completed,
-    );
-    switch_button(
-        dc,
-        &done_label,
-        rect(x + button_width + gap, 124, w - button_width - gap, 32, s),
-        Action::Command(SHOW_DONE),
-        hits,
-        s,
-        &t,
-        a.calendar_completed,
-    );
-    let shown = completion_column(&relevant, a.calendar_completed);
+    let counts = schedule_counts(&relevant);
+    schedule_switches(dc, x, 124, w, a.calendar_column, counts, hits, s, &t);
+    let shown = schedule_column(&relevant, a.calendar_column);
     let _ = IntersectClipRect(
         dc,
         (x as f32 * s) as i32,
@@ -1451,11 +1499,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     } else if shown.is_empty() {
         text(
             dc,
-            if a.calendar_completed {
-                "暂无已完成"
-            } else {
-                "暂无未完成"
-            },
+            column_empty(a.calendar_column, false),
             rect(x + 12, y + 25, w - 24, 40, s),
             15,
             color(&t.muted),
@@ -1472,7 +1516,8 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         };
         let r = rect(x, y, w, 164, s);
         rounded(dc, r, color(&t.card), s);
-        let toggleable = matches!(event.status.as_str(), "active" | "review" | "completed");
+        let toggleable = !event.is_hotspot()
+            && matches!(event.status.as_str(), "active" | "review" | "completed");
         let chip_rect = rect(x + w - 90, y + 12, 76, 28, s);
         if toggleable {
             chip(
@@ -1489,16 +1534,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         }
         text(
             dc,
-            &format!(
-                "{}  ·  {}",
-                event.category.label(),
-                match event.status.as_str() {
-                    "completed" => "已完成",
-                    "cancelled" => "已取消",
-                    "review" => "待确认",
-                    _ => "进行中",
-                }
-            ),
+            &card_heading(&event),
             rect(x + 14, y + 14, w - if toggleable { 110 } else { 28 }, 22, s),
             10,
             color(&t.lavender),
@@ -2607,15 +2643,19 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
             app().agenda_scroll = 0;
             invalidate(app().calendar);
         }
-        SHOW_OPEN | SHOW_DONE => {
-            let completed = id == SHOW_DONE;
+        SHOW_OPEN | SHOW_DONE | SHOW_HOT => {
+            let column = match id {
+                SHOW_DONE => ScheduleColumn::Done,
+                SHOW_HOT => ScheduleColumn::Hot,
+                _ => ScheduleColumn::Open,
+            };
             let a = app();
             if hwnd == a.calendar {
-                a.calendar_completed = completed;
+                a.calendar_column = column;
                 a.agenda_scroll = 0;
                 invalidate(a.calendar);
             } else if hwnd == a.widget {
-                a.widget_completed = completed;
+                a.widget_column = column;
                 a.scroll = 0;
                 invalidate(a.widget);
             }

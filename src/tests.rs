@@ -1579,6 +1579,39 @@ fn completion_columns_split_status_and_keep_deadline_order() {
     done_missing.id = "done-missing".into();
     done_missing.status = "completed".into();
     done_missing.title = "完成缺".into();
+    let mut release_new = event("2026-11-15 10:00", "");
+    release_new.id = "release-new".into();
+    release_new.category = Category::ModelRelease;
+    release_new.status = "completed".into();
+    release_new.title = "新模型".into();
+    let mut release_old = event("2026-11-01", "");
+    release_old.id = "release-old".into();
+    release_old.category = Category::ModelRelease;
+    release_old.title = "旧模型".into();
+    let mut release_undated = event("", "");
+    release_undated.id = "release-undated".into();
+    release_undated.category = Category::ModelRelease;
+    release_undated.status = "review".into();
+    release_undated.title = "日期不明".into();
+    let mut release_same = event("2026-11-15 10:00", "");
+    release_same.id = "release-same".into();
+    release_same.category = Category::ModelRelease;
+    release_same.title = "同期模型".into();
+    let mut token = event("", "");
+    token.id = "token".into();
+    token.category = Category::TokenGiveaway;
+    token.deadline = moment("2026-11-02");
+    token.title = "额度".into();
+    let mut claimed = event("", "");
+    claimed.id = "claimed".into();
+    claimed.category = Category::TokenGiveaway;
+    claimed.status = "completed".into();
+    claimed.deadline = moment("2026-08-15");
+    claimed.title = "已领".into();
+    let mut quota = event("2026-11-03", "2026-11-03");
+    quota.id = "quota".into();
+    quota.category = Category::QuotaReset;
+    quota.title = "重置".into();
     let rows = [
         done_late,
         open_missing,
@@ -1588,29 +1621,70 @@ fn completion_columns_split_status_and_keep_deadline_order() {
         review,
         done_early,
         open_early,
+        release_new,
+        release_old,
+        release_undated,
+        release_same,
+        token,
+        claimed,
+        quota,
     ];
-    assert!(completion_column(&[], false).is_empty());
-    assert!(completion_column(&[], true).is_empty());
+    assert!(schedule_column(&[], ScheduleColumn::Open).is_empty());
+    assert!(schedule_column(&[], ScheduleColumn::Done).is_empty());
+    assert!(schedule_column(&[], ScheduleColumn::Hot).is_empty());
     assert_eq!(
-        completion_column(&rows, false)
+        schedule_column(&rows, ScheduleColumn::Open)
             .iter()
             .map(|e| e.id.as_str())
             .collect::<Vec<_>>(),
-        ["cancelled", "early", "late", "review", "missing"]
+        [
+            "cancelled",
+            "early",
+            "token",
+            "quota",
+            "late",
+            "review",
+            "missing"
+        ]
     );
     assert_eq!(
-        completion_column(&rows, true)
+        schedule_column(&rows, ScheduleColumn::Done)
             .iter()
             .map(|e| e.id.as_str())
             .collect::<Vec<_>>(),
-        ["done-early", "done-late", "done-missing"]
+        ["done-early", "claimed", "done-late", "done-missing"]
     );
-    assert!(completion_column(&rows, false)
+    assert_eq!(
+        schedule_column(&rows, ScheduleColumn::Hot)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "release-same",
+            "release-new",
+            "release-old",
+            "release-undated"
+        ]
+    );
+    let open = schedule_column(&rows, ScheduleColumn::Open);
+    let done = schedule_column(&rows, ScheduleColumn::Done);
+    let hot = schedule_column(&rows, ScheduleColumn::Hot);
+    assert!(open
         .iter()
-        .all(|event| event.status != "completed"));
-    assert!(completion_column(&rows, true)
+        .all(|event| !event.is_hotspot() && event.status != "completed"));
+    assert!(done
         .iter()
-        .all(|event| event.status == "completed"));
+        .all(|event| !event.is_hotspot() && event.status == "completed"));
+    assert!(hot.iter().all(Event::is_hotspot));
+    assert_eq!(open.len() + done.len() + hot.len(), rows.len());
+    assert!(hot.iter().any(|event| event.status == "completed"));
+    assert!(hot.iter().any(|event| event.status == "review"));
+    assert!(!open
+        .iter()
+        .any(|event| event.category == Category::ModelRelease));
+    assert!(!done
+        .iter()
+        .any(|event| event.category == Category::ModelRelease));
 }
 fn mooc_event(title: &str, category: Category) -> Event {
     let mut event = event("", "");
