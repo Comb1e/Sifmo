@@ -737,6 +737,369 @@ fn html_scripts_are_not_model_input() {
     assert_eq!(text, "实验报告截止");
 }
 #[test]
+fn public_bulletins_keep_nested_same_day_and_month_groups() {
+    let zone = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let shown = |timestamp: i64| {
+        chrono::DateTime::from_timestamp(timestamp, 0)
+            .unwrap()
+            .with_timezone(&zone)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    };
+    let source = bulletin_source(
+        "qwen",
+        "https://www.alibabacloud.com/help/zh/model-studio/newly-released-models",
+        &["alibabacloud.com"],
+    );
+    let page = r#"<html><body>
+        <div class="rkb-update"><div class="rkb-update-meta"><h3>2026-11-16</h3></div>
+        <div class="rkb-update-body"><h4>qwen4-max</h4><p>Qwen4-Max 在国际地域上线，支持工具调用和结构化输出。</p></div></div>
+        <div class="rkb-update"><div class="rkb-update-meta"><h3>2026-11-16</h3></div>
+        <div class="rkb-update-body"><h4>mindlab/macaron</h4><p>Macaron 系列在新加坡地域上线，上下文长度达到一百万。</p></div></div>
+        <h2>2026 年 10 月 19 日</h2><p>MiniMax H3 Image 图片模型上线，可以理解复杂的画面构想。</p>
+        <h2>2026 年 4 月</h2><p>本月只写到月份，没有具体日期，不能补成某一天，也不能补成零点。</p>
+        <div class="ace-line heading-h1"><span>202611</span></div>
+        <div><p>字节跳动 doubao-seed-evolving 深度思考模型更新，工具调用和事实一致性都有说明。</p></div>
+        <div class="heading-h1"><span>202610</span></div>
+        <div><p>doubao-seedream 图片模型新发布。正文里的 20261024 不是一条独立公告。</p></div>
+        </body></html>"#;
+    let items = connectors::items_from_body(page, &source, 40);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "2026-11-16",
+            "2026-11-16",
+            "2026 年 10 月 19 日",
+            "2026 年 4 月",
+            "202611",
+            "202610"
+        ]
+    );
+    assert_ne!(items[0].id, items[1].id);
+    assert!(items[0].text.contains("qwen4-max"));
+    assert!(items[1].text.contains("mindlab/macaron"));
+    assert!(!items[1].text.contains("qwen4-max"));
+    assert_eq!(shown(items[0].timestamp), "2026-11-16 00:00");
+    assert_eq!(shown(items[2].timestamp), "2026-10-19 00:00");
+    assert_eq!(items[3].timestamp, 0);
+    assert_eq!(items[4].timestamp, 0);
+    assert!(items[4].text.contains("doubao-seed-evolving"));
+    assert!(items[5].text.contains("20261024"));
+    assert!(items.iter().all(|item| item.title != "20261024"));
+
+    let source = bulletin_source("xai", "https://docs.x.ai/docs/release-notes", &["x.ai"]);
+    let notes = r#"<html><body>
+        <a href="/news/some-announcement-post"><h3>announcement</h3></a>
+        <h2><a href="/november">November</a></h2>
+        <div><div>November 2</div><div><span><h3><a href="/grok-4-7">Grok 4.7</a></h3></span>
+        <p>Grok 4.7 is available in the API for technical work and long context today.</p></div></div>
+        <h2>January</h2>
+        <div><div>January 8</div><div><h3>Grok 4.6</h3>
+        <p>Grok 4.6 keeps voice responses and image tools on the same public API.</p></div></div>
+        <h2>December 2025</h2>
+        <div><div>December 3</div><div><h3>Grok 4.5</h3>
+        <p>Grok 4.5 shipped with voice and image tools for the public API.</p></div></div>
+        </body></html>"#;
+    let items = connectors::items_from_body(notes, &source, 40);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Grok 4.7", "Grok 4.6", "Grok 4.5"]
+    );
+    assert_eq!(shown(items[0].timestamp), "2026-11-02 00:00");
+    assert_eq!(shown(items[1].timestamp), "2026-01-08 00:00");
+    assert_eq!(shown(items[2].timestamp), "2025-12-03 00:00");
+
+    let bare = r#"<html><body>
+        <h2>November</h2><div>November 2</div><h3>Grok Voice</h3>
+        <p>Grok Voice is listed without a year, so the release day stays unknown.</p>
+        <h2>October</h2><div>October 1</div><h3>Grok Image</h3>
+        <p>Grok Image is also listed without a year and cannot borrow today's year.</p>
+        </body></html>"#;
+    let items = connectors::items_from_body(bare, &source, 40);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].timestamp, 0);
+    assert_eq!(items[1].timestamp, 0);
+}
+fn bulletin_source(id: &str, url: &str, domains: &[&str]) -> PublicSource {
+    PublicSource {
+        id: id.into(),
+        name: id.into(),
+        url: url.into(),
+        domains: domains.iter().map(|domain| (*domain).to_string()).collect(),
+        query: String::new(),
+        enabled: true,
+    }
+}
+#[test]
+fn public_feeds_keep_official_items_and_atom_links() {
+    let source = bulletin_source(
+        "deepmind",
+        "https://deepmind.google/blog/rss.xml",
+        &["deepmind.google"],
+    );
+    let rss = r#"<?xml version="1.0"?><rss><channel>
+        <item><title><![CDATA[Gemini 4 Hydrogen]]></title><link>https://deepmind.google/blog/gemini-4/</link><description>weights &amp; API</description><pubDate>Thu, 12 Nov 2026 18:00:50 +0000</pubDate></item>
+        <item><title>Labs note</title><link>https://labs.deepmind.google/blog/note</link><pubDate>Thu, 12 Nov 2026 18:00:50 +0000</pubDate></item>
+        <item><title>Lookalike</title><link>https://deepmind.google.evil.example/news/model-release</link></item>
+        <item><title>Elsewhere</title><link>https://evil.example/news/model-release-post</link></item>
+        </channel></rss>"#;
+    let items = connectors::items_from_body(rss, &source, 40);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].title, "Gemini 4 Hydrogen");
+    assert!(items[0].text.contains("weights & API"));
+    assert_eq!(
+        items[0].timestamp,
+        chrono::DateTime::parse_from_rfc2822("Thu, 12 Nov 2026 18:00:50 +0000")
+            .unwrap()
+            .timestamp()
+    );
+    assert_eq!(items[1].url, "https://labs.deepmind.google/blog/note");
+    assert!(items.iter().all(|item| !item.id.ends_with(":listing")));
+    let atom = r#"<feed><entry><title>Claude</title><link href="https://www.anthropic.com/news/claude-fable"/><updated>2026-11-12T00:00:00Z</updated><summary>release</summary></entry>
+        <entry><title>Plain</title><link href="http://www.anthropic.com/news/not-secure"/></entry></feed>"#;
+    let source = bulletin_source(
+        "anthropic",
+        "https://www.anthropic.com/news",
+        &["anthropic.com"],
+    );
+    let items = connectors::items_from_body(atom, &source, 40);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].url, "https://www.anthropic.com/news/claude-fable");
+    assert_eq!(
+        items[0].timestamp,
+        chrono::DateTime::parse_from_rfc3339("2026-11-12T00:00:00Z")
+            .unwrap()
+            .timestamp()
+    );
+    let empty = r#"<rss><channel><item><title>Elsewhere</title><link>https://evil.example/news/model-release-post</link></item></channel></rss>"#;
+    assert!(connectors::items_from_body(empty, &source, 40).is_empty());
+}
+#[test]
+fn public_bulletins_split_cards_dates_and_news_links() {
+    let source = bulletin_source(
+        "glm",
+        "https://docs.bigmodel.cn/cn/update/new-releases",
+        &["bigmodel.cn"],
+    );
+    let cards = r#"<html><body>
+        <div data-component-part="update-description">GLM-5.3 上线</div>
+        <div data-component-part="update-content">2026-08-26 旗舰模型发布，上下文窗口 1M。</div>
+        <div data-component-part="update-description">短</div>
+        <div data-component-part="update-content">太短</div>
+        <button data-component-part="update-label">2026-8-9</button>
+        <div data-component-part="update-description">GLM-5.2 上线</div>
+        <div data-component-part="update-content">长上下文版本已在开放平台提供，接口保持兼容。</div>
+        </body></html>"#;
+    let items = connectors::items_from_body(cards, &source, 40);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].title, "GLM-5.3 上线");
+    assert_eq!(items[1].title, "GLM-5.2 上线");
+    assert_ne!(items[0].id, items[1].id);
+    let zone = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let shown = chrono::DateTime::from_timestamp(items[0].timestamp, 0)
+        .unwrap()
+        .with_timezone(&zone);
+    assert_eq!(
+        shown.format("%Y-%m-%d %H:%M").to_string(),
+        "2026-08-26 00:00"
+    );
+    let shown = chrono::DateTime::from_timestamp(items[1].timestamp, 0)
+        .unwrap()
+        .with_timezone(&zone);
+    assert_eq!(
+        shown.format("%Y-%m-%d %H:%M").to_string(),
+        "2026-08-09 00:00"
+    );
+
+    let source = bulletin_source(
+        "deepseek",
+        "https://api-docs.deepseek.com/zh-cn/updates/",
+        &["deepseek.com"],
+    );
+    let page = r#"<html><body>
+        <nav><h2>2024-01-01 菜单</h2><p>首页首页首页首页首页首页首页首页首页首页首页</p></nav>
+        <a href="/zh-cn/news/news261113"><h3>DeepSeek-V4 正式发布说明</h3></a>
+        <a href="/zh-cn/news/news260910"><h3>DeepSeek 搜索 API 发布说明</h3></a>
+        <div class="doc-content">
+        <h2>时间: 2026-11-13</h2><p>发布 DeepSeek-V4.1-Flash，免费额度持续到下一次调整，原文里的模型名要保留。</p>
+        <h3>DeepSeek-V4.1-Flash-1017 更新</h3><p>网页端与 API 已同步到这个版本，调用名保持不变。</p>
+        <h2>时间: 2026-13-40</h2><p>这个日期无效，仍然保留原文，不能把它当成一个真实时刻，也不能改成月末。</p>
+        <h2>2026年06月</h2><p>本月只写到月份，没有具体日期，不能补成某一天，也不能补成零点。</p>
+        <h3>不是日期的小标题</h3><p>这段说明留在页面里，但不单独成为一条公告。</p>
+        </div>
+        <div>菜单菜单菜单菜单菜单菜单菜单菜单菜单菜单菜单菜单菜单菜单菜单菜单</div>
+        </body></html>"#;
+    let items = connectors::items_from_body(page, &source, 40);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["时间: 2026-11-13", "时间: 2026-13-40", "2026年06月"]
+    );
+    assert!(items.iter().all(|item| !item.title.contains("菜单")));
+    assert!(items[0].text.contains("DeepSeek-V4.1-Flash"));
+    assert!(items[0].text.contains("调用名保持不变"));
+    assert!(!items[1].text.contains("调用名保持不变"));
+    let shown = chrono::DateTime::from_timestamp(items[0].timestamp, 0)
+        .unwrap()
+        .with_timezone(&zone);
+    assert_eq!(
+        shown.format("%Y-%m-%d %H:%M").to_string(),
+        "2026-11-13 00:00"
+    );
+    assert_eq!(items[1].timestamp, 0);
+    assert_eq!(items[2].timestamp, 0);
+
+    let source = bulletin_source(
+        "anthropic",
+        "https://www.anthropic.com/news",
+        &["anthropic.com"],
+    );
+    let news = r#"<html><body>
+        <a href="/news/announcements">Announcements</a>
+        <a href="/docs/zh/guides/models/step-image-edit-2"><h3>Step Image Edit model documentation page</h3></a>
+        <a href="https://evil.example/news/stolen-model-release"><h3>Stolen model release announcement</h3></a>
+        <a href="/news/claude-frontier-academy"><h3>Anthropic invests in engineer training</h3></a>
+        <a href="/news/claude-fable-release"><h3>Introducing Claude Fable for technical work</h3></a>
+        </body></html>"#;
+    let items = connectors::items_from_body(news, &source, 40);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.url.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "https://www.anthropic.com/news/claude-frontier-academy",
+            "https://www.anthropic.com/news/claude-fable-release"
+        ]
+    );
+}
+#[test]
+fn public_page_without_a_bulletin_stays_one_listing_or_empty() {
+    let source = bulletin_source("plain", "https://example.com/news", &["example.com"]);
+    assert!(
+        connectors::items_from_body("<html><body><p>hi</p></body></html>", &source, 40).is_empty()
+    );
+    let exact: String = "公".repeat(150);
+    assert!(connectors::items_from_body(
+        &format!("<html><body><p>{exact}</p></body></html>"),
+        &source,
+        40
+    )
+    .is_empty());
+    let longer: String = "公".repeat(151);
+    let items = connectors::items_from_body(
+        &format!("<html><body><p>{longer}</p></body></html>"),
+        &source,
+        40,
+    );
+    assert_eq!(items.len(), 1);
+    assert!(items[0].id.ends_with(":listing"));
+    assert_eq!(items[0].timestamp, 0);
+    let menu = "菜".repeat(800);
+    let note = "说明".repeat(80);
+    let page = format!(
+        "<html><body><div>{menu}</div><div class=\"doc-content\"><p>2026-11-01 发布 doubao-seed 新版本，上下文和工具调用都有说明。{note}</p><p>2026-11-05 再次更新 doubao-seed-evolving，保留原文日期。</p></div></body></html>"
+    );
+    let items = connectors::items_from_body(&page, &source, 40);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].text.contains("doubao-seed-evolving"));
+    assert!(!items[0].text.contains('菜'));
+    let page = format!(
+        "<html><body><div>{menu}</div><div class=\"doc-article-content\"><p>2025-06-25 hunyuan-a13b 混元模型更新，上下文和工具调用都写在正文里。{note}</p></div></body></html>"
+    );
+    let items = connectors::items_from_body(&page, &source, 40);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].text.contains("hunyuan-a13b"));
+    assert!(!items[0].text.contains('菜'));
+    assert!(connectors::items_from_body(&page, &source, 0).is_empty());
+}
+#[test]
+fn saved_public_sources_gain_missing_defaults() {
+    assert!(Settings::defaults().validate().is_ok());
+    let mut settings = Settings::defaults();
+    let custom = bulletin_source("lab", "https://lab.example/news", &["lab.example"]);
+    settings
+        .public_sources
+        .retain(|source| source.id == "openai" || source.id == "glm");
+    settings.public_sources[0].enabled = false;
+    settings.public_sources[1].url = "https://docs.z.ai/release-notes/new-released".into();
+    settings.public_sources[1].enabled = false;
+    settings.public_sources.push(custom);
+    assert!(settings.merge_default_public_sources());
+    let openai = settings
+        .public_sources
+        .iter()
+        .find(|source| source.id == "openai")
+        .unwrap();
+    assert!(!openai.enabled);
+    let glm = settings
+        .public_sources
+        .iter()
+        .find(|source| source.id == "glm")
+        .unwrap();
+    assert_eq!(glm.url, "https://docs.bigmodel.cn/cn/update/new-releases");
+    assert!(!glm.enabled);
+    assert!(glm.domains.iter().any(|domain| domain == "bigmodel.cn"));
+    assert_eq!(
+        settings
+            .public_sources
+            .iter()
+            .filter(|source| source.id == "deepseek")
+            .count(),
+        1
+    );
+    assert!(settings
+        .public_sources
+        .iter()
+        .any(|source| source.id == "lab"));
+    assert!(!settings.merge_default_public_sources());
+    assert_eq!(
+        settings
+            .public_sources
+            .iter()
+            .filter(|source| source.id == "deepseek")
+            .count(),
+        1
+    );
+
+    settings
+        .public_sources
+        .iter_mut()
+        .find(|source| source.id == "glm")
+        .unwrap()
+        .url = "https://docs.bigmodel.cn/custom".into();
+    settings
+        .public_sources
+        .iter_mut()
+        .find(|source| source.id == "glm")
+        .unwrap()
+        .query = "keep".into();
+    assert!(!settings.merge_default_public_sources());
+    let glm = settings
+        .public_sources
+        .iter()
+        .find(|source| source.id == "glm")
+        .unwrap();
+    assert_eq!(glm.url, "https://docs.bigmodel.cn/custom");
+    assert_eq!(glm.query, "keep");
+
+    settings.public_sources[0].url = "http://openai.com/news/rss.xml".into();
+    assert!(settings.validate().is_err());
+    settings.public_sources[0].url = "https://openai.com/news/rss.xml".into();
+    settings
+        .public_sources
+        .push(settings.public_sources[0].clone());
+    assert!(settings.validate().is_err());
+}
+#[test]
 fn hotkey_validation_requires_modifier() {
     assert!(crate::platform::parse_hotkey("C").is_err());
     assert!(crate::platform::parse_hotkey("Ctrl+Alt+C").is_ok());

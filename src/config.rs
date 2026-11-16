@@ -316,11 +316,41 @@ impl Settings {
         let before = s.chat_accounts.len();
         s.adopt_accounts_from_groups();
         let synced = s.sync_accounts_to_groups();
+        let sources = s.merge_default_public_sources();
         s.validate()?;
-        if s.chat_accounts.len() > before || synced {
+        if s.chat_accounts.len() > before || synced || sources {
             s.save(paths)?;
         }
         Ok(s)
+    }
+    pub fn merge_default_public_sources(&mut self) -> bool {
+        let defaults = Self::defaults().public_sources;
+        let mut changed = false;
+        for source in &defaults {
+            let Some(existing) = self
+                .public_sources
+                .iter_mut()
+                .find(|item| item.id == source.id)
+            else {
+                continue;
+            };
+            let previous = builtin_source_upgrade(&source.id);
+            if previous.is_some_and(|url| existing.url == url && existing.url != source.url) {
+                existing.name = source.name.clone();
+                existing.url = source.url.clone();
+                existing.domains = source.domains.clone();
+                existing.query = source.query.clone();
+                changed = true;
+            }
+        }
+        for source in defaults {
+            if self.public_sources.iter().any(|item| item.id == source.id) {
+                continue;
+            }
+            self.public_sources.push(source);
+            changed = true;
+        }
+        changed
     }
     pub fn adopt_accounts_from_groups(&mut self) {
         for group in &self.groups {
@@ -454,6 +484,34 @@ impl Settings {
                 bail!("微信请填写与聊天列表完全一致的群名，或精确的 @chatroom 群 ID");
             }
         }
+        for (i, source) in self.public_sources.iter().enumerate() {
+            if source.id.is_empty()
+                || !source
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                || source.name.is_empty()
+                || source.domains.is_empty()
+                || source.domains.iter().any(|domain| {
+                    domain.is_empty()
+                        || domain.contains(['/', ':', ' '])
+                        || domain.starts_with('.')
+                        || domain.ends_with('.')
+                })
+            {
+                bail!("公开来源不完整");
+            }
+            let page = url::Url::parse(&source.url)?;
+            if page.scheme() != "https" {
+                bail!("公开来源必须使用 HTTPS");
+            }
+            if self.public_sources[..i]
+                .iter()
+                .any(|other| other.id == source.id)
+            {
+                bail!("公开来源重复");
+            }
+        }
         for c in &self.courses {
             let u = url::Url::parse(&c.url)?;
             if u.scheme() != "https"
@@ -465,6 +523,12 @@ impl Settings {
             }
         }
         Ok(())
+    }
+}
+fn builtin_source_upgrade(id: &str) -> Option<&'static str> {
+    match id {
+        "glm" => Some("https://docs.z.ai/release-notes/new-released"),
+        _ => None,
     }
 }
 pub fn valid_qq_group(id: &str) -> bool {

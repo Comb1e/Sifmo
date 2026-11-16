@@ -4,9 +4,10 @@ use crate::{
     store::{ChatCursor, Store},
 };
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
+use regex::Regex;
 use serde_json::{json, Value};
-use std::{fs, time::Duration as Timeout};
+use std::{fs, sync::OnceLock, time::Duration as Timeout};
 
 pub struct Collected {
     pub items: Vec<SourceItem>,
@@ -671,63 +672,15 @@ pub fn public(s: &Settings, source: &PublicSource, key: Option<&str>) -> Result<
     let now = Utc::now().timestamp();
     if let Ok(r) = response {
         if r.status == 200 {
-            let body = String::from_utf8_lossy(&r.bytes);
-            if body.contains("<rss") || body.contains("<feed") {
-                if let Ok(doc) = roxmltree::Document::parse(&body) {
-                    for node in doc
-                        .descendants()
-                        .filter(|n| n.has_tag_name("item") || n.has_tag_name("entry"))
-                        .take(s.max_source_items)
-                    {
-                        let field = |names: &[&str]| {
-                            node.children()
-                                .find(|n| names.iter().any(|name| n.has_tag_name(*name)))
-                                .and_then(|n| n.text())
-                                .unwrap_or("")
-                                .to_string()
-                        };
-                        let url = field(&["link"]);
-                        let title = field(&["title"]);
-                        let text = format!(
-                            "{}\n{}",
-                            title,
-                            html_text(&field(&["description", "summary", "content"]))
-                        );
-                        let stamp = chrono::DateTime::parse_from_rfc2822(&field(&["pubDate"]))
-                            .map(|d| d.timestamp())
-                            .unwrap_or(0);
-                        if !url.is_empty() {
-                            items.push(SourceItem {
-                                id: format!("public:{}:{}", source.id, hash(&url)),
-                                scope: source.id.clone(),
-                                title,
-                                text,
-                                timestamp: stamp,
-                                timezone: default_zone(),
-                                url,
-                                attachments: vec![],
-                            });
-                        }
-                    }
-                }
-            } else {
-                let text = html_text(&body);
-                if text.chars().count() > 150 {
-                    items.push(SourceItem {
-                        id: format!("public:{}:listing", source.id),
-                        scope: source.id.clone(),
-                        title: source.name.clone(),
-                        text: truncate(&text, 45000),
-                        timestamp: 0,
-                        timezone: default_zone(),
-                        url: source.url.clone(),
-                        attachments: vec![],
-                    });
-                }
-            }
+            items = items_from_body(
+                &String::from_utf8_lossy(&r.bytes),
+                source,
+                s.max_source_items,
+            );
         }
     }
-    if s.deepseek.discovery {
+    // A real bulletin already has its own items. Search only fills a thin page.
+    if items.len() < 2 && s.deepseek.discovery {
         if let Some(key) = key {
             match discover(s, source, key) {
                 Ok(mut discovered) => items.append(&mut discovered),
@@ -745,6 +698,659 @@ pub fn public(s: &Settings, source: &PublicSource, key: Option<&str>) -> Result<
         chat_cursor: None,
         note: String::new(),
     })
+}
+pub(crate) fn items_from_body(body: &str, source: &PublicSource, limit: usize) -> Vec<SourceItem> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let body = body.trim_start_matches('\u{feff}').trim();
+    if let Some(items) = feed_items(body, source, limit) {
+        return items;
+    }
+    html_items(body, source, limit)
+}
+fn feed_items(body: &str, source: &PublicSource, limit: usize) -> Option<Vec<SourceItem>> {
+    let doc = roxmltree::Document::parse(body).ok()?;
+    let root = doc.root_element();
+    if !root.has_tag_name("rss") && !root.has_tag_name("feed") {
+        return None;
+    }
+    let mut items = Vec::new();
+    for node in doc
+        .descendants()
+        .filter(|node| node.has_tag_name("item") || node.has_tag_name("entry"))
+    {
+        if items.len() >= limit {
+            break;
+        }
+        let title = xml_text(node, &["title"]);
+        let url = xml_link(node);
+        if title.is_empty() || !official_url(&url, &source.domains) {
+            continue;
+        }
+        let detail = html_text(&xml_text(node, &["description", "summary", "content"]));
+        items.push(source_item(
+            source,
+            &format!("public:{}:{}", source.id, hash(&url)),
+            &title,
+            &format!("{title}\n{detail}"),
+            xml_time(node),
+            &url,
+        ));
+    }
+    Some(items)
+}
+fn html_items(body: &str, source: &PublicSource, limit: usize) -> Vec<SourceItem> {
+    let doc = scraper::Html::parse_document(body);
+    let cards = update_cards(&doc, source, limit);
+    if cards.len() >= 2 {
+        return cards;
+    }
+    let region = content_html(&doc);
+    let sections = dated_sections(&region, source, limit);
+    if sections.len() >= 2 {
+        return sections;
+    }
+    let months = month_releases(&doc, source, limit);
+    if months.len() >= 2 {
+        return months;
+    }
+    let links = news_links(&doc, source, limit);
+    if links.len() >= 2 {
+        return links;
+    }
+    let text = {
+        let focused = scraper::Html::parse_document(&region);
+        let selector = scraper::Selector::parse("body").unwrap();
+        focused
+            .select(&selector)
+            .next()
+            .map(visible_text)
+            .unwrap_or_else(|| html_text(&region))
+    };
+    if text.chars().count() > 150 {
+        vec![source_item(
+            source,
+            &format!("public:{}:listing", source.id),
+            &source.name,
+            &truncate(&text, 45000),
+            0,
+            &source.url,
+        )]
+    } else {
+        Vec::new()
+    }
+}
+fn update_cards(doc: &scraper::Html, source: &PublicSource, limit: usize) -> Vec<SourceItem> {
+    let selector = scraper::Selector::parse("[data-component-part]").unwrap();
+    let mut label = String::new();
+    let mut title = None;
+    let mut items = Vec::new();
+    for element in doc.select(&selector) {
+        match element.value().attr("data-component-part") {
+            Some("update-label") => label = element_text(element),
+            Some("update-description") => title = Some(element_text(element)),
+            Some("update-content") => {
+                let heading = title.take();
+                let body = element_text(element);
+                let stamp = announcement_time(&format!(
+                    "{label} {} {body}",
+                    heading.as_deref().unwrap_or("")
+                ));
+                label.clear();
+                let Some(heading) = heading else {
+                    continue;
+                };
+                if heading.chars().count() < 4 || body.chars().count() < 20 {
+                    continue;
+                }
+                items.push(source_item(
+                    source,
+                    &format!(
+                        "public:{}:{}",
+                        source.id,
+                        hash(format!("{}\n{heading}", source.url))
+                    ),
+                    &truncate(&heading, 120),
+                    &truncate(&format!("{heading}\n{body}"), 4000),
+                    stamp,
+                    &source.url,
+                ));
+                if items.len() >= limit {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+fn news_links(doc: &scraper::Html, source: &PublicSource, limit: usize) -> Vec<SourceItem> {
+    let selector = scraper::Selector::parse("a[href]").unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for anchor in doc.select(&selector) {
+        let Some(href) = anchor.value().attr("href") else {
+            continue;
+        };
+        let Some(url) = resolve_https(&source.url, href) else {
+            continue;
+        };
+        if !seen.insert(url.clone()) || !official_url(&url, &source.domains) || !article_path(&url)
+        {
+            continue;
+        }
+        let title = element_text(anchor);
+        let length = title.chars().count();
+        if !(12..=160).contains(&length) {
+            continue;
+        }
+        items.push(source_item(
+            source,
+            &format!("public:{}:{}", source.id, hash(&url)),
+            &title,
+            &title,
+            announcement_time(&title),
+            &url,
+        ));
+        if items.len() >= limit {
+            break;
+        }
+    }
+    items
+}
+fn dated_sections(html: &str, source: &PublicSource, limit: usize) -> Vec<SourceItem> {
+    let doc = scraper::Html::parse_document(html);
+    let headings = heading_nodes(&doc);
+    let dated: Vec<usize> = headings
+        .iter()
+        .enumerate()
+        .filter(|(_, heading)| is_dated_heading(**heading))
+        .map(|(index, _)| index)
+        .collect();
+    let mut items = Vec::new();
+    for (slot, index) in dated.iter().enumerate() {
+        let title = element_text(headings[*index]);
+        let stop = dated.get(slot + 1).copied().map(|next| headings[next]);
+        let body = text_until(headings[*index], stop, false);
+        if body.chars().count() < 30 {
+            continue;
+        }
+        items.push(bulletin_item(
+            source,
+            &title,
+            &body,
+            announcement_time(&title),
+        ));
+        if items.len() >= limit {
+            break;
+        }
+    }
+    items
+}
+fn month_releases(doc: &scraper::Html, source: &PublicSource, limit: usize) -> Vec<SourceItem> {
+    let nodes = heading_nodes(doc);
+    let mut months = Vec::new();
+    for (index, heading) in nodes.iter().enumerate() {
+        if heading.value().name() != "h2" {
+            continue;
+        }
+        if let Some((month, year)) = english_month_heading(&element_text(*heading)) {
+            months.push((index, month, year));
+        }
+    }
+    if months.len() < 2 {
+        return Vec::new();
+    }
+    // Month headings run newest first. A bare month above "December 2025" is the next year.
+    fill_month_years(&mut months);
+    let mut items = Vec::new();
+    for (slot, (index, month, year)) in months.iter().enumerate() {
+        let end = months
+            .get(slot + 1)
+            .map(|(next, _, _)| *next)
+            .unwrap_or(nodes.len());
+        let group: Vec<_> = nodes.iter().take(end).skip(index + 1).copied().collect();
+        for (offset, heading) in group.iter().enumerate() {
+            if heading.value().name() != "h3" {
+                continue;
+            }
+            let title = element_text(*heading);
+            if !(4..=120).contains(&title.chars().count())
+                || english_month_heading(&title).is_some()
+            {
+                continue;
+            }
+            let stop = group
+                .iter()
+                .skip(offset + 1)
+                .find(|el| el.value().name() == "h3")
+                .copied();
+            let body = text_until(*heading, stop, true);
+            if body.chars().count() < 30 {
+                continue;
+            }
+            let stamp = match (year, day_near(*heading, *month)) {
+                (Some(year), Some(day)) if *year > 0 => {
+                    shanghai_midnight(*year as u32, *month, day)
+                }
+                _ => 0,
+            };
+            items.push(bulletin_item(source, &title, &body, stamp));
+            if items.len() >= limit {
+                return items;
+            }
+        }
+    }
+    items
+}
+fn bulletin_item(source: &PublicSource, title: &str, body: &str, timestamp: i64) -> SourceItem {
+    let prefix: String = body.chars().take(80).collect();
+    source_item(
+        source,
+        &format!(
+            "public:{}:{}",
+            source.id,
+            hash(format!("{}\n{title}\n{prefix}", source.url))
+        ),
+        title,
+        &truncate(&format!("{title}\n{body}"), 4000),
+        timestamp,
+        &source.url,
+    )
+}
+fn fill_month_years(months: &mut [(usize, u32, Option<i32>)]) {
+    let Some(boundary) = months.iter().position(|(_, _, year)| year.is_some()) else {
+        return;
+    };
+    let mut year = months[boundary].2.unwrap_or(0);
+    let mut month = months[boundary].1;
+    for slot in months[..boundary].iter_mut().rev() {
+        if slot.1 < month {
+            year += 1;
+        }
+        slot.2 = Some(year);
+        month = slot.1;
+    }
+    let mut year = months[boundary].2.unwrap_or(0);
+    let mut month = months[boundary].1;
+    for slot in months.iter_mut().skip(boundary + 1) {
+        if let Some(explicit) = slot.2 {
+            year = explicit;
+            month = slot.1;
+            continue;
+        }
+        if slot.1 > month {
+            year -= 1;
+        }
+        slot.2 = Some(year);
+        month = slot.1;
+    }
+}
+fn heading_nodes(doc: &scraper::Html) -> Vec<scraper::ElementRef<'_>> {
+    let selector = scraper::Selector::parse(
+        "h1, h2, h3, [class~='heading-h1'], [class~='heading-h2'], [class~='heading-h3']",
+    )
+    .unwrap();
+    doc.select(&selector).filter(|el| !in_chrome(*el)).collect()
+}
+fn is_dated_heading(el: scraper::ElementRef) -> bool {
+    is_heading_element(el) && {
+        let title = element_text(el);
+        title.chars().count() <= 80 && date_hits(&title) > 0
+    }
+}
+fn is_heading_element(el: scraper::ElementRef) -> bool {
+    matches!(el.value().name(), "h1" | "h2" | "h3")
+        || ["heading-h1", "heading-h2", "heading-h3"]
+            .iter()
+            .any(|class| has_class(el, class))
+}
+fn has_class(el: scraper::ElementRef, class: &str) -> bool {
+    el.value()
+        .attr("class")
+        .is_some_and(|value| value.split_whitespace().any(|token| token == class))
+}
+fn in_chrome(el: scraper::ElementRef) -> bool {
+    el.ancestors().any(|ancestor| {
+        ancestor.value().as_element().is_some_and(|element| {
+            ["script", "style", "noscript", "nav", "footer", "header"].contains(&element.name())
+        })
+    })
+}
+fn text_until(
+    heading: scraper::ElementRef,
+    stop: Option<scraper::ElementRef>,
+    stop_at_headings: bool,
+) -> String {
+    let mut parts = Vec::new();
+    let mut cursor = heading;
+    for _ in 0..8 {
+        let mut sibling = next_element(cursor);
+        while let Some(current) = sibling {
+            if stop.is_some_and(|end| current.id() == end.id())
+                || stops_section(current, stop_at_headings)
+            {
+                return clean_text(&parts.join(" "));
+            }
+            if contains_section_end(current, stop, stop_at_headings) {
+                return clean_text(&parts.join(" "));
+            }
+            let text = element_text(current);
+            if !text.is_empty() {
+                parts.push(text);
+            }
+            if parts.iter().map(String::len).sum::<usize>() > 12000 {
+                return clean_text(&parts.join(" "));
+            }
+            sibling = next_element(current);
+        }
+        let Some(parent) = parent_element(cursor) else {
+            break;
+        };
+        cursor = parent;
+    }
+    clean_text(&parts.join(" "))
+}
+fn stops_section(el: scraper::ElementRef, stop_at_headings: bool) -> bool {
+    is_dated_heading(el) || (stop_at_headings && matches!(el.value().name(), "h2" | "h3"))
+}
+fn contains_section_end(
+    el: scraper::ElementRef,
+    stop: Option<scraper::ElementRef>,
+    stop_at_headings: bool,
+) -> bool {
+    el.descendants()
+        .filter_map(scraper::ElementRef::wrap)
+        .any(|child| {
+            stop.is_some_and(|end| child.id() == end.id()) || stops_section(child, stop_at_headings)
+        })
+}
+fn next_element(el: scraper::ElementRef) -> Option<scraper::ElementRef> {
+    el.next_siblings().find_map(scraper::ElementRef::wrap)
+}
+fn parent_element(el: scraper::ElementRef) -> Option<scraper::ElementRef> {
+    el.parent().and_then(scraper::ElementRef::wrap)
+}
+fn day_near(heading: scraper::ElementRef, month: u32) -> Option<u32> {
+    let mut node = heading;
+    for _ in 0..5 {
+        if let Some(day) = month_day(&previous_text(node), month) {
+            return Some(day);
+        }
+        node = parent_element(node)?;
+    }
+    None
+}
+fn previous_text(el: scraper::ElementRef) -> String {
+    el.prev_siblings()
+        .find_map(scraper::ElementRef::wrap)
+        .map(element_text)
+        .unwrap_or_default()
+}
+fn month_day(text: &str, month: u32) -> Option<u32> {
+    let name = MONTH_NAMES
+        .get(month.wrapping_sub(1) as usize)?
+        .to_ascii_lowercase();
+    let lower = text.to_ascii_lowercase();
+    let at = lower.rfind(&name)?;
+    let rest = text.get(at + name.len()..)?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let day = digits.parse::<u32>().ok()?;
+    (1..=31).contains(&day).then_some(day)
+}
+fn english_month_heading(text: &str) -> Option<(u32, Option<i32>)> {
+    let mut parts = text.split_whitespace();
+    let name = parts.next()?;
+    let month = MONTH_NAMES
+        .iter()
+        .position(|month| month.eq_ignore_ascii_case(name))? as u32
+        + 1;
+    let year = match parts.next() {
+        None => None,
+        Some(token) if token.len() == 4 && parts.next().is_none() => {
+            Some(token.parse::<i32>().ok()?)
+        }
+        Some(_) => return None,
+    };
+    Some((month, year))
+}
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+fn content_html(doc: &scraper::Html) -> String {
+    let selector = scraper::Selector::parse(
+        "[data-reader-article], article, main, .markdown-body, .doc-content, .article-content, .doc-article, .doc-article-content",
+    )
+    .unwrap();
+    let mut best: Option<(usize, usize, String)> = None;
+    for node in doc.select(&selector) {
+        let text = visible_text(node);
+        let hits = date_hits(&text);
+        let len = text.chars().count();
+        if len < 200 {
+            continue;
+        }
+        let tighter = best.as_ref().is_none_or(|(best_hits, best_len, _)| {
+            hits > *best_hits || (hits == *best_hits && len < *best_len)
+        });
+        if tighter {
+            best = Some((hits, len, node.inner_html()));
+        }
+    }
+    best.filter(|item| item.0 >= 1)
+        .map(|item| item.2)
+        .unwrap_or_else(|| doc.root_element().inner_html())
+}
+fn source_item(
+    source: &PublicSource,
+    id: &str,
+    title: &str,
+    text: &str,
+    timestamp: i64,
+    url: &str,
+) -> SourceItem {
+    SourceItem {
+        id: id.to_string(),
+        scope: source.id.clone(),
+        title: title.trim().to_string(),
+        text: text.trim().to_string(),
+        timestamp,
+        timezone: default_zone(),
+        url: url.to_string(),
+        attachments: vec![],
+    }
+}
+fn xml_raw(node: roxmltree::Node) -> String {
+    let mut out = String::new();
+    for child in node.children() {
+        if let Some(text) = child.text() {
+            out.push_str(text);
+        } else if child.is_element() {
+            out.push_str(&xml_raw(child));
+        }
+    }
+    out
+}
+fn xml_text(node: roxmltree::Node, names: &[&str]) -> String {
+    node.children()
+        .find(|child| names.iter().any(|name| child.has_tag_name(*name)))
+        .map(xml_raw)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn xml_link(node: roxmltree::Node) -> String {
+    for child in node.children().filter(|child| child.has_tag_name("link")) {
+        let text = xml_raw(child)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("");
+        if text.starts_with("https://") {
+            return text;
+        }
+        if let Some(href) = child
+            .attribute("href")
+            .filter(|href| href.starts_with("https://"))
+        {
+            return href.to_string();
+        }
+    }
+    String::new()
+}
+fn xml_time(node: roxmltree::Node) -> i64 {
+    for name in ["pubDate", "updated", "published", "date"] {
+        let text = xml_text(node, &[name]);
+        if text.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = chrono::DateTime::parse_from_rfc2822(&text) {
+            return parsed.timestamp();
+        }
+        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&text) {
+            return parsed.timestamp();
+        }
+    }
+    0
+}
+fn resolve_https(base: &str, href: &str) -> Option<String> {
+    if href.starts_with('#') || href.starts_with("javascript:") {
+        return None;
+    }
+    let joined = url::Url::parse(base).ok()?.join(href).ok()?;
+    if joined.scheme() != "https" {
+        return None;
+    }
+    let mut clean = joined;
+    clean.set_fragment(None);
+    Some(clean.to_string())
+}
+fn article_path(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|parts| parts.filter(|part| !part.is_empty()).collect())
+        .unwrap_or_default();
+    let markers = [
+        "news",
+        "blog",
+        "posts",
+        "articles",
+        "stories",
+        "announcement",
+        "announcements",
+    ];
+    let Some(position) = segments.iter().position(|part| {
+        markers
+            .iter()
+            .any(|marker| part.eq_ignore_ascii_case(marker))
+    }) else {
+        return false;
+    };
+    let Some(slug) = segments.get(position + 1) else {
+        return false;
+    };
+    let slug = slug.to_ascii_lowercase();
+    slug.len() >= 8
+        && !slug.ends_with(".xml")
+        && !slug.ends_with(".rss")
+        && ![
+            "announcements",
+            "features",
+            "index",
+            "product",
+            "policy",
+            "partnerships",
+            "rss",
+            "feed",
+        ]
+        .contains(&slug.as_str())
+}
+fn announcement_time(text: &str) -> i64 {
+    let Some((start, end)) = dated_spans(text).into_iter().next() else {
+        return 0;
+    };
+    let value = &text[start..end];
+    let numbers: Vec<u32> = Regex::new(r"\d+")
+        .unwrap()
+        .find_iter(value)
+        .filter_map(|part| part.as_str().parse().ok())
+        .collect();
+    if numbers.len() < 3 {
+        return 0;
+    }
+    shanghai_midnight(numbers[0], numbers[1], numbers[2])
+}
+fn shanghai_midnight(year: u32, month: u32, day: u32) -> i64 {
+    let Some(date) = NaiveDate::from_ymd_opt(year as i32, month, day) else {
+        return 0;
+    };
+    let Some(time) = date.and_hms_opt(0, 0, 0) else {
+        return 0;
+    };
+    let Some(offset) = FixedOffset::east_opt(8 * 3600) else {
+        return 0;
+    };
+    offset
+        .from_local_datetime(&time)
+        .single()
+        .map(|instant| instant.timestamp())
+        .unwrap_or(0)
+}
+fn date_hits(text: &str) -> usize {
+    dated_spans(text).len()
+}
+fn dated_spans(text: &str) -> Vec<(usize, usize)> {
+    bulletin_dates()
+        .find_iter(text)
+        .filter(|found| {
+            let value = found.as_str();
+            if value.contains(['-', '年', '.']) {
+                return true;
+            }
+            text[found.end()..]
+                .chars()
+                .next()
+                .is_none_or(|next| !next.is_ascii_digit())
+        })
+        .map(|found| (found.start(), found.end()))
+        .collect()
+}
+fn bulletin_dates() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(concat!(
+            r"\d{4}-\d{1,2}-\d{1,2}",
+            r"|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日",
+            r"|\d{4}\s*年\s*\d{1,2}\s*月",
+            r"|\d{4}\.\d{1,2}\.\d{1,2}",
+            r"|20\d{2}(?:0[1-9]|1[0-2])"
+        ))
+        .unwrap()
+    })
+}
+fn element_text(element: scraper::ElementRef) -> String {
+    clean_text(&visible_text(element))
+}
+fn clean_text(text: &str) -> String {
+    text.replace(['\u{200b}', '\u{feff}'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 fn discover(s: &Settings, source: &PublicSource, key: &str) -> Result<Vec<SourceItem>> {
     let query = truncate(
@@ -829,23 +1435,26 @@ pub fn official_url(url: &str, domains: &[String]) -> bool {
 pub fn html_text(body: &str) -> String {
     let doc = scraper::Html::parse_document(body);
     let selector = scraper::Selector::parse("body").unwrap();
-    let root = doc
-        .select(&selector)
+    doc.select(&selector)
         .next()
-        .unwrap_or_else(|| doc.root_element());
+        .map(visible_text)
+        .unwrap_or_else(|| visible_text(doc.root_element()))
+}
+fn visible_text(root: scraper::ElementRef) -> String {
     root.descendants()
-        .filter_map(|n| {
-            if n.ancestors().any(|a| {
-                a.value().as_element().is_some_and(|e| {
-                    ["script", "style", "noscript", "nav", "footer", "header"].contains(&e.name())
+        .filter_map(|node| {
+            if node.ancestors().any(|ancestor| {
+                ancestor.value().as_element().is_some_and(|element| {
+                    ["script", "style", "noscript", "nav", "footer", "header"]
+                        .contains(&element.name())
                 })
             }) {
                 None
             } else {
-                n.value()
+                node.value()
                     .as_text()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
+                    .map(|text| text.trim())
+                    .filter(|text| !text.is_empty())
             }
         })
         .collect::<Vec<_>>()

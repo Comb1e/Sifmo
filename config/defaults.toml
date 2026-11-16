@@ -27,15 +27,79 @@ id = "openai"
 name = "OpenAI"
 url = "https://openai.com/news/rss.xml"
 domains = ["openai.com"]
-query = "OpenAI new model release free API credits promotion"
+query = "OpenAI new model release free API credits"
+enabled = true
+
+[[public_sources]]
+id = "anthropic"
+name = "Anthropic"
+url = "https://www.anthropic.com/news"
+domains = ["anthropic.com"]
+query = "Anthropic Claude model release"
+enabled = true
+
+[[public_sources]]
+id = "deepmind"
+name = "Google DeepMind"
+url = "https://deepmind.google/blog/rss.xml"
+domains = ["deepmind.google"]
+query = "Google DeepMind Gemini model release"
+enabled = true
+
+[[public_sources]]
+id = "google-ai"
+name = "Google AI"
+url = "https://blog.google/innovation-and-ai/technology/ai/rss/"
+domains = ["blog.google"]
+query = "Google Gemini model release API"
+enabled = true
+
+[[public_sources]]
+id = "meta-ai"
+name = "Meta AI"
+url = "https://ai.meta.com/blog/"
+domains = ["ai.meta.com"]
+query = "Meta AI model release"
+enabled = true
+
+[[public_sources]]
+id = "mistral"
+name = "Mistral"
+url = "https://mistral.ai/news/rss"
+domains = ["mistral.ai"]
+query = "Mistral new model release"
+enabled = true
+
+[[public_sources]]
+id = "xai"
+name = "xAI"
+url = "https://docs.x.ai/docs/release-notes"
+domains = ["x.ai"]
+query = "xAI Grok model release"
+enabled = true
+
+[[public_sources]]
+id = "deepseek"
+name = "DeepSeek"
+url = "https://api-docs.deepseek.com/zh-cn/updates/"
+domains = ["deepseek.com"]
+query = "DeepSeek 新模型 发布 免费"
 enabled = true
 
 [[public_sources]]
 id = "glm"
 name = "GLM / 智谱"
-url = "https://docs.z.ai/release-notes/new-released"
-domains = ["z.ai", "bigmodel.cn"]
-query = "智谱 GLM 新模型 发布 免费 token 赠送 活动"
+url = "https://docs.bigmodel.cn/cn/update/new-releases"
+domains = ["bigmodel.cn", "z.ai"]
+query = "智谱 GLM 新模型 发布"
+enabled = true
+
+[[public_sources]]
+id = "glm-promo"
+name = "智谱活动"
+url = "https://docs.bigmodel.cn/cn/update/promotion"
+domains = ["bigmodel.cn"]
+query = "智谱 免费 token 优惠 活动 截止"
 enabled = true
 
 [[public_sources]]
@@ -43,7 +107,55 @@ id = "kimi"
 name = "Kimi"
 url = "https://platform.moonshot.cn/docs/changelog"
 domains = ["moonshot.cn", "kimi.com"]
-query = "Kimi 新模型 发布 免费 token 赠送 活动"
+query = "Kimi 新模型 发布 免费 token"
+enabled = true
+
+[[public_sources]]
+id = "qwen"
+name = "通义千问"
+url = "https://www.alibabacloud.com/help/zh/model-studio/newly-released-models"
+domains = ["alibabacloud.com", "aliyun.com"]
+query = "通义千问 Qwen 新模型 发布"
+enabled = true
+
+[[public_sources]]
+id = "qwen-token"
+name = "通义 Token Plan"
+url = "https://help.aliyun.com/zh/model-studio/token-plan-product-updates"
+domains = ["aliyun.com", "alibabacloud.com"]
+query = "通义 Token Plan 优惠 免费 截止"
+enabled = true
+
+[[public_sources]]
+id = "minimax"
+name = "MiniMax"
+url = "https://platform.minimaxi.com/docs/release-notes"
+domains = ["minimaxi.com"]
+query = "MiniMax 新模型 发布 免费"
+enabled = true
+
+[[public_sources]]
+id = "volcengine"
+name = "火山方舟"
+url = "https://www.volcengine.com/docs/ark/model-release-announcement"
+domains = ["volcengine.com"]
+query = "火山方舟 豆包 新模型 发布"
+enabled = true
+
+[[public_sources]]
+id = "hunyuan"
+name = "腾讯混元"
+url = "https://cloud.tencent.com/document/product/1729/97765"
+domains = ["cloud.tencent.com"]
+query = "腾讯混元 新模型 发布"
+enabled = true
+
+[[public_sources]]
+id = "stepfun"
+name = "阶跃星辰"
+url = "https://platform.stepfun.com/docs/zh/guides/models/model-lab"
+domains = ["stepfun.com"]
+query = "阶跃星辰 Step 新模型 发布 免费"
 enabled = true
 
 [[public_sources]]
@@ -51,7 +163,7 @@ id = "tencent"
 name = "腾讯实习"
 url = "https://join.qq.com/"
 domains = ["join.qq.com", "careers.tencent.com"]
-query = "腾讯 实习生 招聘 活动 宣讲 报名 截止"
+query = "腾讯 实习生 招聘 宣讲 报名 截止"
 enabled = true
 
 [[public_sources]]
@@ -59,7 +171,7 @@ id = "netease"
 name = "网易实习"
 url = "https://hr.163.com/"
 domains = ["hr.163.com", "campus.163.com"]
-query = "网易 实习生 招聘 活动 宣讲 报名 截止"
+query = "网易 实习生 招聘 宣讲 报名 截止"
 enabled = true
 
 [[public_sources]]
@@ -67,7 +179,23 @@ id = "iflytek"
 name = "科大讯飞实习"
 url = "https://iflytek.zhiye.com/"
 domains = ["iflytek.com", "iflytek.zhiye.com"]
-query = "科大讯飞 实习生 招聘 活动 宣讲 报名 截止"
+query = "科大讯飞 实习生 招聘 宣讲 报名 截止"
+enabled = true
+
+[[public_sources]]
+id = "pdd"
+name = "拼多多校招"
+url = "https://careers.pinduoduo.com/campus"
+domains = ["pinduoduo.com"]
+query = "拼多多 实习生 校园招聘 公告 截止"
+enabled = true
+
+[[public_sources]]
+id = "dji"
+name = "大疆校招"
+url = "https://we.dji.com/zh-CN/campus"
+domains = ["dji.com"]
+query = "大疆 实习生 校招 宣讲 截止"
 enabled = true
 
 [theme]
