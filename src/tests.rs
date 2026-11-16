@@ -2257,6 +2257,15 @@ fn qq_key_stdin_wrapper_keeps_the_marker_without_braces() {
 }
 
 #[test]
+fn syxt_page_connects_without_a_separate_read_button() {
+    let labels: Vec<_> = ui::section_commands(6)
+        .iter()
+        .map(|(_, label)| *label)
+        .collect();
+    assert_eq!(labels, ["连接思源学堂", "启用 / 停用"]);
+}
+
+#[test]
 fn syxt_todos_keep_returned_deadlines_and_submission_state() {
     assert_eq!(
         syxt::todos_url(),

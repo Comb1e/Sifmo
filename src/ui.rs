@@ -49,7 +49,6 @@ const OPEN_GROUPS: u32 = 223;
 const GROUP_SEARCH: u32 = 224;
 const GROUP_LIST: u32 = 225;
 const LOGIN_SYXT: u32 = 226;
-const REFRESH_SYXT: u32 = 227;
 const SOURCE_SECTION: u32 = 230;
 const SOURCE_DONE: u32 = WM_APP + 3;
 const SAVE: u32 = 301;
@@ -66,7 +65,7 @@ fn source_work_scope(kind: u32) -> &'static str {
     match kind {
         DISCOVER_COURSES | LOGIN_MOOC => "MOOC",
         LOGIN_GROK | REFRESH_GROK => "Grok",
-        LOGIN_SYXT | REFRESH_SYXT => "syxt",
+        LOGIN_SYXT => "syxt",
         VERIFY_API => "DeepSeek",
         PREPARE_ACCOUNT => "ChatInit",
         LIST_GROUPS => "ChatList",
@@ -1765,7 +1764,7 @@ const SECTIONS: [&str; 7] = [
     "公开活动",
     "思源学堂",
 ];
-fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
+pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
     match section {
         0 => &[
             (GENERAL, "编辑 API 与快捷键"),
@@ -1800,11 +1799,7 @@ fn section_commands(section: usize) -> &'static [(u32, &'static str)] {
             (TOGGLE_SOURCE, "启用 / 停用来源"),
             (DATA_DIR, "编辑来源配置"),
         ],
-        _ => &[
-            (LOGIN_SYXT, "连接思源学堂"),
-            (REFRESH_SYXT, "读取待办"),
-            (TOGGLE_SOURCE, "启用 / 停用"),
-        ],
+        _ => &[(LOGIN_SYXT, "连接思源学堂"), (TOGGLE_SOURCE, "启用 / 停用")],
     }
 }
 unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
@@ -1882,7 +1877,7 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
         3 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
         4 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
         5 => "优先读取官方来源。来源异常时保留已保存的事件。",
-        _ => "经 WebVPN 读取思源学堂 2.0 待办。从列表消失的待办记为已完成。",
+        _ => "关闭连接窗口后读取待办。从列表消失的待办记为已完成。",
     };
     text(
         dc,
@@ -2219,13 +2214,6 @@ unsafe fn start_source_work(kind: u32) {
                     settings.accounts.grok = true;
                     settings.save(&paths)?;
                 }
-                REFRESH_SYXT => {
-                    let events = crate::syxt::collect(&paths)?;
-                    let count = events.len();
-                    let mut db = Store::open(&paths.db())?;
-                    db.commit_syxt(&events)?;
-                    db.status("syxt", "Ok", &format!("待办 {count} 项"))?;
-                }
                 _ => {
                     if !settings.accounts.codex_executable.is_file() {
                         settings.accounts.codex_executable =
@@ -2240,9 +2228,7 @@ unsafe fn start_source_work(kind: u32) {
                     settings.save(&paths)?;
                 }
             }
-            if kind != REFRESH_SYXT {
-                Store::open(&paths.db())?.status(scope, "Ok", "已完成读取")?;
-            }
+            Store::open(&paths.db())?.status(scope, "Ok", "已完成读取")?;
             Ok(())
         })();
         if let Err(e) = &result {
@@ -2415,9 +2401,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         }
         COURSE_PICKER => show_course_picker()?,
         SAVE_COURSES => save_course_selection()?,
-        DISCOVER_COURSES | REFRESH_CODEX | VERIFY_API | REFRESH_GROK | REFRESH_SYXT => {
-            start_source_work(id)
-        }
+        DISCOVER_COURSES | REFRESH_CODEX | VERIFY_API | REFRESH_GROK => start_source_work(id),
         SHOW => {
             let _ = ShowWindow(app().widget, SW_SHOWNOACTIVATE);
         }
@@ -2605,15 +2589,11 @@ unsafe fn login(profile: &str, url: &str) {
             BILLING
         };
         let scope = source_work_scope(kind);
-        let follow_up = if profile == "syxt" {
-            "连接窗口已关闭；点读取待办"
-        } else {
-            "连接窗口已关闭；请读取课程列表或账户日期验证登录"
-        };
+        let mut reading = false;
         let result = (|| -> Result<()> {
             let bytes = crate::process::bounded(
                 &std::env::current_exe()?,
-                &["--login".into(), profile, url],
+                &["--login".into(), profile.clone(), url],
                 &paths.root,
                 &[],
                 None,
@@ -2624,12 +2604,39 @@ unsafe fn login(profile: &str, url: &str) {
             if let Some(error) = value["error"].as_str() {
                 bail!("{error}");
             }
-            Store::open(&paths.db())?.status(scope, "NeedsSetup", follow_up)?;
+            if profile == "syxt" {
+                reading = true;
+                let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+                let events = crate::syxt::collect(&paths)?;
+                let count = events.len();
+                let mut db = Store::open(&paths.db())?;
+                db.commit_syxt(&events)?;
+                db.status("syxt", "Ok", &format!("待办 {count} 项"))?;
+            } else {
+                Store::open(&paths.db())?.status(
+                    scope,
+                    "NeedsSetup",
+                    "连接窗口已关闭；请读取课程列表或账户日期验证登录",
+                )?;
+            }
             Ok(())
         })();
         if let Err(error) = &result {
             if let Ok(db) = Store::open(&paths.db()) {
-                let _ = db.status(scope, "Failed", &format!("登录未完成：{error}"));
+                let message = if reading {
+                    error.to_string()
+                } else {
+                    format!("登录未完成：{error}")
+                };
+                let _ = db.status(
+                    scope,
+                    if message.contains("NeedsLogin") {
+                        "NeedsLogin"
+                    } else {
+                        "Failed"
+                    },
+                    &message,
+                );
             }
         }
         let _ = PostMessageW(
@@ -2655,7 +2662,10 @@ unsafe fn edit_selected_source() -> Result<()> {
                 app().settings_window,
                 "可在 settings.toml 修改公开来源；启用 / 停用可直接在此操作。",
             ),
-            "syxt" => notify(app().settings_window, "先连接思源学堂，再读取待办。"),
+            "syxt" => notify(
+                app().settings_window,
+                "点「连接思源学堂」。关闭窗口后读取待办。",
+            ),
             _ => {}
         }
     }
