@@ -367,7 +367,7 @@ unsafe fn schedule_switches(
     }
 }
 fn card_heading(event: &Event) -> String {
-    if event.is_hotspot() {
+    if !event.tracks_completion() {
         return match event.status.as_str() {
             "cancelled" => format!("{}  ·  已取消", event.category.label()),
             "review" => format!("{}  ·  待确认", event.category.label()),
@@ -402,9 +402,9 @@ fn schedule_counts(events: &[Event]) -> (usize, usize, usize) {
     for event in events {
         if event.is_hotspot() {
             hot += 1;
-        } else if event.status == "completed" {
+        } else if event.tracks_completion() && event.status == "completed" {
             done += 1;
-        } else {
+        } else if event.tracks_completion() {
             open += 1;
         }
     }
@@ -1228,7 +1228,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let counts = schedule_counts(&upcoming);
     schedule_switches(dc, 16, y, width - 32, a.widget_column, counts, hits, s, &t);
     y += 44;
-    let shown = schedule_column(&upcoming, a.widget_column);
+    let shown = schedule_view(&upcoming, a.widget_column);
     let area_top = y;
     let footer = (client.bottom as f32 / s) as i32 - 43;
     let _ = IntersectClipRect(
@@ -1277,7 +1277,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let view_bottom = (footer as f32 * s) as i32;
     for event in &shown {
         rounded(dc, rect(16, y, width - 32, 140, s), color(&t.card), s);
-        let actionable = !event.is_hotspot();
+        let actionable = event.tracks_completion();
         let chip_rect = rect(width - 104, y + 14, 76, 28, s);
         if actionable {
             chip(
@@ -1509,7 +1509,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         .collect();
     let counts = schedule_counts(&relevant);
     schedule_switches(dc, x, 124, w, a.calendar_column, counts, hits, s, &t);
-    let shown = schedule_column(&relevant, a.calendar_column);
+    let shown = schedule_view(&relevant, a.calendar_column);
     let _ = IntersectClipRect(
         dc,
         (x as f32 * s) as i32,
@@ -1551,7 +1551,7 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         };
         let r = rect(x, y, w, 164, s);
         rounded(dc, r, color(&t.card), s);
-        let toggleable = !event.is_hotspot()
+        let toggleable = event.tracks_completion()
             && matches!(event.status.as_str(), "active" | "review" | "completed");
         let chip_rect = rect(x + w - 90, y + 12, 76, 28, s);
         if toggleable {
@@ -3295,6 +3295,9 @@ unsafe fn mark_completed(id: &str) -> Result<()> {
         .find(|event| event.id == id)
         .context("事件已变更，请刷新")?
         .clone();
+    if !event.tracks_completion() {
+        return Ok(());
+    }
     if event.status == "completed" {
         event.status = "active".into();
     } else {

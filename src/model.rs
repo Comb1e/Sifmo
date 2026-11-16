@@ -226,6 +226,11 @@ impl Event {
     pub fn is_hotspot(&self) -> bool {
         self.category == Category::ModelRelease
     }
+    /// Pending and done columns, plus the complete control. A MOOC peer-review
+    /// window stays on its start and end dates without either label.
+    pub fn tracks_completion(&self) -> bool {
+        !self.is_hotspot() && self.category != Category::PeerReview
+    }
     /// HTTPS announcement page opened by the installed Chrome. Other events stay editable.
     pub fn page_url(&self) -> Option<&str> {
         if !self.is_hotspot() {
@@ -318,6 +323,7 @@ pub enum ScheduleColumn {
 }
 
 /// One schedule column. Model releases always use [`ScheduleColumn::Hot`].
+/// MOOC peer review is omitted; [`schedule_view`] appends those windows after the column.
 /// Open and done order by deadline, earliest first, and leave a missing deadline last.
 /// Hotspot rows order by time, newest first, and leave a missing time last.
 pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
@@ -325,8 +331,8 @@ pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
         .iter()
         .filter(|event| match column {
             ScheduleColumn::Hot => event.is_hotspot(),
-            ScheduleColumn::Done => !event.is_hotspot() && event.status == "completed",
-            ScheduleColumn::Open => !event.is_hotspot() && event.status != "completed",
+            ScheduleColumn::Done => event.tracks_completion() && event.status == "completed",
+            ScheduleColumn::Open => event.tracks_completion() && event.status != "completed",
         })
         .cloned()
         .collect();
@@ -341,6 +347,20 @@ pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
         }),
         ScheduleColumn::Open | ScheduleColumn::Done => rows.sort_by_key(Event::completion_rank),
     }
+    rows
+}
+
+/// Column rows, then MOOC peer-review windows ordered by deadline. The windows
+/// are not members of 未完成, 已完成, or 热点信息.
+pub fn schedule_view(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
+    let mut rows = schedule_column(events, column);
+    let mut reviews: Vec<Event> = events
+        .iter()
+        .filter(|event| event.category == Category::PeerReview)
+        .cloned()
+        .collect();
+    reviews.sort_by_key(|event| (event.sort_time(), event.title.clone()));
+    rows.extend(reviews);
     rows
 }
 

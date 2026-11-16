@@ -1530,15 +1530,22 @@ pub fn truncate(s: &str, n: usize) -> String {
 
 pub(crate) fn apply_mooc_completion(events: &mut [Event], items: &[SourceItem]) {
     for event in events {
-        if event.manually_edited
-            || !matches!(event.status.as_str(), "active" | "review")
+        if event.manually_edited {
+            continue;
+        }
+        // Peer review is a window. Submitting the homework does not complete it,
+        // and an earlier completion pass is cleared on the next MOOC read.
+        if event.category == Category::PeerReview {
+            if event.status == "completed" {
+                event.status = "active".into();
+            }
+            continue;
+        }
+        if !matches!(event.status.as_str(), "active" | "review")
             || !event.source_ids.iter().any(|id| id.starts_with("mooc:"))
             || !matches!(
                 event.category,
-                Category::MoocQuiz
-                    | Category::MoocAssignment
-                    | Category::Exam
-                    | Category::PeerReview
+                Category::MoocQuiz | Category::MoocAssignment | Category::Exam
             )
         {
             continue;

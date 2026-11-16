@@ -2404,6 +2404,17 @@ fn completion_columns_split_status_and_keep_deadline_order() {
     quota.id = "quota".into();
     quota.category = Category::QuotaReset;
     quota.title = "重置".into();
+    let mut peer_open = event("", "");
+    peer_open.id = "peer-open".into();
+    peer_open.category = Category::PeerReview;
+    peer_open.deadline = moment("2026-11-20");
+    peer_open.title = "互评甲".into();
+    let mut peer_done = event("", "");
+    peer_done.id = "peer-done".into();
+    peer_done.category = Category::PeerReview;
+    peer_done.status = "completed".into();
+    peer_done.deadline = moment("2026-11-06");
+    peer_done.title = "互评乙".into();
     let rows = [
         done_late,
         open_missing,
@@ -2420,6 +2431,8 @@ fn completion_columns_split_status_and_keep_deadline_order() {
         token,
         claimed,
         quota,
+        peer_open,
+        peer_done,
     ];
     assert!(schedule_column(&[], ScheduleColumn::Open).is_empty());
     assert!(schedule_column(&[], ScheduleColumn::Done).is_empty());
@@ -2463,12 +2476,12 @@ fn completion_columns_split_status_and_keep_deadline_order() {
     let hot = schedule_column(&rows, ScheduleColumn::Hot);
     assert!(open
         .iter()
-        .all(|event| !event.is_hotspot() && event.status != "completed"));
+        .all(|event| event.tracks_completion() && event.status != "completed"));
     assert!(done
         .iter()
-        .all(|event| !event.is_hotspot() && event.status == "completed"));
+        .all(|event| event.tracks_completion() && event.status == "completed"));
     assert!(hot.iter().all(Event::is_hotspot));
-    assert_eq!(open.len() + done.len() + hot.len(), rows.len());
+    assert_eq!(open.len() + done.len() + hot.len() + 2, rows.len());
     assert!(hot.iter().any(|event| event.status == "completed"));
     assert!(hot.iter().any(|event| event.status == "review"));
     assert!(!open
@@ -2477,6 +2490,30 @@ fn completion_columns_split_status_and_keep_deadline_order() {
     assert!(!done
         .iter()
         .any(|event| event.category == Category::ModelRelease));
+    for column in [
+        ScheduleColumn::Open,
+        ScheduleColumn::Done,
+        ScheduleColumn::Hot,
+    ] {
+        let view = schedule_view(&rows, column);
+        let column_ids: Vec<_> = schedule_column(&rows, column)
+            .iter()
+            .map(|event| event.id.clone())
+            .collect();
+        assert!(column_ids
+            .iter()
+            .all(|id| id != "peer-open" && id != "peer-done"));
+        assert_eq!(
+            view.iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            column_ids
+                .iter()
+                .map(String::as_str)
+                .chain(["peer-done", "peer-open"])
+                .collect::<Vec<_>>()
+        );
+    }
 }
 #[test]
 fn hotspot_page_is_https_without_credentials() {
@@ -2578,6 +2615,27 @@ fn one_mooc_attempt_completes_only_the_matching_assessment() {
     let mut open = mooc_event("第四章综合测验", Category::PeerReview);
     apply_mooc_completion(std::slice::from_mut(&mut open), std::slice::from_ref(&zero));
     assert_eq!(open.status, "active");
+    let mut submitted_review = mooc_event("第四章综合测验", Category::PeerReview);
+    apply_mooc_completion(
+        std::slice::from_mut(&mut submitted_review),
+        std::slice::from_ref(&source),
+    );
+    assert_eq!(submitted_review.status, "active");
+    let mut stored_review = mooc_event("第四章综合测验", Category::PeerReview);
+    stored_review.status = "completed".into();
+    apply_mooc_completion(
+        std::slice::from_mut(&mut stored_review),
+        std::slice::from_ref(&source),
+    );
+    assert_eq!(stored_review.status, "active");
+    let mut manual_review = mooc_event("第四章综合测验", Category::PeerReview);
+    manual_review.status = "completed".into();
+    manual_review.manually_edited = true;
+    apply_mooc_completion(
+        std::slice::from_mut(&mut manual_review),
+        std::slice::from_ref(&source),
+    );
+    assert_eq!(manual_review.status, "completed");
 }
 #[test]
 fn generated_completion_does_not_override_a_manual_event() {
