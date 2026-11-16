@@ -47,6 +47,38 @@ pub fn session_file(paths: &crate::config::Paths) -> std::path::PathBuf {
     paths.profile("syxt").join("session.protected")
 }
 
+pub const COOKIE_HOST: &str = "webvpn.xjtu.edu.cn";
+
+/// A session cookie gets a durable local expiry. A cookie that already has a later
+/// expiry, and every non-session cookie, stays as the site set it.
+pub fn persisted_cookie_expiry(now_unix: i64, session: bool, expires_unix: f64) -> Option<f64> {
+    if !session {
+        return None;
+    }
+    let floor = now_unix as f64 + f64::from(crate::config::SYXT_SESSION_COOKIE_SECONDS);
+    if expires_unix.is_finite() && expires_unix >= floor {
+        return None;
+    }
+    Some(floor)
+}
+
+pub fn cookie_pairs(header: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for part in header.split("; ") {
+        if pairs.len() == 32 {
+            break;
+        }
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        let candidate = [(name.to_string(), value.to_string())];
+        if cookie_header(&candidate).is_some() {
+            pairs.push((name.to_string(), value.to_string()));
+        }
+    }
+    pairs
+}
+
 pub fn cookie_header(pairs: &[(String, String)]) -> Option<String> {
     let mut header = String::new();
     let mut count = 0usize;
@@ -110,7 +142,9 @@ pub fn collect(paths: &crate::config::Paths) -> Result<Vec<Event>> {
     events_from_snapshot(&result)
 }
 
-fn events_from_saved_session(paths: &crate::config::Paths) -> Result<Option<Vec<Event>>> {
+pub(crate) fn events_from_saved_session(
+    paths: &crate::config::Paths,
+) -> Result<Option<Vec<Event>>> {
     let path = session_file(paths);
     let cookie = match crate::platform::unseal(&path) {
         Ok(cookie) => cookie,

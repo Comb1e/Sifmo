@@ -2679,6 +2679,18 @@ unsafe fn login(profile: &str, url: &str) {
             None
         };
         let result = (|| -> Result<()> {
+            if profile == "syxt" {
+                reading = true;
+                let saved = {
+                    let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+                    crate::syxt::events_from_saved_session(&paths)?
+                };
+                if let Some(events) = saved {
+                    let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+                    crate::syxt::store(&paths, &events)?;
+                    return Ok(());
+                }
+            }
             let bytes = crate::process::bounded(
                 &std::env::current_exe()?,
                 &["--login".into(), profile.clone(), url],
@@ -2693,7 +2705,7 @@ unsafe fn login(profile: &str, url: &str) {
                 },
             )?;
             let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if let Some(error) = value["error"].as_str() {
+            if let Some(error) = crate::browser::snapshot_failure(&value) {
                 bail!("{error}");
             }
             if profile == "syxt" {

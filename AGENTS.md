@@ -14,7 +14,7 @@
 
 ## Code structure
 
-- `src/main.rs`: CLI dispatch and application entry; `ui.rs`: native Win32 widget, calendar, tray, setup forms, separate 微信 / QQ account pages, a separate group window with name search and monitored groups listed first, the one-step 准备账户 action, completion columns switched by 未完成 / 已完成, the 已完成 / 恢复 control, and the 思源学堂 WebVPN page, which closes its login window when the session can read todos and checks that list on every launch without a model.
+- `src/main.rs`: CLI dispatch and application entry; `ui.rs`: native Win32 widget, calendar, tray, setup forms, separate 微信 / QQ account pages, a separate group window with name search and monitored groups listed first, the one-step 准备账户 action, completion columns switched by 未完成 / 已完成, the 已完成 / 恢复 control, and the 思源学堂 WebVPN page, which closes its login window when the session can read todos, keeps that WebVPN session in the data directory across restarts and program updates, and checks that list on every launch without a model.
 - `config/defaults.toml`, `src/config.rs`: sources, visual constants, bounds, paths and settings validation. Chat accounts are separate from monitored groups. WeChat group ids are exact `@chatroom` values from the group list; QQ group ids are the connector's exact group token.
 - `model.rs`: events, explicit deadlines, temporal overlap, completion order, quota snapshots and update state machine.
 - `store.rs`: SQLite durable collection queue, deduplication, transactions, provenance, manual overrides and per-group chat cursors. Opening a database never drops saved rows; a newer file is left untouched.

@@ -1,5 +1,7 @@
 //! Persistent verification belongs to CI; no local-only test scripts are retained.
-use crate::{accounts, config::*, connectors, deepseek, model::*, store::Store, sync, syxt, ui};
+use crate::{
+    accounts, browser, config::*, connectors, deepseek, model::*, store::Store, sync, syxt, ui,
+};
 use chrono::{Duration, NaiveDate};
 use serde_json::json;
 
@@ -2270,6 +2272,44 @@ fn syxt_login_script_retries_until_the_session_can_read() {
     .unwrap();
     assert_eq!(header, "wengine_vpn_ticket=abc; show_vpn=1");
     assert!(syxt::cookie_header(&[("a".into(), "x\ny".into())]).is_none());
+}
+
+#[test]
+fn syxt_blank_script_error_still_reads_todos() {
+    let value = json!({
+        "ready": true,
+        "login": false,
+        "status": 200,
+        "truncated": false,
+        "body": r#"{"todo_list":[]}"#,
+        "error": ""
+    });
+    assert!(browser::snapshot_failure(&value).is_none());
+    assert!(syxt::events_from_snapshot(&value).unwrap().is_empty());
+    assert_eq!(
+        browser::snapshot_failure(&json!({"error": "页面无法加载，请检查网络"})),
+        Some("页面无法加载，请检查网络")
+    );
+    let now = 1_700_000_000_i64;
+    let floor = now as f64 + f64::from(SYXT_SESSION_COOKIE_SECONDS);
+    assert_eq!(syxt::persisted_cookie_expiry(now, true, 0.0), Some(floor));
+    assert!(syxt::persisted_cookie_expiry(now, false, floor + 10.0).is_none());
+    assert!(syxt::persisted_cookie_expiry(now, true, floor + 10.0).is_none());
+    let pairs =
+        syxt::cookie_pairs("wengine_vpn_ticketwebvpn_xjtu_edu_cn=abc; show_vpn=1; bad name=no");
+    assert_eq!(
+        pairs,
+        vec![
+            ("wengine_vpn_ticketwebvpn_xjtu_edu_cn".into(), "abc".into()),
+            ("show_vpn".into(), "1".into())
+        ]
+    );
+    let root = std::env::temp_dir().join(format!("calendar-syxt-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = crate::config::Paths { root: root.clone() };
+    std::fs::create_dir_all(paths.profile("syxt")).unwrap();
+    assert!(syxt::events_from_saved_session(&paths).unwrap().is_none());
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

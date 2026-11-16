@@ -10,6 +10,9 @@ pub const ACCOUNT_TIMEOUT_SECONDS: u32 = 20;
 pub const SYXT_TODO_LIMIT: usize = 500;
 pub const SYXT_HTTP_TIMEOUT_SECONDS: u32 = 20;
 pub const SYXT_BROWSER_TIMEOUT_SECONDS: u64 = 45;
+/// WebVPN issues the login ticket as a session cookie. Keep a local copy this long
+/// so a later process, including one started after a program update, can reuse it.
+pub const SYXT_SESSION_COOKIE_SECONDS: u32 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {

@@ -55,6 +55,49 @@ unsafe fn store_syxt_session(paths: &Paths, web: &ICoreWebView2, value: &serde_j
         "LightCalendar Syxt",
     );
 }
+pub fn snapshot_failure(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("error")
+        .and_then(|item| item.as_str())
+        .filter(|text| !text.is_empty())
+}
+unsafe fn install_saved_syxt_cookies(paths: &Paths, web: &ICoreWebView2) {
+    let Ok(header) = crate::platform::unseal(&crate::syxt::session_file(paths)) else {
+        return;
+    };
+    let Ok(manager) = web
+        .cast::<ICoreWebView2_2>()
+        .and_then(|view| view.CookieManager())
+    else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let Some(expiry) = crate::syxt::persisted_cookie_expiry(now, true, 0.0) else {
+        return;
+    };
+    let domain = wide(crate::syxt::COOKIE_HOST);
+    let path = wide("/");
+    for (name, value) in crate::syxt::cookie_pairs(&header) {
+        let name_w = wide(&name);
+        let value_w = wide(&value);
+        let Ok(cookie) = manager.CreateCookie(
+            PCWSTR(name_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            PCWSTR(domain.as_ptr()),
+            PCWSTR(path.as_ptr()),
+        ) else {
+            continue;
+        };
+        if cookie.SetExpires(expiry).is_err() {
+            continue;
+        }
+        let _ = cookie.SetIsSecure(true);
+        let _ = manager.AddOrUpdateCookie(&cookie);
+    }
+}
 unsafe fn syxt_cookie_header(web: &ICoreWebView2) -> Result<Vec<(String, String)>> {
     let manager = web.cast::<ICoreWebView2_2>()?.CookieManager()?;
     let (tx, rx) = mpsc::channel();
@@ -72,9 +115,23 @@ unsafe fn syxt_cookie_header(web: &ICoreWebView2) -> Result<Vec<(String, String)
     };
     let mut count = 0;
     cookies.Count(&mut count)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
     let mut pairs = Vec::new();
     for i in 0..count {
         let cookie = cookies.GetValueAtIndex(i)?;
+        let mut session = BOOL(0);
+        cookie.IsSession(&mut session)?;
+        let mut expires = 0f64;
+        cookie.Expires(&mut expires)?;
+        if let Some(expiry) = crate::syxt::persisted_cookie_expiry(now, session.as_bool(), expires)
+        {
+            if cookie.SetExpires(expiry).is_ok() {
+                let _ = manager.AddOrUpdateCookie(&cookie);
+            }
+        }
         let mut name = PWSTR::null();
         cookie.Name(&mut name)?;
         let name_text = name.to_string().unwrap_or_default();
@@ -216,6 +273,12 @@ pub fn snapshot(
         })?;
         controller.SetIsVisible(true)?;
         web.Settings()?.SetAreDevToolsEnabled(false)?;
+        if profile == "syxt" {
+            // The profile directory survives an exe update, but WebVPN's ticket is a
+            // session cookie and a normal close deletes it. Put the saved ticket back
+            // before navigation so this process is already logged in.
+            install_saved_syxt_cookies(paths, &web);
+        }
         let (tx, rx) = mpsc::channel();
         let mut token = 0;
         web.add_NavigationCompleted(
@@ -342,7 +405,7 @@ pub fn run_timed(
         8 * 1024 * 1024,
     )?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if let Some(e) = value.get("error").and_then(|e| e.as_str()) {
+    if let Some(e) = snapshot_failure(&value) {
         bail!("{e}");
     }
     Ok(value)
