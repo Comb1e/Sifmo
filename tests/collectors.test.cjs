@@ -61,7 +61,7 @@ test('course outline records a used attempt and chapter path without opening the
     window: {__calendarCsrf: 'fixture'},
     document: {
       title: '课程',
-      body: {innerText: '个人中心 我的课程 测验与作业'},
+      body: {innerText: '个人中心 我的课程 章节目录'},
       querySelectorAll: () => []
     },
     location: {href: 'https://www.icourse163.org/learn/ABC?tid=99'},
@@ -90,6 +90,44 @@ test('course outline records a used attempt and chapter path without opening the
     ['第三章 综合测验', 0, undefined]
   ]);
   assert.equal(result.text.includes('秘密试题'), false);
+});
+test('a stalled outline falls back to the assessment text already on the page', () => {
+  const outline = fs.readFileSync('assets/mooc.js', 'utf8');
+  let now = 1_000;
+  const context = vm.createContext({
+    window: {__calendarCsrf: 'fixture'},
+    document: {
+      title: '课程',
+      body: {innerText: '个人中心 我的课程 测验 作业 截止'},
+      querySelectorAll: () => []
+    },
+    location: {href: 'https://www.icourse163.org/learn/ABC?tid=99'},
+    URL,
+    Date: {now: () => now},
+    fetch: () => new Promise(() => {})
+  });
+  const result = vm.runInContext(outline, context);
+  assert.equal(result.ready, true);
+  assert.equal(result.login, false);
+  assert.equal(result.text.includes('测验 作业 截止'), true);
+  const hidden = vm.createContext({
+    window: {__calendarCsrf: 'fixture'},
+    document: {
+      title: '课程',
+      body: {innerText: '个人中心 我的课程 章节目录'},
+      querySelectorAll: () => []
+    },
+    location: {href: 'https://www.icourse163.org/learn/ABC?tid=99'},
+    URL,
+    Date: {now: () => now},
+    fetch: () => new Promise(() => {})
+  });
+  const waiting = vm.runInContext(outline, hidden);
+  assert.equal(waiting.ready, false);
+  now = 10_000;
+  const stillHidden = vm.runInContext(outline, hidden);
+  assert.equal(stillHidden.ready, false);
+  assert.equal(stillHidden.login, false);
 });
 test('repeating pagination fails within the bound', async () => {
   for (const pages of [2, 99]) {

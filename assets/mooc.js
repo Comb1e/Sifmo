@@ -3,14 +3,19 @@
   const term = new URL(location.href).searchParams.get('tid');
   const login = /登录后|请先登录|立即登录/.test(text) && !/退出登录|个人中心|我的课程/.test(text);
   // Outline calls read metadata and used-attempt counts only. Never open a quiz or copy questions.
-  const api = window.__calendarOutline || (window.__calendarOutline = {started:false,done:false,rows:[]});
+  const api = window.__calendarOutline || (window.__calendarOutline = {started:false,done:false,rows:[],startedAt:0});
   if (!api.started && /^\d+$/.test(term || '') && window.__calendarCsrf) {
     api.started = true;
+    api.startedAt = Date.now();
     const token = encodeURIComponent(window.__calendarCsrf);
-    fetch('/web/j/courseBean.getLastLearnedMocTermDto.rpc?csrfKey=' + token, {
-      method:'POST',credentials:'include',headers:{'Content-Type':'application/json;charset=UTF-8'},
-      body:JSON.stringify({termId:Number(term)})
-    }).then(r=>r.ok?r.json():Promise.reject()).then(data=>{
+    const init = {method:'POST',credentials:'include',headers:{'Content-Type':'application/json;charset=UTF-8'},body:JSON.stringify({termId:Number(term)})};
+    // A hung outline call must not block the assessment text already on the page.
+    if (typeof AbortController === 'function' && typeof setTimeout === 'function') {
+      const ctrl = new AbortController();
+      setTimeout(() => ctrl.abort(), 25000);
+      init.signal = ctrl.signal;
+    }
+    fetch('/web/j/courseBean.getLastLearnedMocTermDto.rpc?csrfKey=' + token, init).then(r=>r.ok?r.json():Promise.reject()).then(data=>{
       if (!data.result || (data.code !== undefined && data.code !== 0 && data.code !== 200)) return;
       const usedKeys = ['usedTryCount','usedTimes','submitCount','userSubmitCount','answerFormCount','finishedTimes','userTryCount'];
       let visited = 0;
@@ -49,18 +54,19 @@
       api.valid = visited <= 20000; api.truncated = visited > 20000;
     }).catch(()=>{}).finally(()=>{api.done=true});
   }
-  if (api.started && !api.done) return {ready:false,login,term};
+  const visible = /测验|作业|考试|互评/.test(text.slice(0, 160000));
+  if (api.started && !api.done && !visible && Date.now() - api.startedAt < 8000) return {ready:false,login,term};
   const metadata = api.valid ? JSON.stringify(api.rows) : '';
   const links = [...document.querySelectorAll('a')].filter(a => /^(测验与作业|考试)$/.test(a.textContent.trim()));
   // Only navigate course metadata tabs. Never click an assessment's start/attempt button.
   const state = window.__calendarReadState || (window.__calendarReadState = {pages: [], index: 0});
   const current = text.slice(0, 160000);
   if (/测验|作业|考试|互评/.test(current) && !state.pages.includes(current)) state.pages.push(current);
-  if (links.length && state.index < links.length) {
+  if (!state.pages.length && links.length && state.index < links.length) {
     links[state.index++].click();
     return {ready: false, login, term, pages: state.pages};
   }
-  return {ready: !login && (state.pages.length > 0 || api.valid), truncated:!!api.truncated, login, term, url: location.href,
+  return {ready: !login && (state.pages.length > 0 || api.valid === true), truncated:!!api.truncated, login, term, url: location.href,
     title: document.title, text: metadata + '\n\n' + state.pages.join('\n\n'),
     rows: [...document.querySelectorAll('[data-id], [data-test-id], .j-test-item, .m-homework-item')]
       .map(e => ({id: e.getAttribute('data-id') || e.getAttribute('data-test-id'), text: e.innerText})).filter(e=>e.text && /截止|提交|互评/.test(e.text))};
