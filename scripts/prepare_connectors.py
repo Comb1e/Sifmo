@@ -1,4 +1,7 @@
 """Build audited, pinned CLI adapters. Python is a build tool, never an app runtime."""
+# CALENDAR_* flags/environment, pipe names and CalendarDPAPI1 are the existing
+# adapter wire/storage protocol. Sifmo retains them for verified older helpers
+# and encrypted account profiles; they are not application branding.
 import hashlib
 import json
 import pathlib
@@ -43,7 +46,7 @@ def prepare(provider):
             args.get(2).and_then(|s| crate::attachment::AttachmentId::decode(s).ok()).is_some_and(|id| id.chat == expected || std::env::var("CALENDAR_GROUP_USERNAME").ok().as_deref() == Some(id.chat.as_str()))
         } else { false };
         if !extract_ok && (!["history", "attachments"].contains(&args.get(1).map(String::as_str).unwrap_or("")) || args.get(2) != Some(&wanted)) {
-            eprintln!("Calendar scope denied: exact history query required"); std::process::exit(4);
+            eprintln!("Sifmo scope denied: exact history query required"); std::process::exit(4);
         }
     }
 '''.replace("CONTRACT", json.dumps({"provider": provider, "revision": spec["revision"], "scoped": True})).replace("PROVIDER", provider)
@@ -59,7 +62,7 @@ def prepare(provider):
         replace(config, "fn find_config_file() -> Result<PathBuf> {", "fn find_config_file() -> Result<PathBuf> {\n    if let Ok(root) = std::env::var(\"CALENDAR_CONNECTOR_HOME\") { return Ok(PathBuf::from(root).join(\"config.json\")); }")
         replace(config, "    Ok(Config {", '''    if let Ok(account) = std::env::var("CALENDAR_ACCOUNT") {
         if !db_dir.components().any(|p| p.as_os_str().to_string_lossy() == account) {
-            anyhow::bail!("Calendar account binding does not match db_dir");
+            anyhow::bail!("Sifmo account binding does not match db_dir");
         }
     }
     Ok(Config {''')
@@ -487,9 +490,9 @@ pub fn calendar_pipe_name() -> String {
         replace(db, "pub fn detect_db_path() -> Result<PathBuf> {", '''pub fn detect_db_path() -> Result<PathBuf> {
     if let Ok(account) = std::env::var("CALENDAR_ACCOUNT") {
         let cfg = crate::config::get_config()?;
-        let path = cfg.db_path.as_ref().ok_or_else(|| anyhow::anyhow!("Calendar account needs initialization"))?;
+        let path = cfg.db_path.as_ref().ok_or_else(|| anyhow::anyhow!("Sifmo account needs initialization"))?;
         if !path.components().any(|p| p.as_os_str().to_string_lossy() == account) {
-            anyhow::bail!("Calendar account binding does not match configured database");
+            anyhow::bail!("Sifmo account binding does not match configured database");
         }
         let decrypted = decrypted_db_path(path);
         if decrypted.exists() && decrypted_copy_is_current(path, &decrypted) { return Ok(decrypted); }
@@ -844,7 +847,7 @@ pub fn init(''',
 /// 初始化数据库。交互终端会在用户授权后解密；Agent 必须显式传入授权标志。
 pub fn init(''',
         )
-        # Calendar never indexes all conversations. Eliminate DuckDB and its DLL entirely.
+        # Sifmo never indexes all conversations. Eliminate DuckDB and its DLL entirely.
         cargo = dest / "Cargo.toml"
         text = cargo.read_text(encoding="utf-8")
         text = "\n".join(line for line in text.splitlines() if not line.startswith("duckdb =")) + "\n"
@@ -854,9 +857,9 @@ use serde::Serialize;
 use std::path::PathBuf;
 #[derive(Serialize)]
 pub struct SearchResult { pub chat_name:String, pub chat_id:String, pub sender_name:String, pub content:String, pub time_str:String }
-pub fn search(_keyword:&str,_chat:Option<&str>,_limit:usize)->Result<Vec<SearchResult>> {bail!("Calendar disables global indexing")}
-pub fn import_all(_path:&PathBuf,_cache:&crate::cache::ContactCache)->Result<usize> {bail!("Calendar disables global indexing")}
-pub fn get_path()->Result<PathBuf> {bail!("Calendar disables global indexing")}
+pub fn search(_keyword:&str,_chat:Option<&str>,_limit:usize)->Result<Vec<SearchResult>> {bail!("Sifmo disables global indexing")}
+pub fn import_all(_path:&PathBuf,_cache:&crate::cache::ContactCache)->Result<usize> {bail!("Sifmo disables global indexing")}
+pub fn get_path()->Result<PathBuf> {bail!("Sifmo disables global indexing")}
 ''', encoding="utf-8")
     if "--prepare-only" not in sys.argv:
         run(["cargo", "build", "--release"], dest)

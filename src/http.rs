@@ -60,7 +60,7 @@ fn request_inner(
     ));
     unsafe {
         let session = Internet(WinHttpOpen(
-            w!("LightCalendar/0.1"),
+            PCWSTR(wide(crate::config::USER_AGENT).as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             None,
             None,

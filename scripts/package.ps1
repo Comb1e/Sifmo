@@ -4,9 +4,14 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $projectRoot
 try {
     cargo build --release --locked
-    if ($LASTEXITCODE -ne 0) { throw 'Calendar build failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'Sifmo build failed' }
     New-Item -ItemType Directory -Path (Join-Path $projectRoot 'dist') -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'target\release\calendar.exe') -Destination (Join-Path $projectRoot 'dist\Calendar.exe')
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'target\release\sifmo.exe') -Destination (Join-Path $projectRoot 'dist\sifmo.exe')
+    # The package has one app executable after the Calendar -> Sifmo rename.
+    $legacyExecutable = Join-Path $projectRoot 'dist\Calendar.exe'
+    if (Test-Path -LiteralPath $legacyExecutable -PathType Leaf) {
+        Remove-Item -LiteralPath $legacyExecutable
+    }
     if ($UseBuiltConnectors) {
         $pins = Get-Content -LiteralPath (Join-Path $projectRoot 'config\connectors.lock.json') -Raw | ConvertFrom-Json
         foreach ($provider in @('qq', 'wechat')) {

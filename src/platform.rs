@@ -13,6 +13,32 @@ use windows::{
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
+/// Shared resource handles live with the executable; no image decoder or file
+/// lookup is needed while the app is running.
+pub fn app_icon(
+    instance: HINSTANCE,
+    small: bool,
+) -> Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let (x, y) = if small {
+            (SM_CXSMICON, SM_CYSMICON)
+        } else {
+            (SM_CXICON, SM_CYICON)
+        };
+        Ok(HICON(
+            LoadImageW(
+                Some(instance),
+                PCWSTR(crate::config::APP_ICON_RESOURCE_ID as usize as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(x),
+                GetSystemMetrics(y),
+                LR_SHARED,
+            )?
+            .0,
+        ))
+    }
+}
 pub fn parse_hotkey(text: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
     let mut modifiers = MOD_NOREPEAT;
     let mut key = None;
@@ -47,7 +73,7 @@ pub fn replace_file(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 pub fn protect(paths: &crate::config::Paths, secret: &str) -> Result<()> {
-    seal(paths.secret(), secret, "LightCalendar DeepSeek")
+    seal(paths.secret(), secret, "Sifmo DeepSeek")
 }
 pub fn unprotect(paths: &crate::config::Paths) -> Result<String> {
     unseal(&paths.secret()).context("请先在设置中保存 DeepSeek API Key")
@@ -121,19 +147,31 @@ pub fn startup(enabled: bool) -> Result<()> {
             None,
         )
         .ok()?;
+        let name = wide(crate::config::APP_NAME);
         let result = if enabled {
             let exe = std::env::current_exe()?;
             let value = wide(&format!("\"{}\" --startup", exe.display()));
             let bytes = std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
-            RegSetValueExW(key, w!("LightCalendar"), Some(0), REG_SZ, Some(bytes)).ok()
+            RegSetValueExW(key, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes)).ok()
         } else {
-            let status = RegDeleteValueW(key, w!("LightCalendar"));
+            let status = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
             if status == ERROR_FILE_NOT_FOUND {
                 Ok(())
             } else {
                 status.ok()
             }
         };
+        // Remove the previous startup entry only after the new registration
+        // succeeds, so an upgrade cannot launch both names after login.
+        let result = result.and_then(|()| {
+            let legacy = wide(crate::config::LEGACY_APP_NAME);
+            let status = RegDeleteValueW(key, PCWSTR(legacy.as_ptr()));
+            if status == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                status.ok()
+            }
+        });
         let _ = RegCloseKey(key);
         result?;
     }
@@ -156,9 +194,9 @@ pub fn boot_identity() -> String {
 }
 pub fn log(paths: &crate::config::Paths, message: &str) {
     use std::io::Write;
-    let file = paths.root.join("logs").join("calendar.log");
+    let file = paths.root.join("logs").join("sifmo.log");
     if fs::metadata(&file).is_ok_and(|m| m.len() > 256 * 1024) {
-        let previous = paths.root.join("logs").join("calendar.previous.log");
+        let previous = paths.root.join("logs").join("sifmo.previous.log");
         let _ = fs::remove_file(&previous);
         let _ = fs::rename(&file, previous);
     }

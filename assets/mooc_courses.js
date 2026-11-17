@@ -1,9 +1,9 @@
 (() => {
   // Current cards have click handlers but no href. Read only enrolled-course
   // metadata from the personal centre; discovery never opens a course/assessment.
-  const state = window.__calendarCourses || (window.__calendarCourses = {rows: {}, done: false, started: false});
+  const state = window.__sifmoCourses || (window.__sifmoCourses = {rows: {}, done: false, started: false});
   const body = document.body?.innerText || '';
-  const csrf = window.__calendarCsrf || '';
+  const csrf = window.__sifmoCsrf || '';
   const login = !csrf && /登录后|请先登录|立即登录/.test(body);
   if (!state.started && csrf) {
     state.started = true;

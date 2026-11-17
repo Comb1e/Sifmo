@@ -192,7 +192,7 @@ pub(crate) fn timetable_from_saved_session(paths: &crate::config::Paths) -> Opti
     }
     if let Some(updated) = merge_set_cookies(&cookie, &lines) {
         if updated != cookie {
-            let _ = crate::platform::seal(&path, &updated, "LightCalendar Jwxt");
+            let _ = crate::platform::seal(&path, &updated, "Sifmo Jwxt");
         }
     }
     Some(value)

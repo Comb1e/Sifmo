@@ -63,12 +63,12 @@ unsafe fn store_saved_session(
         "syxt" => (
             crate::syxt::session_file(paths),
             crate::syxt::COOKIE_HOST,
-            "LightCalendar Syxt",
+            "Sifmo Syxt",
         ),
         "jwxt" => (
             crate::jwxt::session_file(paths),
             crate::jwxt::COOKIE_HOST,
-            "LightCalendar Jwxt",
+            "Sifmo Jwxt",
         ),
         _ => return,
     };
@@ -243,23 +243,27 @@ pub fn snapshot(
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-        let class = w!("LightCalendarWebSession");
-        let wc = WNDCLASSW {
+        let class_name = wide(crate::config::WEB_SESSION_CLASS);
+        let class = PCWSTR(class_name.as_ptr());
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(proc),
             hInstance: instance,
+            hIcon: crate::platform::app_icon(instance, false)?,
+            hIconSm: crate::platform::app_icon(instance, true)?,
             lpszClassName: class,
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
             if profile == "syxt" {
-                w!("日历 · 思源学堂")
+                w!("Sifmo · 思源学堂")
             } else if profile == "jwxt" {
-                w!("日历 · 本研课表")
+                w!("Sifmo · 本研课表")
             } else {
-                w!("日历 · 账户连接（完成登录后关闭窗口）")
+                w!("Sifmo · 账户连接（完成登录后关闭窗口）")
             },
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
@@ -351,7 +355,7 @@ pub fn snapshot(
                 let script = if profile == "mooc" && url.starts_with("https://www.icourse163.org/")
                 {
                     format!(
-                        "window.__calendarCsrf={};\n{}",
+                        "window.__sifmoCsrf={};\n{}",
                         serde_json::to_string(&mooc_csrf(&web).unwrap_or_default())?,
                         script
                     )

@@ -9,6 +9,47 @@ use serde_json::json;
 fn date(s: &str) -> NaiveDate {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
 }
+
+#[test]
+fn sifmo_reuses_saved_calendar_data_without_moving_profiles() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("sifmo-data-ci-{}", std::process::id()));
+    assert!(!root.exists());
+    std::fs::create_dir_all(&root).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        let current = root.join("Sifmo");
+        let legacy = root.join("LightCalendar");
+        assert_eq!(Paths::default_root(&root), current);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("events.sqlite"), b"fixture").unwrap();
+        assert_eq!(Paths::default_root(&root), legacy);
+        std::fs::create_dir_all(&current).unwrap();
+        // An empty new directory must not hide the user's existing data.
+        assert_eq!(Paths::default_root(&root), legacy);
+        std::fs::write(current.join("settings.toml"), b"fixture").unwrap();
+        assert_eq!(Paths::default_root(&root), current);
+        // Custom roots and data are never relocated by the path selector.
+        assert_eq!(
+            std::fs::read(legacy.join("events.sqlite")).unwrap(),
+            b"fixture"
+        );
+    });
+    std::fs::remove_dir_all(root).unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn embedded_sifmo_icon_loads_at_both_windows_icon_sizes() {
+    use windows::Win32::{Foundation::HINSTANCE, System::LibraryLoader::GetModuleHandleW};
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
+    for small in [false, true] {
+        let icon = crate::platform::app_icon(instance, small).unwrap();
+        assert!(!icon.0.is_null());
+    }
+}
 fn moment(s: &str) -> Option<Moment> {
     ui::input_moment(s).unwrap()
 }
@@ -1812,7 +1853,7 @@ fn chat_selection_requires_an_account_and_chooses_platform_defaults() {
         sha256: "previous".into(),
         attachment_roots: vec![],
     };
-    account.apply_defaults(&paths, std::path::Path::new("E:/fixture/Calendar.exe"));
+    account.apply_defaults(&paths, std::path::Path::new("E:/fixture/sifmo.exe"));
     assert_eq!(
         account.executable,
         std::path::Path::new("E:/fixture/connectors/qq.exe")

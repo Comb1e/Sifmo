@@ -119,7 +119,7 @@ pub fn attachment_text(
     if let Some(text) = db.attachment(&digest)? {
         return Ok(text);
     }
-    let boundary = format!("Calendar{}", &digest[..24]);
+    let boundary = format!("Sifmo{}", &digest[..24]);
     let name = attachment.name.replace(['\r', '\n', '"'], "_");
     let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\ntext_recognition\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
     body.extend(bytes);

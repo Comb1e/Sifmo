@@ -1,17 +1,17 @@
-# 轻日历 · Windows 11
+# Sifmo · Windows 11
 
-原生 Rust / Win32 悬浮日历，显示北京时间的明天起三天日程。月历可查看历史和未来日期。有开始和结束的事项只出现在这两天。点开日期后，右侧每条事件分别标为「开始」或「结束」；同一天则标为「开始-结束」。日期格子只显示事项数量。卡片上的时间只保留**截止时间**，写明了具体截止的用琥珀色标出。Codex 仅显示**每周**额度重置，月历里标为截止；会员续费、访问到期与 Grok 日期分别记录。界面采用宋体风格的 `Noto Serif SC` 衬线字体，文字统一加粗（700），涵盖悬浮窗、月历、按钮与设置。可在 `theme.font_family` / `theme.font_weight` 修改；建议安装该字体。
+使用 `assets/icon/Sifmo.png` 作为程序、窗口与托盘图标的原生 Rust / Win32 悬浮日历，显示北京时间的明天起三天日程。月历可查看历史和未来日期。有开始和结束的事项只出现在这两天。点开日期后，右侧每条事件分别标为「开始」或「结束」；同一天则标为「开始-结束」。日期格子只显示事项数量。卡片上的时间只保留**截止时间**，写明了具体截止的用琥珀色标出。Codex 仅显示**每周**额度重置，月历里标为截止；会员续费、访问到期与 Grok 日期分别记录。界面采用宋体风格的 `Noto Serif SC` 衬线字体，文字统一加粗（700），涵盖悬浮窗、月历、按钮与设置。可在 `theme.font_family` / `theme.font_weight` 修改；建议安装该字体。
 
 ## 环境要求
 
 - Windows 11 x64；Microsoft Edge WebView2 Runtime（MOOC、思源学堂、本研课表与网页账户连接时使用）。
 - DeepSeek API Key；默认 `deepseek-flash`，首次启动在本机填写。
 - 聊天采集需要本机 QQ / 微信。微信和 QQ 分开设置：添加账户后点一次「准备账户」，再打开「群聊」选择要监视的群。QQ 不必事先打开，准备账户会自己启动；打包版本附带固定版本 CLI。
-- 编译需要 Rust 1.88+ MSVC 工具链、Visual Studio C++ Build Tools、Git、Python 3。
+- 编译需要 Rust 1.88+ MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK（含 `rc.exe`）、Git、Python 3。
 
 ## 安装
 
-保留 `dist/Calendar.exe` 与同级 `connectors` 文件夹，复制到固定目录后启动。更新时只替换这两个程序文件。日程、完成状态、API Key、MOOC / Grok / 思源学堂登录和聊天账户配置都在 `%LOCALAPPDATA%\LightCalendar`，替换程序不会清空它们。已经验证过的附带 CLI，在固定版本核对通过后继续使用原来的账户目录，不需要重新登录。自行指定的 CLI 若文件被换掉，需要重新验证，原配置目录仍保留。
+保留 `dist/sifmo.exe` 与同级 `connectors` 文件夹，复制到固定目录后启动。更新时只替换这两个程序文件。新安装的数据目录为 `%LOCALAPPDATA%\Sifmo`；旧版 Calendar 已有数据时继续使用 `%LOCALAPPDATA%\LightCalendar`，保留日程、完成状态、API Key、登录、聊天账户与读取进度。替换程序不会清空它们。已经验证过的附带 CLI，在固定版本核对通过后继续使用原来的账户目录，不需要重新登录。自行指定的 CLI 若文件被换掉，需要重新验证，原配置目录仍保留。
 
 打开「设置与来源 → 常规与 API」保存 API 与快捷键，按需添加微信或 QQ 账户、MOOC 课程及教学学期，然后点「刷新」。默认快捷键为 `Ctrl+Alt+C`，冲突时可修改。
 
@@ -25,15 +25,15 @@
 
 MOOC 在「MOOC 课程」先连接账户并自行登录，完成后关闭连接窗口，再打开「选择提醒课程 → 读取我的课程列表」。读取包括 MOOC 和 SPOC 的已选课程与教学学期，支持没有学习页链接的新版课程卡片及分页。只勾选需要提醒的课程并保存；新发现课程默认静音。也可粘贴包含 `tid` 的学习页链接。未选课程不会采集，已有事件会隐藏；采集不进入测验作答。测验或作业已有一次作答即标为已完成。作业互评不显示在月历和悬浮窗上。
 
-思源学堂 2.0 在「思源学堂」点「连接思源学堂」。在 WebVPN 页面登录并进入学堂后，窗口会自动关闭并读入待办。这次登录写在 `%LOCALAPPDATA%\LightCalendar`，重启或只替换程序文件后都会直接读取，不经过模型。待办按返回的截止时间出现在悬浮窗和月历；没有截止时间的仍保留，并出现在月历的待确认里。待办从学堂列表消失后记为已完成。停用后已保存的待办不再显示。会话失效时会再打开登录窗口。
+思源学堂 2.0 在「思源学堂」点「连接思源学堂」。在 WebVPN 页面登录并进入学堂后，窗口会自动关闭并读入待办。这次登录写在本机数据目录，重启或只替换程序文件后都会直接读取，不经过模型。待办按返回的截止时间出现在悬浮窗和月历；没有截止时间的仍保留，并出现在月历的待确认里。待办从学堂列表消失后记为已完成。停用后已保存的待办不再显示。会话失效时会再打开登录窗口。
 
-本研课表在「设置 → 本研课表」点「读取本学期课表」。第一次登录综合教学服务平台，登录成功后窗口会自己关闭。这次登录写在 `%LOCALAPPDATA%\LightCalendar`，之后再读取、重启或只替换程序都直接用这次登录。程序按教务处当年校历把本学期每一节课写到对应日期；每个学期按一次，再按会更新这一学期。改过的课保留。课表不经过模型。登录失效时会再打开登录窗口。
+本研课表在「设置 → 本研课表」点「读取本学期课表」。第一次登录综合教学服务平台，登录成功后窗口会自己关闭。这次登录写在本机数据目录，之后再读取、重启或只替换程序都直接用这次登录。程序按教务处当年校历把本学期每一节课写到对应日期；每个学期按一次，再按会更新这一学期。改过的课保留。课表不经过模型。登录失效时会再打开登录窗口。
 
 Grok 优先使用已登录的 Grok CLI：在 Grok CLI 完成 `grok login` 后，点「账户日期 → 读取 Grok 重置时间」。程序只读当前用户 `.grok/auth.json`，通过原生 WinHTTP 查询与 CC Switch 相同的账单接口；不启动 CLI / 浏览器、不修改或复制凭据、不经过模型。其他登录文件可在「Grok CLI 登录文件」指定。令牌失效时由 Grok CLI 更新登录，日历保留上次日期；不会推算后续重置。账单周期结束不会当作会员到期，会员日期可单独手动填写。
 
 未配置 CLI 登录时，保留「浏览器登录 Grok」的独立 Edge / Chrome 页面读取方式作为回退；完成登录需先关闭连接窗口，日期是否可读取取决于账户页面是否明确提供时间。不会读取个人浏览器资料。Codex 使用已登录的 Codex CLI，仅读取返回的每周窗口。
 
-开启「随 Windows 登录启动」后，每次开机首次登录自动刷新一次；重开应用、重复登录和睡眠唤醒不会再次自动刷新。API Key 由 Windows DPAPI 保护。数据统一位于 `%LOCALAPPDATA%\LightCalendar`，可用 `CALENDAR_DATA_DIR` 指定独立目录。
+开启「随 Windows 登录启动」后，每次开机首次登录自动刷新一次；重开应用、重复登录和睡眠唤醒不会再次自动刷新。API Key 由 Windows DPAPI 保护。数据统一位于上述本机数据目录，可用 `SIFMO_DATA_DIR` 指定独立目录（兼容旧的 `CALENDAR_DATA_DIR`，两者同时设置时优先用新的变量）。启动时将旧版的开机启动项更新为 Sifmo，避免重复运行。
 
 从源码打包：
 
@@ -44,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ## 第一个命令
 
 ```powershell
-.\dist\Calendar.exe
+.\dist\sifmo.exe
 ```
 
 点击「月历」选择日期；点击事件卡片可编辑。悬浮窗左上角是北京时间，精确到秒。悬浮窗和月历各有「未完成」「日程」「已完成」「热点信息」四列，点按切换。有截止时间且未完成的在「未完成」，按截止时间从早到晚排列。没有截止时间且未完成的在「日程」，按开始时间、再按结束时间排列，仍然没有的排在最后，卡片写开始或结束。模型发布在「热点信息」，按时间从新到旧排列，没有时间的排在最后；完成状态不改变这一列，卡片上也没有完成按钮。点击带有来源网址的热点卡片，会用本机 Chrome 打开该网页。「已完成」按截止时间从早到晚排列，没有截止时间的排在最后。作业互评不出现在这些列，也不占月历上的日期。卡片上的「已完成」和「恢复」把该项移到另一完成列。悬浮窗只显示明天起三天里开始、结束或截止落在这三天的事件，跨天事项不会占满中间每一天。只有日期、没有钟点时显示「时间未注明」，不会补造午夜时间。日程里没有开始和结束时也显示「时间未注明」。
@@ -54,13 +54,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ## 常用检查
 
 ```powershell
-.\dist\Calendar.exe --check
-.\dist\Calendar.exe --refresh-codex
-.\dist\Calendar.exe --refresh-grok
-.\dist\Calendar.exe --refresh-syxt
-.\dist\Calendar.exe --discover-courses
-.\dist\Calendar.exe --verify-api
-.\dist\Calendar.exe --refresh
+.\dist\sifmo.exe --check
+.\dist\sifmo.exe --refresh-codex
+.\dist\sifmo.exe --refresh-grok
+.\dist\sifmo.exe --refresh-syxt
+.\dist\sifmo.exe --discover-courses
+.\dist\sifmo.exe --verify-api
+.\dist\sifmo.exe --refresh
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked

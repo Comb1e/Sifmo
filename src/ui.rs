@@ -632,7 +632,7 @@ unsafe fn notify(hwnd: HWND, msg: &str) {
     let _ = MessageBoxW(
         Some(hwnd),
         PCWSTR(wide(msg).as_ptr()),
-        w!("日历"),
+        w!("Sifmo"),
         MB_OK | MB_ICONINFORMATION,
     );
 }
@@ -640,19 +640,27 @@ unsafe fn notify(hwnd: HWND, msg: &str) {
 pub fn run(paths: Paths, settings: Settings) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Keep the old lock namespace to prevent an older Calendar executable
+        // from running against the same database during the rename.
         let mutex_name = wide(&format!(
             "Local\\LightCalendar-{}",
             &hash(paths.root.to_string_lossy().as_bytes())[..16]
         ));
         let mutex = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(hwnd) = FindWindowW(w!("LightCalendarWidget"), None) {
+            let widget_class = wide(WIDGET_CLASS);
+            if let Ok(hwnd) = FindWindowW(PCWSTR(widget_class.as_ptr()), None)
+                .or_else(|_| FindWindowW(w!("LightCalendarWidget"), None))
+            {
                 let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(SHOW as usize), LPARAM(0));
             }
             let _ = CloseHandle(mutex);
             return Ok(());
         }
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        SetCurrentProcessExplicitAppUserModelID(w!("Sifmo.Desktop"))?;
+        let large_icon = platform::app_icon(instance, false)?;
+        let small_icon = platform::app_icon(instance, true)?;
         let db = Store::open(&paths.db())?;
         let events = db.events()?;
         let accounts = db.accounts()?;
@@ -698,22 +706,25 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
         });
         APP = Box::into_raw(state);
         for class in [
-            "LightCalendarWidget",
-            "LightCalendarMonth",
-            "LightCalendarSettings",
-            "LightCalendarForm",
-            "LightCalendarCourses",
-            "LightCalendarGroups",
+            WIDGET_CLASS,
+            MONTH_CLASS,
+            SETTINGS_CLASS,
+            FORM_CLASS,
+            COURSES_CLASS,
+            GROUPS_CLASS,
         ] {
             let class_name = wide(class);
-            let wc = WNDCLASSW {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
+                hIcon: large_icon,
+                hIconSm: small_icon,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 lpszClassName: PCWSTR(class_name.as_ptr()),
                 ..Default::default()
             };
-            if RegisterClassW(&wc) == 0 {
+            if RegisterClassExW(&wc) == 0 {
                 return Err(windows::core::Error::from_thread().into());
             }
         }
@@ -728,8 +739,8 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
         let scale = GetDpiForSystem() as f32 / 96.0;
         let demo = std::env::args().any(|a| a == "--demo");
         a.widget = create_window(
-            "LightCalendarWidget",
-            "日历",
+            WIDGET_CLASS,
+            APP_NAME,
             WS_POPUP | WS_BORDER,
             WINDOW_EX_STYLE(
                 (if demo {
@@ -762,10 +773,10 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            hIcon: small_icon,
             ..Default::default()
         };
-        let tip = wide("日历 · 双击打开月历");
+        let tip = wide("Sifmo · 双击打开月历");
         icon.szTip[..tip.len()].copy_from_slice(&tip);
         let _ = Shell_NotifyIconW(NIM_ADD, &icon);
         let _ = ShowWindow(a.widget, SW_SHOWNOACTIVATE);
@@ -2035,8 +2046,8 @@ unsafe fn show_calendar() -> Result<()> {
     let a = app();
     if a.calendar.0.is_null() {
         a.calendar = create_window(
-            "LightCalendarMonth",
-            "日历 · 月历与事件",
+            MONTH_CLASS,
+            "Sifmo · 月历与事件",
             WS_OVERLAPPEDWINDOW,
             WINDOW_EX_STYLE::default(),
             CW_USEDEFAULT,
@@ -2454,8 +2465,8 @@ unsafe fn heal_codex_executable() {
 unsafe fn show_settings() -> Result<()> {
     if app().settings_window.0.is_null() {
         let h = create_window(
-            "LightCalendarSettings",
-            "日历 · 设置与来源",
+            SETTINGS_CLASS,
+            "Sifmo · 设置与来源",
             WS_OVERLAPPEDWINDOW,
             WINDOW_EX_STYLE::default(),
             CW_USEDEFAULT,
@@ -2535,8 +2546,8 @@ unsafe fn show_course_picker() -> Result<()> {
         })
         .ok()?;
         let h = create_window(
-            "LightCalendarCourses",
-            "日历 · 选择 MOOC 提醒课程",
+            COURSES_CLASS,
+            "Sifmo · 选择 MOOC 提醒课程",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             WS_EX_DLGMODALFRAME,
             CW_USEDEFAULT,
@@ -3077,7 +3088,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
             if !summary.is_empty() {
                 notify(hwnd, &summary);
             }
-            show_form("日历 · 连接器配置", FormAction::ChatSetup(index), fields)?;
+            show_form("Sifmo · 连接器配置", FormAction::ChatSetup(index), fields)?;
         }
         PREPARE_ACCOUNT => prepare_selected()?,
         DATA_DIR => {
@@ -3318,7 +3329,7 @@ unsafe fn show_form(title: &str, action: FormAction, fields: Vec<Field>) -> Resu
         .map(|f| if f.multi { 94 } else { 62 })
         .sum::<i32>();
     let h = create_window(
-        "LightCalendarForm",
+        FORM_CLASS,
         title,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         WS_EX_DLGMODALFRAME,
@@ -3432,7 +3443,7 @@ unsafe fn show_general() -> Result<()> {
     let mut key = Field::new("DeepSeek API Key（留空保留已保存的 Key）", "");
     key.secret = true;
     show_form(
-        "日历 · 常规设置",
+        "Sifmo · 常规设置",
         FormAction::General,
         vec![
             key,
@@ -3469,9 +3480,9 @@ unsafe fn show_chat_account(index: Option<usize>) -> Result<()> {
     let account = index.map(|i| a.settings.chat_accounts[i].clone());
     show_form(
         if provider == "qq" {
-            "日历 · QQ 账户"
+            "Sifmo · QQ 账户"
         } else {
-            "日历 · 微信账户"
+            "Sifmo · 微信账户"
         },
         FormAction::ChatAccount(index, provider.clone()),
         vec![
@@ -3520,7 +3531,7 @@ unsafe fn show_chat_account(index: Option<usize>) -> Result<()> {
 unsafe fn show_course(index: Option<usize>) -> Result<()> {
     let course = index.map(|i| app().settings.courses[i].clone());
     show_form(
-        "日历 · 课程提醒",
+        "Sifmo · 课程提醒",
         FormAction::Course(index),
         vec![
             Field::new(
@@ -3559,7 +3570,7 @@ unsafe fn show_account(provider: &str) -> Result<()> {
             ..Default::default()
         });
     show_form(
-        &format!("日历 · {provider} 日期"),
+        &format!("Sifmo · {provider} 日期"),
         FormAction::Account(provider.into()),
         vec![
             Field::new("账户备注", &account.account),
@@ -3672,7 +3683,7 @@ unsafe fn show_event(id: Option<String>) -> Result<()> {
             .into()
     });
     show_form(
-        "日历 · 事件详情 / 编辑",
+        "Sifmo · 事件详情 / 编辑",
         FormAction::Event(id),
         vec![
             Field::new("标题", get(|e| e.title.clone())),
@@ -4228,8 +4239,8 @@ unsafe fn show_group_window() -> Result<()> {
         })
         .ok()?;
         let h = create_window(
-            "LightCalendarGroups",
-            "日历 · 群聊",
+            GROUPS_CLASS,
+            "Sifmo · 群聊",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             WS_EX_DLGMODALFRAME,
             CW_USEDEFAULT,
@@ -4319,9 +4330,9 @@ unsafe fn show_group_window() -> Result<()> {
         }
     }
     let title = if account.provider == "qq" {
-        "日历 · QQ 群聊"
+        "Sifmo · QQ 群聊"
     } else {
-        "日历 · 微信群聊"
+        "Sifmo · 微信群聊"
     };
     let switched =
         app().group_account.as_ref() != Some(&(account.provider.clone(), account.account.clone()));

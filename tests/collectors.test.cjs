@@ -7,7 +7,7 @@ const script = fs.readFileSync('assets/mooc_courses.js', 'utf8');
 const row = (id, term) => ({id, name: '测试课程', schoolPanel: {shortName: 'TEST'}, termPanel: {id: term}});
 async function collect(reply, csrf = 'fixture') {
   const calls = [];
-  const context = vm.createContext({window: {__calendarCsrf: csrf}, document: {body: {innerText: csrf ? '个人中心 我的课程' : '请先登录'}},
+  const context = vm.createContext({window: {__sifmoCsrf: csrf}, document: {body: {innerText: csrf ? '个人中心 我的课程' : '请先登录'}},
     URLSearchParams, AbortController, setTimeout, clearTimeout,
     fetch: async (url, options) => {
       assert.ok(url.startsWith('/web/j/learnerCourseRpcBean.getMyLearnedCoursePanelList.rpc?'));
@@ -58,7 +58,7 @@ test('malformed response never returns a partial catalogue', async () => {
 test('course outline records a used attempt and chapter path without opening the quiz', async () => {
   const outline = fs.readFileSync('assets/mooc.js', 'utf8');
   const context = vm.createContext({
-    window: {__calendarCsrf: 'fixture'},
+    window: {__sifmoCsrf: 'fixture'},
     document: {
       title: '课程',
       body: {innerText: '个人中心 我的课程 章节目录'},
@@ -95,7 +95,7 @@ test('a stalled outline falls back to the assessment text already on the page', 
   const outline = fs.readFileSync('assets/mooc.js', 'utf8');
   let now = 1_000;
   const context = vm.createContext({
-    window: {__calendarCsrf: 'fixture'},
+    window: {__sifmoCsrf: 'fixture'},
     document: {
       title: '课程',
       body: {innerText: '个人中心 我的课程 测验 作业 截止'},
@@ -111,7 +111,7 @@ test('a stalled outline falls back to the assessment text already on the page', 
   assert.equal(result.login, false);
   assert.equal(result.text.includes('测验 作业 截止'), true);
   const hidden = vm.createContext({
-    window: {__calendarCsrf: 'fixture'},
+    window: {__sifmoCsrf: 'fixture'},
     document: {
       title: '课程',
       body: {innerText: '个人中心 我的课程 章节目录'},

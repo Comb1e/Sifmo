@@ -47,6 +47,8 @@ pub struct UpdateLock(HANDLE);
 impl UpdateLock {
     pub fn acquire(root: &Path) -> Result<Self> {
         unsafe {
+            // Stable across the Calendar -> Sifmo rename: an old helper must
+            // still be excluded from a simultaneous write to this data root.
             let name = crate::platform::wide(&format!(
                 "Local\\LightCalendarRefresh-{}",
                 crate::model::hash(root.to_string_lossy().to_lowercase())

@@ -29,7 +29,7 @@ fn main() {
                 let _ = MessageBoxW(
                     None,
                     PCWSTR(platform::wide(&error.to_string()).as_ptr()),
-                    windows::core::w!("日历启动失败"),
+                    windows::core::w!("Sifmo 启动失败"),
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -197,8 +197,8 @@ fn preserve_account_logins(
 
 fn demo(paths: &config::Paths) -> anyhow::Result<()> {
     use model::*;
-    if std::env::var_os("CALENDAR_DATA_DIR").is_none() {
-        anyhow::bail!("演示模式需要独立 CALENDAR_DATA_DIR，避免混入真实日程");
+    if config::Paths::data_dir_override().is_none() {
+        anyhow::bail!("演示模式需要独立 SIFMO_DATA_DIR，避免混入真实日程");
     }
     let db = store::Store::open(&paths.db())?;
     let tomorrow = today() + chrono::Duration::days(1);

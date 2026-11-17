@@ -1,7 +1,7 @@
 (() => {
   const empty = {ready: false, login: false, term: "", termStart: "", rows: []};
   const ask = {ready: false, login: true, term: "", termStart: "", rows: []};
-  const job = window.__calendarJwxt || (window.__calendarJwxt = {started: false, done: false, login: false, value: null});
+  const job = window.__sifmoJwxt || (window.__sifmoJwxt = {started: false, done: false, login: false, value: null});
   if (location.hostname !== "jwxt.xjtu.edu.cn") return ask;
   if (job.value) return job.value;
   // A login page or a request that raced the redirect must be tried again.

@@ -3,11 +3,11 @@
   const term = new URL(location.href).searchParams.get('tid');
   const login = /登录后|请先登录|立即登录/.test(text) && !/退出登录|个人中心|我的课程/.test(text);
   // Outline calls read metadata and used-attempt counts only. Never open a quiz or copy questions.
-  const api = window.__calendarOutline || (window.__calendarOutline = {started:false,done:false,rows:[],startedAt:0});
-  if (!api.started && /^\d+$/.test(term || '') && window.__calendarCsrf) {
+  const api = window.__sifmoOutline || (window.__sifmoOutline = {started:false,done:false,rows:[],startedAt:0});
+  if (!api.started && /^\d+$/.test(term || '') && window.__sifmoCsrf) {
     api.started = true;
     api.startedAt = Date.now();
-    const token = encodeURIComponent(window.__calendarCsrf);
+    const token = encodeURIComponent(window.__sifmoCsrf);
     const init = {method:'POST',credentials:'include',headers:{'Content-Type':'application/json;charset=UTF-8'},body:JSON.stringify({termId:Number(term)})};
     // A hung outline call must not block the assessment text already on the page.
     if (typeof AbortController === 'function' && typeof setTimeout === 'function') {
@@ -59,7 +59,7 @@
   const metadata = api.valid ? JSON.stringify(api.rows) : '';
   const links = [...document.querySelectorAll('a')].filter(a => /^(测验与作业|考试)$/.test(a.textContent.trim()));
   // Only navigate course metadata tabs. Never click an assessment's start/attempt button.
-  const state = window.__calendarReadState || (window.__calendarReadState = {pages: [], index: 0});
+  const state = window.__sifmoReadState || (window.__sifmoReadState = {pages: [], index: 0});
   const current = text.slice(0, 160000);
   if (/测验|作业|考试|互评/.test(current) && !state.pages.includes(current)) state.pages.push(current);
   if (!state.pages.length && links.length && state.index < links.length) {

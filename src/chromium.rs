@@ -32,7 +32,7 @@ impl Cdp {
     fn connect(port: u16, path: &str) -> Result<Self> {
         unsafe {
             let session = Internet(WinHttpOpen(
-                w!("LightCalendar/0.1"),
+                PCWSTR(wide(crate::config::USER_AGENT).as_ptr()),
                 WINHTTP_ACCESS_TYPE_NO_PROXY,
                 None,
                 None,

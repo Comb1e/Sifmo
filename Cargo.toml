@@ -1,10 +1,20 @@
 [package]
-name = "calendar"
+name = "sifmo"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "A small native Windows calendar with scoped, incremental source updates"
+description = "Sifmo: a lightweight native Windows calendar with scoped, incremental source updates"
 license = "MIT"
+
+[build-dependencies]
+winresource = "=0.1.34"
+
+[package.metadata.winresource]
+ProductName = "Sifmo"
+FileDescription = "Sifmo"
+InternalName = "sifmo"
+OriginalFilename = "sifmo.exe"
+LegalCopyright = "Copyright (c) 2026 Sifmo contributors"
 
 [dependencies]
 anyhow = "1"

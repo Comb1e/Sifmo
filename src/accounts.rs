@@ -175,7 +175,7 @@ pub fn codex(settings: &Settings, paths: &Paths) -> Result<AccountSnapshot> {
         request(
             1,
             "initialize",
-            json!({"clientInfo":{"name":"light_calendar","title":"Light Calendar","version":"0.1.0"},"capabilities":{"experimentalApi":false}}),
+            json!({"clientInfo":{"name":crate::config::APP_ID,"title":crate::config::APP_NAME,"version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":false}}),
         )?;
         let account = request(2, "account/read", json!({"refreshToken":false}))?;
         if account["account"].is_null() || account["account"]["type"] == "apiKey" {

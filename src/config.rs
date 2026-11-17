@@ -2,6 +2,21 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
+pub const APP_NAME: &str = "Sifmo";
+pub const APP_ID: &str = "sifmo";
+pub const APP_ICON_RESOURCE_ID: u16 = 1;
+pub const USER_AGENT: &str = concat!("Sifmo/", env!("CARGO_PKG_VERSION"));
+pub const DATA_DIR_ENV: &str = "SIFMO_DATA_DIR";
+pub const LEGACY_DATA_DIR_ENV: &str = "CALENDAR_DATA_DIR";
+pub const LEGACY_APP_NAME: &str = "LightCalendar";
+pub const WIDGET_CLASS: &str = "SifmoWidget";
+pub const MONTH_CLASS: &str = "SifmoMonth";
+pub const SETTINGS_CLASS: &str = "SifmoSettings";
+pub const FORM_CLASS: &str = "SifmoForm";
+pub const COURSES_CLASS: &str = "SifmoCourses";
+pub const GROUPS_CLASS: &str = "SifmoGroups";
+pub const WEB_SESSION_CLASS: &str = "SifmoWebSession";
+
 pub const CODEX_WEEKLY_WINDOW_MINUTES: i64 = 7 * 24 * 60;
 pub const GROK_BILLING_URL: &str =
     "https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig";
@@ -235,12 +250,30 @@ pub struct Paths {
     pub root: PathBuf,
 }
 impl Paths {
+    pub fn data_dir_override() -> Option<std::ffi::OsString> {
+        std::env::var_os(DATA_DIR_ENV).or_else(|| std::env::var_os(LEGACY_DATA_DIR_ENV))
+    }
+    /// Reuse an existing Calendar installation in place: absolute connector paths,
+    /// browser profiles, protected credentials and checkpoints stay valid.
+    pub fn default_root(local_data: &std::path::Path) -> PathBuf {
+        let preferred = local_data.join(APP_NAME);
+        let legacy = local_data.join(LEGACY_APP_NAME);
+        let has_data = |root: &std::path::Path| {
+            root.join("settings.toml").is_file() || root.join("events.sqlite").is_file()
+        };
+        if !has_data(&preferred) && has_data(&legacy) {
+            legacy
+        } else {
+            preferred
+        }
+    }
     pub fn discover() -> Result<Self> {
-        let root = if let Some(p) = std::env::var_os("CALENDAR_DATA_DIR") {
+        let root = if let Some(p) = Self::data_dir_override() {
             PathBuf::from(p)
         } else {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA 不可用")?)
-                .join("LightCalendar")
+            Self::default_root(&PathBuf::from(
+                std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA 不可用")?,
+            ))
         };
         fs::create_dir_all(&root)?;
         for sub in ["profiles", "tmp", "logs"] {
