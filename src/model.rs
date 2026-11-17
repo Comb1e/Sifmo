@@ -282,6 +282,19 @@ impl Event {
             })
             .unwrap_or_else(|| "未注明".into())
     }
+    /// A stored cutoff. Quota resets count when the reset instant is stored as a span.
+    pub fn has_deadline(&self) -> bool {
+        self.shown_deadline().is_some()
+    }
+    /// The card's time line. A deadline reads 截止. Otherwise the start and end.
+    pub fn time_bar_label(&self, role: Option<&str>, zone: Tz) -> String {
+        if self.has_deadline() {
+            format!("截止  {}", self.deadline_label(zone))
+        } else {
+            self.placement_note(role, zone)
+                .unwrap_or_else(|| "时间未注明".into())
+        }
+    }
     /// Deadline drawn on the card. Quota resets keep the cutoff even when an older
     /// snapshot stored that instant as both the start and the end.
     fn shown_deadline(&self) -> Option<&Moment> {
@@ -328,6 +341,7 @@ impl CalendarMark {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleColumn {
     Open,
+    Agenda,
     Done,
     Hot,
 }
@@ -350,8 +364,9 @@ fn open_sort_key(event: &Event) -> (u8, i64, String) {
 
 /// One schedule column. Model releases always use [`ScheduleColumn::Hot`].
 /// MOOC peer review is omitted from every column.
-/// Open orders by deadline, then start, then end, earliest first.
-/// Done orders by deadline only. A missing time stays last in either column.
+/// Open is unfinished items that have a deadline, earliest deadline first.
+/// Agenda is unfinished items without a deadline, by start, then end.
+/// Done orders by deadline only. A missing time stays last.
 /// Hotspot rows order by time, newest first, and leave a missing time last.
 pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
     let mut rows: Vec<Event> = events
@@ -359,7 +374,12 @@ pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
         .filter(|event| match column {
             ScheduleColumn::Hot => event.is_hotspot(),
             ScheduleColumn::Done => event.tracks_completion() && event.status == "completed",
-            ScheduleColumn::Open => event.tracks_completion() && event.status != "completed",
+            ScheduleColumn::Open => {
+                event.tracks_completion() && event.status != "completed" && event.has_deadline()
+            }
+            ScheduleColumn::Agenda => {
+                event.tracks_completion() && event.status != "completed" && !event.has_deadline()
+            }
         })
         .cloned()
         .collect();
@@ -372,8 +392,8 @@ pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
                 event.title.clone(),
             )
         }),
-        ScheduleColumn::Open => rows.sort_by_key(open_sort_key),
-        ScheduleColumn::Done => rows.sort_by_key(Event::completion_rank),
+        ScheduleColumn::Open | ScheduleColumn::Done => rows.sort_by_key(Event::completion_rank),
+        ScheduleColumn::Agenda => rows.sort_by_key(open_sort_key),
     }
     rows
 }
@@ -524,6 +544,13 @@ pub fn today() -> NaiveDate {
     Utc::now()
         .with_timezone(&chrono_tz::Asia::Shanghai)
         .date_naive()
+}
+/// Beijing clock. Seconds stay visible on an exact minute.
+pub fn beijing_clock(now: DateTime<Tz>) -> String {
+    now.format("%H:%M:%S").to_string()
+}
+pub fn beijing_date_label(now: DateTime<Tz>) -> String {
+    format!("北京时间  ·  {}", now.format("%m月%d日"))
 }
 pub fn widget_dates() -> (NaiveDate, NaiveDate) {
     (today() + Duration::days(1), today() + Duration::days(4))

@@ -65,6 +65,7 @@ const TODAY: u32 = 503;
 const SHOW_OPEN: u32 = 504;
 const SHOW_DONE: u32 = 505;
 const SHOW_HOT: u32 = 506;
+const SHOW_AGENDA: u32 = 507;
 const SHOW_STATUS: u32 = 107;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +261,7 @@ struct App {
     agenda_scroll: i32,
     widget_column: ScheduleColumn,
     calendar_column: ScheduleColumn,
+    clock_minute: i64,
     review: bool,
     busy: bool,
     refresh_pending: bool,
@@ -430,7 +432,7 @@ unsafe fn switch_button(
         dc,
         label,
         RECT {
-            left: r.left + (12.0 * s) as i32,
+            left: r.left + (6.0 * s) as i32,
             top: r.top + (7.0 * s) as i32,
             ..r
         },
@@ -447,25 +449,29 @@ unsafe fn schedule_switches(
     y: i32,
     width: i32,
     column: ScheduleColumn,
-    counts: (usize, usize, usize),
+    counts: ScheduleCounts,
     hits: &mut Vec<Hit>,
     s: f32,
     theme: &Theme,
 ) {
-    let (open, done, hot) = counts;
     let specs = [
         (
-            format!("未完成 {open}"),
+            format!("未完成 {}", counts.open),
             SHOW_OPEN,
             column == ScheduleColumn::Open,
         ),
         (
-            format!("已完成 {done}"),
+            format!("日程 {}", counts.agenda),
+            SHOW_AGENDA,
+            column == ScheduleColumn::Agenda,
+        ),
+        (
+            format!("已完成 {}", counts.done),
             SHOW_DONE,
             column == ScheduleColumn::Done,
         ),
         (
-            format!("热点信息 {hot}"),
+            format!("热点信息 {}", counts.hot),
             SHOW_HOT,
             column == ScheduleColumn::Hot,
         ),
@@ -516,25 +522,38 @@ fn column_empty(column: ScheduleColumn, widget: bool) -> &'static str {
         (true, ScheduleColumn::Done) => "这三天暂无已完成",
         (true, ScheduleColumn::Hot) => "这三天暂无热点信息",
         (true, ScheduleColumn::Open) => "这三天暂无未完成",
+        (true, ScheduleColumn::Agenda) => "这三天暂无日程",
         (false, ScheduleColumn::Done) => "暂无已完成",
         (false, ScheduleColumn::Hot) => "暂无热点信息",
         (false, ScheduleColumn::Open) => "暂无未完成",
+        (false, ScheduleColumn::Agenda) => "暂无日程",
     }
 }
-fn schedule_counts(events: &[Event]) -> (usize, usize, usize) {
-    let mut open = 0;
-    let mut done = 0;
-    let mut hot = 0;
+struct ScheduleCounts {
+    open: usize,
+    agenda: usize,
+    done: usize,
+    hot: usize,
+}
+fn schedule_counts(events: &[Event]) -> ScheduleCounts {
+    let mut counts = ScheduleCounts {
+        open: 0,
+        agenda: 0,
+        done: 0,
+        hot: 0,
+    };
     for event in events {
         if event.is_hotspot() {
-            hot += 1;
+            counts.hot += 1;
         } else if event.tracks_completion() && event.status == "completed" {
-            done += 1;
+            counts.done += 1;
+        } else if event.tracks_completion() && event.has_deadline() {
+            counts.open += 1;
         } else if event.tracks_completion() {
-            open += 1;
+            counts.agenda += 1;
         }
     }
-    (open, done, hot)
+    counts
 }
 unsafe fn chip(dc: HDC, label: &str, r: RECT, s: f32, theme: &Theme) {
     let brush = CreateSolidBrush(color("#EEF3FE"));
@@ -568,12 +587,12 @@ unsafe fn chip(dc: HDC, label: &str, r: RECT, s: f32, theme: &Theme) {
         s,
     );
 }
-unsafe fn deadline_bar(dc: HDC, event: &Event, r: RECT, s: f32, theme: &Theme) {
-    let known = event.deadline.is_some();
+unsafe fn deadline_bar(dc: HDC, event: &Event, role: Option<&str>, r: RECT, s: f32, theme: &Theme) {
+    let known = event.has_deadline();
     rounded(dc, r, color(if known { "#FBF4EA" } else { "#F3F5F8" }), s);
     text(
         dc,
-        &format!("截止  {}", event.deadline_label(chrono_tz::Asia::Shanghai)),
+        &event.time_bar_label(role, chrono_tz::Asia::Shanghai),
         RECT {
             left: r.left + (14.0 * s) as i32,
             top: r.top + (8.0 * s) as i32,
@@ -655,6 +674,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             agenda_scroll: 0,
             widget_column: ScheduleColumn::Open,
             calendar_column: ScheduleColumn::Open,
+            clock_minute: 0,
             review: false,
             busy: false,
             refresh_pending: false,
@@ -794,9 +814,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
     }
 }
 unsafe fn schedule_timer(hwnd: HWND) {
-    let now = Utc::now().timestamp_millis();
-    let millis = (60000 - now.rem_euclid(60000)) as u32;
-    SetTimer(Some(hwnd), 1, millis, None);
+    SetTimer(Some(hwnd), 1, 1000, None);
 }
 unsafe fn create_window(
     class: &str,
@@ -940,12 +958,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_TIMER => {
             if hwnd == app().widget {
-                schedule_timer(hwnd);
                 if IsWindowVisible(hwnd).as_bool() {
                     invalidate(hwnd);
                 }
-                if IsWindowVisible(app().calendar).as_bool() {
-                    invalidate(app().calendar);
+                let minute = Utc::now().timestamp().div_euclid(60);
+                if minute != app().clock_minute {
+                    app().clock_minute = minute;
+                    if IsWindowVisible(app().calendar).as_bool() {
+                        invalidate(app().calendar);
+                    }
                 }
             }
             LRESULT(0)
@@ -1197,11 +1218,12 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let a = app();
     let t = a.settings.theme.clone();
     let width = (client.right as f32 / s) as i32;
+    let now = Utc::now().with_timezone(&chrono_tz::Asia::Shanghai);
     text(
         dc,
-        "日程",
-        rect(22, 18, 100, 40, s),
-        27,
+        &beijing_clock(now),
+        rect(22, 14, width - 214, 34, s),
+        22,
         color(&t.text),
         true,
         s,
@@ -1235,14 +1257,14 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     );
     text(
         dc,
-        &format!("北京时间  ·  {}", today().format("%m月%d日")),
-        rect(23, 62, width - 44, 23, s),
+        &beijing_date_label(now),
+        rect(23, 48, width - 44, 22, s),
         11,
         color(&t.muted),
         false,
         s,
     );
-    let mut y = 96;
+    let mut y = 78;
     rounded(
         dc,
         rect(
@@ -1471,17 +1493,19 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             true,
             s,
         );
-        deadline_bar(dc, event, rect(28, y + 52, width - 56, 36, s), s, &t);
-        if let Some(note) = event.placement_note(None, chrono_tz::Asia::Shanghai) {
-            text(
-                dc,
-                &note,
-                rect(29, y + 94, width - 58, 34, s),
-                11,
-                color(&t.muted),
-                false,
-                s,
-            );
+        deadline_bar(dc, event, None, rect(28, y + 52, width - 56, 36, s), s, &t);
+        if event.has_deadline() {
+            if let Some(note) = event.placement_note(None, chrono_tz::Asia::Shanghai) {
+                text(
+                    dc,
+                    &note,
+                    rect(29, y + 94, width - 58, 34, s),
+                    11,
+                    color(&t.muted),
+                    false,
+                    s,
+                );
+            }
         }
         let r = rect(16, y, width - 32, 140, s);
         if let Some(hit) = visible_hit(r, view_top, view_bottom) {
@@ -1778,12 +1802,12 @@ unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             true,
             s,
         );
-        deadline_bar(dc, &event, rect(x + 12, y + 78, w - 24, 40, s), s, &t);
-        let note = if a.review {
-            event.placement_note(None, chrono_tz::Asia::Shanghai)
+        let role = if a.review { None } else { mark.span_label() };
+        deadline_bar(dc, &event, role, rect(x + 12, y + 78, w - 24, 40, s), s, &t);
+        let note = if event.has_deadline() {
+            event.placement_note(role, chrono_tz::Asia::Shanghai)
         } else {
-            mark.span_label()
-                .and_then(|role| event.placement_note(Some(role), chrono_tz::Asia::Shanghai))
+            None
         };
         if let Some(note) = note {
             let marked = !a.review && mark.span_label().is_some();
@@ -3074,8 +3098,9 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
             app().agenda_scroll = 0;
             invalidate(app().calendar);
         }
-        SHOW_OPEN | SHOW_DONE | SHOW_HOT => {
+        SHOW_OPEN | SHOW_AGENDA | SHOW_DONE | SHOW_HOT => {
             let column = match id {
+                SHOW_AGENDA => ScheduleColumn::Agenda,
                 SHOW_DONE => ScheduleColumn::Done,
                 SHOW_HOT => ScheduleColumn::Hot,
                 _ => ScheduleColumn::Open,

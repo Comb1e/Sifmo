@@ -3,7 +3,7 @@ use crate::{
     accounts, browser, config::*, connectors, deepseek, jwxt, model::*, store::Store, sync, syxt,
     ui,
 };
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate, TimeZone};
 use serde_json::json;
 
 fn date(s: &str) -> NaiveDate {
@@ -192,6 +192,7 @@ fn peer_review_is_absent_from_every_calendar_day() {
     let rows = [review, quiz];
     for column in [
         ScheduleColumn::Open,
+        ScheduleColumn::Agenda,
         ScheduleColumn::Done,
         ScheduleColumn::Hot,
     ] {
@@ -200,11 +201,13 @@ fn peer_review_is_absent_from_every_calendar_day() {
             .iter()
             .all(|event| event.category != Category::PeerReview));
         match column {
-            ScheduleColumn::Open => {
+            ScheduleColumn::Agenda => {
                 assert_eq!(view.len(), 1);
                 assert_eq!(view[0].category, Category::LabReport);
             }
-            ScheduleColumn::Done | ScheduleColumn::Hot => assert!(view.is_empty()),
+            ScheduleColumn::Open | ScheduleColumn::Done | ScheduleColumn::Hot => {
+                assert!(view.is_empty())
+            }
         }
     }
 }
@@ -2650,6 +2653,7 @@ fn completion_columns_split_status_and_keep_deadline_order() {
         peer_done,
     ];
     assert!(schedule_column(&[], ScheduleColumn::Open).is_empty());
+    assert!(schedule_column(&[], ScheduleColumn::Agenda).is_empty());
     assert!(schedule_column(&[], ScheduleColumn::Done).is_empty());
     assert!(schedule_column(&[], ScheduleColumn::Hot).is_empty());
     assert_eq!(
@@ -2657,15 +2661,14 @@ fn completion_columns_split_status_and_keep_deadline_order() {
             .iter()
             .map(|e| e.id.as_str())
             .collect::<Vec<_>>(),
-        [
-            "cancelled",
-            "early",
-            "token",
-            "quota",
-            "late",
-            "review",
-            "missing"
-        ]
+        ["cancelled", "early", "token", "quota", "late"]
+    );
+    assert_eq!(
+        schedule_column(&rows, ScheduleColumn::Agenda)
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["review", "missing"]
     );
     assert_eq!(
         schedule_column(&rows, ScheduleColumn::Done)
@@ -2687,16 +2690,23 @@ fn completion_columns_split_status_and_keep_deadline_order() {
         ]
     );
     let open = schedule_column(&rows, ScheduleColumn::Open);
+    let agenda = schedule_column(&rows, ScheduleColumn::Agenda);
     let done = schedule_column(&rows, ScheduleColumn::Done);
     let hot = schedule_column(&rows, ScheduleColumn::Hot);
-    assert!(open
-        .iter()
-        .all(|event| event.tracks_completion() && event.status != "completed"));
+    assert!(open.iter().all(|event| event.tracks_completion()
+        && event.has_deadline()
+        && event.status != "completed"));
+    assert!(agenda.iter().all(|event| {
+        event.tracks_completion() && !event.has_deadline() && event.status != "completed"
+    }));
     assert!(done
         .iter()
         .all(|event| event.tracks_completion() && event.status == "completed"));
     assert!(hot.iter().all(Event::is_hotspot));
-    assert_eq!(open.len() + done.len() + hot.len() + 2, rows.len());
+    assert_eq!(
+        open.len() + agenda.len() + done.len() + hot.len() + 2,
+        rows.len()
+    );
     assert!(hot.iter().any(|event| event.status == "completed"));
     assert!(hot.iter().any(|event| event.status == "review"));
     assert!(!open
@@ -2707,6 +2717,7 @@ fn completion_columns_split_status_and_keep_deadline_order() {
         .any(|event| event.category == Category::ModelRelease));
     for column in [
         ScheduleColumn::Open,
+        ScheduleColumn::Agenda,
         ScheduleColumn::Done,
         ScheduleColumn::Hot,
     ] {
@@ -2784,6 +2795,13 @@ fn open_column_orders_by_deadline_then_start_then_end() {
     peer.category = Category::PeerReview;
     peer.deadline = moment("2026-11-19 08:30");
     peer.title = "互评".into();
+    let zone = chrono_tz::Asia::Shanghai;
+    assert!(due.time_bar_label(None, zone).starts_with("截止"));
+    assert!(due.time_bar_label(None, zone).contains("15:00"));
+    assert!(!due.time_bar_label(None, zone).contains("2026-11-30"));
+    assert!(earlier.time_bar_label(None, zone).contains("开始-结束"));
+    assert!(!earlier.time_bar_label(None, zone).contains("截止"));
+    assert_eq!(undated.time_bar_label(None, zone), "时间未注明");
     let rows = [
         later,
         earlier,
@@ -2804,18 +2822,14 @@ fn open_column_orders_by_deadline_then_start_then_end() {
             .iter()
             .map(|event| event.id.as_str())
             .collect::<Vec<_>>(),
-        [
-            "june",
-            "contest",
-            "date-only",
-            "end-only",
-            "earlier",
-            "due",
-            "later",
-            "long",
-            "short",
-            "undated",
-        ]
+        ["june", "contest", "date-only", "due"]
+    );
+    assert_eq!(
+        schedule_column(&rows, ScheduleColumn::Agenda)
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        ["end-only", "earlier", "later", "long", "short", "undated"]
     );
     assert_eq!(
         schedule_column(&rows, ScheduleColumn::Done)
@@ -2824,6 +2838,15 @@ fn open_column_orders_by_deadline_then_start_then_end() {
             .collect::<Vec<_>>(),
         ["done-due", "done-course"]
     );
+}
+#[test]
+fn beijing_clock_keeps_seconds_on_an_exact_minute() {
+    let zone = chrono_tz::Asia::Shanghai;
+    let stamp = zone.with_ymd_and_hms(2026, 11, 17, 8, 5, 9).unwrap();
+    assert_eq!(beijing_clock(stamp), "08:05:09");
+    assert_eq!(beijing_date_label(stamp), "北京时间  ·  11月17日");
+    let on_minute = zone.with_ymd_and_hms(2026, 11, 17, 8, 5, 0).unwrap();
+    assert_eq!(beijing_clock(on_minute), "08:05:00");
 }
 #[test]
 fn hotspot_page_is_https_without_credentials() {
