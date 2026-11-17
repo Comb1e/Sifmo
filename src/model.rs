@@ -332,9 +332,26 @@ pub enum ScheduleColumn {
     Hot,
 }
 
+/// Deadline when one is stored. Otherwise the start, then the end.
+/// A time that cannot be read is skipped. No usable time stays last.
+fn open_sort_key(event: &Event) -> (u8, i64, String) {
+    let tz = event.timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai);
+    match event
+        .shown_deadline()
+        .into_iter()
+        .chain(event.start.as_ref())
+        .chain(event.end.as_ref())
+        .find_map(|moment| moment.timestamp(tz).ok())
+    {
+        Some(time) => (0, time, event.title.clone()),
+        None => (1, 0, event.title.clone()),
+    }
+}
+
 /// One schedule column. Model releases always use [`ScheduleColumn::Hot`].
 /// MOOC peer review is omitted from every column.
-/// Open and done order by deadline, earliest first, and leave a missing deadline last.
+/// Open orders by deadline, then start, then end, earliest first.
+/// Done orders by deadline only. A missing time stays last in either column.
 /// Hotspot rows order by time, newest first, and leave a missing time last.
 pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
     let mut rows: Vec<Event> = events
@@ -355,7 +372,8 @@ pub fn schedule_column(events: &[Event], column: ScheduleColumn) -> Vec<Event> {
                 event.title.clone(),
             )
         }),
-        ScheduleColumn::Open | ScheduleColumn::Done => rows.sort_by_key(Event::completion_rank),
+        ScheduleColumn::Open => rows.sort_by_key(open_sort_key),
+        ScheduleColumn::Done => rows.sort_by_key(Event::completion_rank),
     }
     rows
 }

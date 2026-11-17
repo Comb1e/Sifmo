@@ -2730,6 +2730,102 @@ fn completion_columns_split_status_and_keep_deadline_order() {
     }
 }
 #[test]
+fn open_column_orders_by_deadline_then_start_then_end() {
+    let mut later = event("2026-11-19 16:10", "2026-11-19 18:00");
+    later.id = "later".into();
+    later.category = Category::Course;
+    later.title = "A".into();
+    let mut earlier = event("2026-11-19 14:00", "2026-11-19 15:50");
+    earlier.id = "earlier".into();
+    earlier.category = Category::Course;
+    earlier.title = "B".into();
+    let mut due = event("2026-11-01", "2026-11-30");
+    due.id = "due".into();
+    due.deadline = moment("2026-11-19 15:00");
+    due.title = "C".into();
+    let mut morning_end = event("", "2026-11-19 09:00");
+    morning_end.id = "end-only".into();
+    morning_end.title = "F".into();
+    let mut undated = event("", "");
+    undated.id = "undated".into();
+    undated.title = "0".into();
+    let mut date_only = event("", "");
+    date_only.id = "date-only".into();
+    date_only.deadline = moment("2026-11-19");
+    date_only.title = "日".into();
+    let mut long_class = event("2026-11-20 14:00", "2026-11-20 18:00");
+    long_class.id = "long".into();
+    long_class.category = Category::Course;
+    long_class.title = "Z".into();
+    let mut short_class = event("2026-11-20 15:00", "2026-11-20 15:30");
+    short_class.id = "short".into();
+    short_class.category = Category::Course;
+    short_class.title = "Y".into();
+    let mut contest = event("2026-05-09", "2026-08-07");
+    contest.id = "contest".into();
+    contest.deadline = moment("2026-07-24");
+    contest.title = "D".into();
+    let mut june = event("", "");
+    june.id = "june".into();
+    june.deadline = moment("2026-06-01");
+    june.title = "E".into();
+    let mut done_course = event("2026-11-19 08:00", "2026-11-19 09:50");
+    done_course.id = "done-course".into();
+    done_course.category = Category::Course;
+    done_course.status = "completed".into();
+    done_course.title = "课".into();
+    let mut done_due = event("", "");
+    done_due.id = "done-due".into();
+    done_due.status = "completed".into();
+    done_due.deadline = moment("2026-11-19 23:00");
+    done_due.title = "完".into();
+    let mut peer = event("2026-11-19 08:00", "2026-11-19 09:00");
+    peer.id = "peer".into();
+    peer.category = Category::PeerReview;
+    peer.deadline = moment("2026-11-19 08:30");
+    peer.title = "互评".into();
+    let rows = [
+        later,
+        earlier,
+        due,
+        morning_end,
+        undated,
+        date_only,
+        long_class,
+        short_class,
+        contest,
+        june,
+        done_course,
+        done_due,
+        peer,
+    ];
+    assert_eq!(
+        schedule_column(&rows, ScheduleColumn::Open)
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "june",
+            "contest",
+            "date-only",
+            "end-only",
+            "earlier",
+            "due",
+            "later",
+            "long",
+            "short",
+            "undated",
+        ]
+    );
+    assert_eq!(
+        schedule_column(&rows, ScheduleColumn::Done)
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        ["done-due", "done-course"]
+    );
+}
+#[test]
 fn hotspot_page_is_https_without_credentials() {
     let mut release = event("", "");
     release.category = Category::ModelRelease;
