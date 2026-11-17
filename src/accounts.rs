@@ -108,8 +108,19 @@ pub fn usable_codex_executable(configured: &std::path::Path) -> std::path::PathB
 }
 
 pub fn codex(settings: &Settings, paths: &Paths) -> Result<AccountSnapshot> {
+    codex_scoped(settings, paths, None)
+}
+pub fn codex_scoped(
+    settings: &Settings,
+    paths: &Paths,
+    home: Option<&std::path::Path>,
+) -> Result<AccountSnapshot> {
     let executable = usable_codex_executable(&settings.accounts.codex_executable);
-    let mut child = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    if let Some(home) = home {
+        command.env("CODEX_HOME", home);
+    }
+    let mut child = command
         .args(["app-server", "--listen", "stdio://"])
         .current_dir(&paths.root)
         .creation_flags(0x08000000)
@@ -187,7 +198,7 @@ pub fn codex(settings: &Settings, paths: &Paths) -> Result<AccountSnapshot> {
             .unwrap_or("已连接账户")
             .to_string();
         let mut snapshot = parse_codex_limits(&limits, &name, Utc::now().timestamp())?;
-        if paths.profile("codex-billing").exists() {
+        if home.is_none() && paths.profile("codex-billing").exists() {
             if let Ok(page) = crate::browser::run(
                 paths,
                 "codex-billing",

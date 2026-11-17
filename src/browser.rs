@@ -240,6 +240,9 @@ pub fn snapshot(
     if profile == "grok" {
         return crate::chromium::snapshot(paths, url, script, login);
     }
+    if profile.starts_with("subscription-") || profile == "codex-billing" {
+        return crate::chromium::snapshot_named(paths, profile, url, script, login);
+    }
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);

@@ -31,8 +31,6 @@ const EDIT_SOURCE: u32 = 204;
 const TOGGLE_SOURCE: u32 = 205;
 const LOGIN_MOOC: u32 = 206;
 const LOGIN_GROK: u32 = 207;
-const ACCOUNT_CODEX: u32 = 208;
-const ACCOUNT_GROK: u32 = 209;
 const PREPARE_ACCOUNT: u32 = 211;
 const DATA_DIR: u32 = 212;
 const BILLING: u32 = 213;
@@ -43,7 +41,6 @@ const REFRESH_CODEX: u32 = 217;
 const VERIFY_API: u32 = 218;
 const REFRESH_GROK: u32 = 219;
 const CHAT_SETUP: u32 = 220;
-const GROK_AUTH: u32 = 221;
 const LIST_GROUPS: u32 = 222;
 const OPEN_GROUPS: u32 = 223;
 const GROUP_SEARCH: u32 = 224;
@@ -52,6 +49,15 @@ const LOGIN_SYXT: u32 = 226;
 const REFRESH_SECTION: u32 = 227;
 const IMPORT_TIMETABLE: u32 = 228;
 const SOURCE_SECTION: u32 = 230;
+const ADD_SUB: u32 = 240;
+const SUB_CONNECT: u32 = 241;
+const SUB_REFRESH: u32 = 242;
+const SUB_BILLING: u32 = 243;
+const SUB_DETAILS: u32 = 244;
+const SUB_VISIBLE: u32 = 245;
+const SUB_UP: u32 = 246;
+const SUB_DOWN: u32 = 247;
+const SUB_REMOVE: u32 = 248;
 const SOURCE_DONE: u32 = WM_APP + 3;
 const SYXT_DONE: u32 = WM_APP + 4;
 const SOURCE_STATUS: u32 = WM_APP + 5;
@@ -113,7 +119,9 @@ fn scope_in_status(settings: &Settings, scope: &str, view: StatusView) -> bool {
         StatusView::Wechat => scope.starts_with("wechat:") || scope.starts_with("account:wechat:"),
         StatusView::Qq => scope.starts_with("qq:") || scope.starts_with("account:qq:"),
         StatusView::Mooc => scope.starts_with("mooc:") || scope == "MOOC",
-        StatusView::Accounts => scope == "Codex" || scope == "Grok",
+        StatusView::Accounts => {
+            scope.starts_with("subscription:") || scope == "Codex" || scope == "Grok"
+        }
         StatusView::Public => settings
             .public_sources
             .iter()
@@ -121,6 +129,9 @@ fn scope_in_status(settings: &Settings, scope: &str, view: StatusView) -> bool {
     }
 }
 fn source_status_name(settings: &Settings, scope: &str) -> String {
+    if let Some(entry) = settings.subscriptions.iter().find(|e| e.scope() == scope) {
+        return entry.name();
+    }
     if let Some(group) = settings.groups.iter().find(|group| group.scope() == scope) {
         let provider = if group.provider == "qq" {
             "QQ"
@@ -196,6 +207,7 @@ enum Action {
     Edit(String),
     Open(String),
     Complete(String),
+    Subscription(String),
 }
 #[derive(Clone)]
 struct Hit {
@@ -205,11 +217,11 @@ struct Hit {
 #[derive(Clone)]
 enum FormAction {
     General,
+    PickSubscription,
+    Subscription(Option<usize>, String),
     ChatAccount(Option<usize>, String),
     ChatSetup(usize),
-    GrokAuth,
     Course(Option<usize>),
-    Account(String),
     Event(Option<String>),
 }
 struct Field {
@@ -253,7 +265,9 @@ struct App {
     form_window: HWND,
     form: Option<Form>,
     events: Vec<Event>,
-    accounts: Vec<AccountSnapshot>,
+    subscriptions: Vec<crate::subscriptions::Snapshot>,
+    subscription_scroll: i32,
+    subscription_area: RECT,
     hits: HashMap<isize, Vec<Hit>>,
     selected: NaiveDate,
     month: NaiveDate,
@@ -322,6 +336,39 @@ unsafe fn rounded(dc: HDC, r: RECT, c: COLORREF, s: f32) {
     let _ = DeleteObject(b.into());
 }
 unsafe fn text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, scale: f32) {
+    draw_text(
+        dc,
+        s,
+        r,
+        size,
+        c,
+        bold,
+        scale,
+        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+unsafe fn line_text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, scale: f32) {
+    draw_text(
+        dc,
+        s,
+        r,
+        size,
+        c,
+        bold,
+        scale,
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+unsafe fn draw_text(
+    dc: HDC,
+    s: &str,
+    r: RECT,
+    size: i32,
+    c: COLORREF,
+    bold: bool,
+    scale: f32,
+    flags: DRAW_TEXT_FORMAT,
+) {
     let font = CreateFontW(
         -(size as f32 * scale) as i32,
         0,
@@ -343,12 +390,7 @@ unsafe fn text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, sc
     SetTextColor(dc, c);
     let mut r = r;
     let mut chars = s.encode_utf16().collect::<Vec<_>>();
-    DrawTextW(
-        dc,
-        &mut chars,
-        &mut r,
-        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
+    DrawTextW(dc, &mut chars, &mut r, flags);
     SelectObject(dc, old);
     let _ = DeleteObject(font.into());
 }
@@ -663,7 +705,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
         let small_icon = platform::app_icon(instance, true)?;
         let db = Store::open(&paths.db())?;
         let events = db.events()?;
-        let accounts = db.accounts()?;
+        let subscriptions = db.subscriptions()?;
         let state = Box::new(App {
             paths,
             settings,
@@ -674,7 +716,9 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             form_window: HWND::default(),
             form: None,
             events,
-            accounts,
+            subscriptions,
+            subscription_scroll: 0,
+            subscription_area: RECT::default(),
             hits: HashMap::new(),
             selected: today(),
             month: today().with_day(1).unwrap(),
@@ -932,6 +976,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     Action::Edit(id) => show_event(Some(id)),
                     Action::Open(id) => open_source_page(&id),
                     Action::Complete(id) => mark_completed(&id),
+                    Action::Subscription(id) => subscription_details(&id),
                 };
                 if let Err(e) = result {
                     notify(hwnd, &e.to_string());
@@ -943,7 +988,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let delta = (w.0 >> 16) as u16 as i16 as i32;
             let a = app();
             if hwnd == a.widget {
-                a.scroll = (a.scroll - delta / 4).max(0);
+                let mut point = POINT {
+                    x: l.0 as u16 as i16 as i32,
+                    y: (l.0 >> 16) as u16 as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut point);
+                let r = a.subscription_area;
+                if point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+                {
+                    let registry = crate::subscriptions::registry();
+                    let steps = if delta.abs() < 120 {
+                        delta.signum()
+                    } else {
+                        delta / 120
+                    };
+                    a.subscription_scroll = (a.subscription_scroll
+                        - steps * (registry.card_height + registry.card_gap))
+                        .max(0);
+                } else {
+                    a.scroll = (a.scroll - delta / 4).max(0);
+                }
             } else if hwnd == a.calendar {
                 a.agenda_scroll = (a.agenda_scroll - delta / 4).max(0);
             }
@@ -969,15 +1033,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_TIMER => {
             if hwnd == app().widget {
-                if IsWindowVisible(hwnd).as_bool() {
-                    invalidate(hwnd);
-                }
                 let minute = Utc::now().timestamp().div_euclid(60);
                 if minute != app().clock_minute {
                     app().clock_minute = minute;
+                    if IsWindowVisible(hwnd).as_bool() {
+                        invalidate(hwnd);
+                    }
                     if IsWindowVisible(app().calendar).as_bool() {
                         invalidate(app().calendar);
                     }
+                } else if IsWindowVisible(hwnd).as_bool() {
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client);
+                    let s = dpi(hwnd);
+                    let clock = rect(22, 14, (client.right as f32 / s) as i32 - 214, 34, s);
+                    let _ = InvalidateRect(Some(hwnd), Some(&clock), false);
                 }
             }
             LRESULT(0)
@@ -1017,9 +1087,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if let Ok(settings) = Settings::load(&app().paths) {
                 app().settings = settings;
             }
-            if let Ok(accounts) = app().db.accounts() {
-                app().accounts = accounts;
-            }
+            app().subscriptions = app().db.subscriptions().unwrap_or_default();
             if let Ok(events) = app().db.events() {
                 app().events = events;
             }
@@ -1048,6 +1116,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             refresh_source_list();
             refresh_course_list();
             refresh_group_list();
+            if w.0 != 0 && l.0 as u32 == SUB_REFRESH {
+                let statuses = app().db.statuses().unwrap_or_default();
+                let rows = failure_rows(&app().settings, &statuses, StatusView::Accounts);
+                if !rows.is_empty() {
+                    notify(app().settings_window, &rows.join("\n\n"));
+                }
+            }
             if w.0 != 0 || l.0 as u32 == PREPARE_ACCOUNT || l.0 as u32 == LIST_GROUPS {
                 let scope = source_work_scope(l.0 as u32);
                 if let Ok(statuses) = app().db.statuses() {
@@ -1095,7 +1170,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             a.busy = false;
             if let Ok(db) = Store::open(&a.paths.db()) {
                 a.events = db.events().unwrap_or_default();
-                a.accounts = db.accounts().unwrap_or_default();
+                a.subscriptions = db.subscriptions().unwrap_or_default();
                 a.db = db;
             }
             a.message = finish_message(w.0 != 0, l.0).into();
@@ -1109,6 +1184,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if let Ok(db) = Store::open(&a.paths.db()) {
                 if let Ok(events) = db.events() {
                     a.events = events;
+                    a.subscriptions = db.subscriptions().unwrap_or_default();
                 }
                 a.db = db;
             }
@@ -1201,14 +1277,30 @@ unsafe fn paint(hwnd: HWND) {
     let s = dpi(hwnd);
     fill(buffer, client, color(&app().settings.theme.background));
     let mut hits = Vec::new();
-    if hwnd == app().widget {
+    let clock_only = hwnd == app().widget
+        && ps.rcPaint.top >= (14.0 * s) as i32
+        && ps.rcPaint.bottom <= (48.0 * s) as i32;
+    if clock_only {
+        let width = (client.right as f32 / s) as i32;
+        text(
+            buffer,
+            &beijing_clock(Utc::now().with_timezone(&chrono_tz::Asia::Shanghai)),
+            rect(22, 14, width - 214, 34, s),
+            22,
+            color(&app().settings.theme.text),
+            true,
+            s,
+        );
+    } else if hwnd == app().widget {
         paint_widget(buffer, client, s, &mut hits);
     } else if hwnd == app().calendar {
         paint_calendar(buffer, client, s, &mut hits);
     } else if hwnd == app().settings_window {
         paint_settings(buffer, client, s, &mut hits);
     }
-    app().hits.insert(hwnd.0 as isize, hits);
+    if !clock_only {
+        app().hits.insert(hwnd.0 as isize, hits);
+    }
     let _ = BitBlt(
         dc,
         0,
@@ -1276,130 +1368,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         s,
     );
     let mut y = 78;
-    rounded(
-        dc,
-        rect(
-            16,
-            y,
-            width - 32,
-            if a.accounts.is_empty() {
-                78
-            } else {
-                (a.accounts.len() as i32 * 102) + 30
-            },
-            s,
-        ),
-        color(&t.card),
-        s,
-    );
-    text(
-        dc,
-        "账户",
-        rect(29, y + 11, width - 58, 22, s),
-        12,
-        color(&t.muted),
-        true,
-        s,
-    );
-    y += 36;
-    if a.accounts.is_empty() {
-        text(
-            dc,
-            "连接 Codex / Grok 或添加账户日期",
-            rect(29, y, width - 58, 36, s),
-            12,
-            color(&t.muted),
-            false,
-            s,
-        );
-        y += 42;
-    } else {
-        for account in &a.accounts {
-            text(
-                dc,
-                &format!(
-                    "{}{}",
-                    account.provider,
-                    if account.stale {
-                        " · 数据待更新"
-                    } else {
-                        ""
-                    }
-                ),
-                rect(29, y, width - 58, 22, s),
-                14,
-                color(&t.text),
-                true,
-                s,
-            );
-            y += 25;
-            let reset = account
-                .resets
-                .iter()
-                .filter(|q| q.resets_at > Utc::now().timestamp())
-                .min_by_key(|q| q.resets_at)
-                .or_else(|| account.resets.last());
-            let line = reset
-                .map(|q| {
-                    format!(
-                        "{} {}{}",
-                        if q.resets_at <= Utc::now().timestamp() {
-                            if account.provider == "Codex" {
-                                "每周重置已过"
-                            } else {
-                                "重置已过"
-                            }
-                        } else if account.provider == "Codex" {
-                            "下次每周重置"
-                        } else {
-                            "下次重置"
-                        },
-                        Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai),
-                        if account.resets.len() > 1 { "  +" } else { "" }
-                    )
-                })
-                .unwrap_or_else(|| {
-                    if account.provider == "Codex" {
-                        "下次每周重置  未注明"
-                    } else {
-                        "下次重置  未注明"
-                    }
-                    .into()
-                });
-            text(
-                dc,
-                &line,
-                rect(29, y, width - 58, 32, s),
-                11,
-                color(&t.blue),
-                false,
-                s,
-            );
-            y += 24;
-            text(
-                dc,
-                &format!(
-                    "会员{}  {}",
-                    if account.membership_kind == "renewal" {
-                        "续费"
-                    } else {
-                        "到期"
-                    },
-                    account
-                        .membership_date
-                        .as_ref()
-                        .map(|m| m.label(chrono_tz::Asia::Shanghai))
-                        .unwrap_or_else(|| "未注明".into())
-                ),
-                rect(29, y, width - 58, 32, s),
-                11,
-                color(&t.muted),
-                false,
-                s,
-            );
-            y += 53;
-        }
-    }
+    y = paint_subscriptions(dc, width, y, s, hits, &t);
     y += 14;
     let (from, until) = widget_dates();
     text(
@@ -1567,6 +1536,442 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
             s,
         );
     }
+}
+unsafe fn paint_subscriptions(
+    dc: HDC,
+    width: i32,
+    top: i32,
+    s: f32,
+    hits: &mut Vec<Hit>,
+    theme: &Theme,
+) -> i32 {
+    let entries: Vec<_> = app()
+        .settings
+        .subscriptions
+        .iter()
+        .filter(|e| e.enabled && e.visible && !e.archived)
+        .cloned()
+        .collect();
+    let registry = crate::subscriptions::registry();
+    let stride = registry.card_height + registry.card_gap;
+    let count = entries.len().min(registry.visible_cards) as i32;
+    let height = if count == 0 {
+        38
+    } else {
+        count * stride - registry.card_gap
+    };
+    let area = rect(16, top, width - 32, height, s);
+    app().subscription_area = area;
+    if entries.is_empty() {
+        button(
+            dc,
+            "添加订阅 / 余额",
+            area,
+            Action::Command(ADD_SUB),
+            hits,
+            s,
+            theme,
+        );
+        return top + height;
+    }
+    app().subscription_scroll = app()
+        .subscription_scroll
+        .min(((entries.len() as i32 - count) * stride).max(0));
+    let saved = SaveDC(dc);
+    let _ = IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    let now = Utc::now().timestamp();
+    for (i, entry) in entries.iter().enumerate() {
+        let y = top + i as i32 * stride - app().subscription_scroll;
+        let r = rect(16, y, width - 32, registry.card_height, s);
+        if r.bottom <= area.top || r.top >= area.bottom {
+            continue;
+        }
+        let snapshot = app()
+            .subscriptions
+            .iter()
+            .find(|a| a.entry_id == entry.id)
+            .cloned()
+            .unwrap_or_else(|| crate::subscriptions::Snapshot {
+                state: "NeedsSetup".into(),
+                ..Default::default()
+            });
+        rounded(dc, r, color(&theme.card), s);
+        line_text(
+            dc,
+            &entry.name(),
+            rect(27, y + 6, width - 165, 22, s),
+            14,
+            color(&theme.text),
+            true,
+            s,
+        );
+        line_text(
+            dc,
+            &snapshot.summary(now),
+            rect(width - 140, y + 8, 115, 20, s),
+            11,
+            color(&theme.blue),
+            true,
+            s,
+        );
+        line_text(
+            dc,
+            &format!(
+                "{}{}",
+                snapshot.reset_line(now),
+                if snapshot.stale { " · 缓存" } else { "" }
+            ),
+            rect(27, y + 30, width - 54, 19, s),
+            11,
+            color(&theme.blue),
+            false,
+            s,
+        );
+        line_text(
+            dc,
+            &snapshot.membership_line(
+                crate::subscriptions::provider(&entry.provider).is_ok_and(|p| p.kind == "balance"),
+            ),
+            rect(27, y + 52, width - 54, 19, s),
+            11,
+            color(&theme.text),
+            false,
+            s,
+        );
+        if let Some(hit) = visible_hit(r, area.top, area.bottom) {
+            hits.push(Hit {
+                rect: hit,
+                action: Action::Subscription(entry.id.clone()),
+            });
+        }
+    }
+    let _ = RestoreDC(dc, saved);
+    if entries.len() > registry.visible_cards {
+        let track = height - 10;
+        let thumb = (track * registry.visible_cards as i32 / entries.len() as i32).max(12);
+        let range = ((entries.len() as i32 - count) * stride).max(1);
+        let y = top + 5 + (track - thumb) * app().subscription_scroll / range;
+        rounded(
+            dc,
+            rect(width - 21, y, 3, thumb, s),
+            color(&theme.lavender),
+            s,
+        );
+    }
+    top + height
+}
+
+unsafe fn pick_subscription() -> Result<()> {
+    let mut field = Field::new("供应商", "codex");
+    field.choices = crate::subscriptions::registry()
+        .providers
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    show_form(
+        "Sifmo · 添加订阅",
+        FormAction::PickSubscription,
+        vec![field],
+    )
+}
+fn subscription_field_keys(provider: &str) -> Vec<&'static str> {
+    let mut keys = vec!["alias"];
+    match provider {
+        "codex" | "grok" | "claude" | "gemini" | "agy" => {
+            keys.push("auth_file");
+            if matches!(provider, "codex" | "agy") {
+                keys.push("executable");
+            }
+            keys.push("identity");
+        }
+        "copilot" => {}
+        _ => {
+            keys.extend(["key", "base_url"]);
+            if provider == "volcengine" {
+                keys.push("secret");
+            }
+            if provider == "zhipu_team" {
+                keys.extend(["organization", "project"]);
+            }
+        }
+    }
+    keys
+}
+unsafe fn show_subscription(index: Option<usize>, provider: Option<String>) -> Result<()> {
+    let entry = index
+        .and_then(|i| app().settings.subscriptions.get(i).cloned())
+        .unwrap_or_else(|| crate::subscriptions::Entry {
+            provider: provider.unwrap_or_else(|| "codex".into()),
+            ..Default::default()
+        });
+    let mut fields = Vec::new();
+    for key in subscription_field_keys(&entry.provider) {
+        let (label, value) = match key {
+            "alias" => ("账户备注", entry.alias.clone()),
+            "auth_file" => (
+                if entry.provider == "agy" {
+                    "该账户的独立 CLI 主目录"
+                } else {
+                    "CLI 凭据文件（首个账户留空使用当前账户；其他账户指定独立文件）"
+                },
+                entry.auth_file.to_string_lossy().into_owned(),
+            ),
+            "executable" => (
+                "CLI 程序路径",
+                entry.executable.to_string_lossy().into_owned(),
+            ),
+            "identity" => (
+                "预期账户标识（可留空；首次成功读取后绑定）",
+                entry.identity.clone(),
+            ),
+            "key" => (
+                if entry.provider == "volcengine" {
+                    "AccessKey ID（留空保留已保存的凭据）"
+                } else if entry.provider == "zenmux" {
+                    "Management Key（留空保留）"
+                } else {
+                    "API Key（留空保留已保存的凭据）"
+                },
+                String::new(),
+            ),
+            "secret" => ("Secret AccessKey（留空保留）", String::new()),
+            "base_url" => (
+                "供应商接口地址（可选择该供应商的国内 / 国际地址）",
+                if entry.base_url.is_empty() {
+                    crate::subscriptions::provider(&entry.provider)?
+                        .base
+                        .clone()
+                } else {
+                    entry.base_url.clone()
+                },
+            ),
+            "organization" => ("组织 ID", entry.organization.clone()),
+            "project" => ("项目 ID", entry.project.clone()),
+            _ => continue,
+        };
+        let mut field = Field::new(label, value);
+        field.secret = matches!(key, "key" | "secret");
+        fields.push(field);
+    }
+    show_form(
+        &format!(
+            "Sifmo · {}",
+            crate::subscriptions::provider(&entry.provider)?.name
+        ),
+        FormAction::Subscription(index, entry.provider),
+        fields,
+    )
+}
+unsafe fn save_subscription(index: Option<usize>, provider: &str, values: &[String]) -> Result<()> {
+    if app().busy {
+        bail!("更新中，请完成后修改连接");
+    }
+    let mut entry = index
+        .and_then(|i| app().settings.subscriptions.get(i).cloned())
+        .unwrap_or_else(|| crate::subscriptions::Entry {
+            id: format!(
+                "s-{}",
+                &hash(format!(
+                    "{}:{}",
+                    Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                    app().settings.subscriptions.len()
+                ))[..20]
+            ),
+            provider: provider.into(),
+            ..Default::default()
+        });
+    let old = entry.clone();
+    let mut credentials = crate::subscriptions::secret(&entry, &app().paths)
+        .unwrap_or_else(|_| serde_json::json!({}));
+    let mut secrets_changed = false;
+    for (key, value) in subscription_field_keys(provider).into_iter().zip(values) {
+        match key {
+            "alias" => entry.alias = value.clone(),
+            "auth_file" => entry.auth_file = PathBuf::from(value),
+            "executable" => entry.executable = PathBuf::from(value),
+            "identity" => entry.identity = value.clone(),
+            "base_url" => entry.base_url = value.trim_end_matches('/').into(),
+            "organization" => entry.organization = value.clone(),
+            "project" => entry.project = value.clone(),
+            "key" | "secret" => {
+                if !value.is_empty() {
+                    credentials[key] = value.clone().into();
+                    secrets_changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    entry.validate()?;
+    let connection_changed = secrets_changed
+        || entry.auth_file != old.auth_file
+        || entry.executable != old.executable
+        || entry.base_url != old.base_url
+        || entry.organization != old.organization
+        || entry.project != old.project
+        || entry.identity != old.identity;
+    if connection_changed {
+        entry.revision += 1;
+    }
+    if secrets_changed {
+        platform::seal(
+            entry.secret_path(&app().paths),
+            &serde_json::to_string(&credentials)?,
+            "Sifmo subscription",
+        )?;
+    }
+    let mut settings = app().settings.clone();
+    if let Some(i) = index {
+        settings.subscriptions[i] = entry.clone();
+    } else {
+        settings.subscriptions.push(entry.clone());
+    }
+    settings.subscriptions_migrated = true;
+    settings.save(&app().paths)?;
+    app().settings = settings;
+    if connection_changed {
+        app().subscriptions.retain(|s| s.entry_id != entry.id);
+        app().db.reset_subscription(&entry.id)?;
+    }
+    Ok(())
+}
+unsafe fn selected_subscription() -> Result<usize> {
+    let (kind, i) = selection().context("请先选择订阅")?;
+    if kind != "subscription" {
+        bail!("请先选择订阅");
+    }
+    Ok(i)
+}
+unsafe fn subscription_details(id: &str) -> Result<()> {
+    let entry = app()
+        .settings
+        .subscriptions
+        .iter()
+        .find(|e| e.id == id)
+        .context("订阅已移除")?
+        .clone();
+    let snapshot = app()
+        .subscriptions
+        .iter()
+        .find(|s| s.entry_id == id)
+        .cloned()
+        .unwrap_or_default();
+    notify(
+        app().widget,
+        &crate::subscriptions::details(&entry, &snapshot),
+    );
+    Ok(())
+}
+unsafe fn subscription_command(command: u32) -> Result<()> {
+    let index = selected_subscription()?;
+    let entry = app().settings.subscriptions[index].clone();
+    if command == SUB_DETAILS {
+        return subscription_details(&entry.id);
+    }
+    if app().busy {
+        bail!("正在更新，请稍候");
+    }
+    if matches!(command, SUB_REFRESH | SUB_BILLING | SUB_CONNECT) {
+        if command == SUB_CONNECT && entry.provider != "copilot" {
+            if matches!(
+                entry.provider.as_str(),
+                "codex" | "grok" | "claude" | "gemini" | "agy"
+            ) {
+                notify(app().settings_window,"先在该账户的官方 CLI 完成登录，再通过「编辑连接」指定该账户的凭据文件。账单页面单独连接；只会读取所选账户。");
+            } else {
+                show_subscription(Some(index), None)?;
+            }
+            return Ok(());
+        }
+        let paths = app().paths.clone();
+        let hwnd = app().widget.0 as isize;
+        app().busy = true;
+        std::thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+                if command == SUB_BILLING {
+                    let provider = crate::subscriptions::provider(&entry.provider)?;
+                    if provider.billing.is_empty() {
+                        bail!("该供应商未提供已验证的会员账单采集方式");
+                    }
+                    crate::chromium::snapshot_named(
+                        &paths,
+                        &entry.profile(),
+                        &provider.billing,
+                        "({ready:false})",
+                        true,
+                    )?;
+                } else if command == SUB_CONNECT {
+                    crate::subscriptions::connect_copilot(&entry, &paths)?;
+                }
+                crate::subscriptions::refresh_one(&entry, &paths)
+            })();
+            if let Err(e) = &result {
+                if let Ok(db) = Store::open(&paths.db()) {
+                    let state = if e.to_string().contains("NeedsLogin") {
+                        "NeedsLogin"
+                    } else if e.to_string().contains("NeedsSetup") {
+                        "NeedsSetup"
+                    } else {
+                        "Failed"
+                    };
+                    let _ = db.fail_subscription(&entry, state, &e.to_string());
+                }
+            }
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                SOURCE_DONE,
+                WPARAM(usize::from(result.is_err())),
+                LPARAM(SUB_REFRESH as isize),
+            );
+        });
+    } else {
+        let mut settings = app().settings.clone();
+        match command {
+            SUB_VISIBLE => settings.subscriptions[index].visible = !entry.visible,
+            SUB_REMOVE => {
+                settings.subscriptions[index].archived = true;
+                settings.subscriptions[index].enabled = false;
+                settings.subscriptions[index].revision += 1;
+            }
+            SUB_UP => {
+                if let Some(other) = (0..index)
+                    .rev()
+                    .find(|i| !settings.subscriptions[*i].archived)
+                {
+                    settings.subscriptions.swap(index, other);
+                }
+            }
+            SUB_DOWN => {
+                if let Some(other) = (index + 1..settings.subscriptions.len())
+                    .find(|i| !settings.subscriptions[*i].archived)
+                {
+                    settings.subscriptions.swap(index, other);
+                }
+            }
+            _ => {}
+        }
+        settings.save(&app().paths)?;
+        app().settings = settings;
+        refresh_source_list();
+        if let Some(index) = app()
+            .settings
+            .subscriptions
+            .iter()
+            .position(|e| e.id == entry.id && !e.archived)
+        {
+            if let Some(row) = app()
+                .source_keys
+                .iter()
+                .position(|(kind, i)| kind == "subscription" && *i == index)
+            {
+                SendMessageW(app().source_list, LB_SETCURSEL, WPARAM(row), LPARAM(0));
+            }
+        }
+        invalidate(app().widget);
+        invalidate(app().calendar);
+    }
+    Ok(())
 }
 unsafe fn paint_calendar(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     let a = app();
@@ -2255,7 +2660,7 @@ const SECTIONS: [&str; 8] = [
     "微信",
     "QQ",
     "MOOC 课程",
-    "账户日期",
+    "订阅与余额",
     "公开活动",
     "思源学堂",
     "本研课表",
@@ -2292,15 +2697,18 @@ pub(crate) fn section_commands(section: usize) -> &'static [(u32, &'static str)]
             (TOGGLE_SOURCE, "提醒 / 静音"),
         ],
         4 => &[
-            (REFRESH_SECTION, "刷新账户"),
-            (REFRESH_CODEX, "读取 Codex 每周额度"),
-            (ACCOUNT_CODEX, "Codex 手动日期"),
-            (BILLING, "连接订阅页面"),
-            (LOGIN_GROK, "浏览器登录 Grok"),
-            (REFRESH_GROK, "读取 Grok 重置时间"),
-            (GROK_AUTH, "Grok CLI 登录文件"),
-            (ACCOUNT_GROK, "Grok 手动日期"),
-            (TOGGLE_SOURCE, "自动读取 / 停用"),
+            (ADD_SUB, "添加订阅"),
+            (EDIT_SOURCE, "编辑连接"),
+            (SUB_REFRESH, "读取所选"),
+            (REFRESH_SECTION, "刷新全部"),
+            (SUB_CONNECT, "连接账户"),
+            (SUB_BILLING, "连接账单"),
+            (SUB_DETAILS, "查看详情"),
+            (TOGGLE_SOURCE, "启用 / 停用"),
+            (SUB_VISIBLE, "显示 / 隐藏卡片"),
+            (SUB_UP, "上移"),
+            (SUB_DOWN, "下移"),
+            (SUB_REMOVE, "移除订阅"),
         ],
         5 => &[
             (REFRESH_SECTION, "刷新公开活动"),
@@ -2392,7 +2800,7 @@ unsafe fn paint_settings(dc: HDC, _client: RECT, s: f32, hits: &mut Vec<Hit>) {
         1 => "账户在这一页。群聊在单独的窗口里按名称查找，只列出仍在的群。",
         2 => "账户在这一页。群聊在单独的窗口里按名称查找。已退出的群不列出。",
         3 => "仅勾选的课程学期会采集和显示提醒；静音后已有事件也会隐藏。",
-        4 => "Codex 仅读取每周窗口。会员续费与到期分别记录；不推算后续重置。",
+        4 => "会员日期自动获取。Codex 仅显示每周额度。未提供的日期保持空缺。",
         5 => "优先读取官方来源。来源异常时保留已保存的事件。",
         6 => "登录成功后窗口自动关闭，并读取待办。之后每次打开程序都会读取。从列表消失的待办记为已完成。",
         _ => "读取综合教学服务平台的本学期课表。日期来自教务处当年校历。每个学期按一次；再按会更新这一学期，改过的课保留。",
@@ -2909,30 +3317,34 @@ unsafe fn refresh_source_list() {
         "syxt".into(),
     ));
     entries.push(("jwxt".into(), 0, "本学期课表".into(), "jwxt".into()));
-    for (provider, enabled) in [
-        ("Codex", a.settings.accounts.codex),
-        ("Grok", a.settings.accounts.grok),
-    ] {
+    for (i, entry) in a
+        .settings
+        .subscriptions
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.archived)
+    {
         entries.push((
-            provider.into(),
-            0,
+            "subscription".into(),
+            i,
             format!(
-                "{} · {}",
-                if enabled {
-                    "已连接"
+                "{} · {} · {}",
+                entry.name(),
+                if entry.enabled { "启用" } else { "停用" },
+                if entry.visible {
+                    "卡片显示"
                 } else {
-                    "未自动连接"
-                },
-                provider
+                    "卡片隐藏"
+                }
             ),
-            provider.into(),
+            entry.scope(),
         ));
     }
     for (kind, index, label, scope) in entries {
         let section = match kind.as_str() {
             "account" | "group" => a.settings_section,
             "course" => 3,
-            "Codex" | "Grok" => 4,
+            "Codex" | "Grok" | "subscription" => 4,
             "syxt" => 6,
             "jwxt" => 7,
             _ => 5,
@@ -2980,6 +3392,9 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         id if (SOURCE_SECTION..SOURCE_SECTION + SECTIONS.len() as u32).contains(&id) => {
             set_settings_section((id - SOURCE_SECTION) as usize)?
         }
+        ADD_SUB => pick_subscription()?,
+        SUB_CONNECT | SUB_BILLING | SUB_REFRESH | SUB_DETAILS | SUB_VISIBLE | SUB_UP | SUB_DOWN
+        | SUB_REMOVE => subscription_command(id)?,
         COURSE_PICKER => show_course_picker()?,
         SAVE_COURSES => save_course_selection()?,
         DISCOVER_COURSES | REFRESH_CODEX | VERIFY_API | REFRESH_GROK => start_source_work(id),
@@ -3005,6 +3420,9 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         ADD_COURSE => show_course(None)?,
         EDIT_SOURCE => edit_selected_source()?,
         TOGGLE_SOURCE => {
+            if app().settings_section == 4 && app().busy {
+                bail!("正在更新，请稍候");
+            }
             if hwnd == app().group_window {
                 toggle_selected_group()?;
                 return Ok(());
@@ -3023,6 +3441,10 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
                     }
                     "Codex" => a.settings.accounts.codex = !a.settings.accounts.codex,
                     "Grok" => a.settings.accounts.grok = !a.settings.accounts.grok,
+                    "subscription" => {
+                        a.settings.subscriptions[i].enabled = !a.settings.subscriptions[i].enabled;
+                        a.settings.subscriptions[i].revision += 1;
+                    }
                     "syxt" => a.settings.syxt = !a.settings.syxt,
                     _ => {}
                 }
@@ -3040,16 +3462,6 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
             "codex-billing",
             "https://chatgpt.com/#settings/Subscription",
         ),
-        ACCOUNT_CODEX => show_account("Codex")?,
-        ACCOUNT_GROK => show_account("Grok")?,
-        GROK_AUTH => show_form(
-            "Grok · CLI 登录文件",
-            FormAction::GrokAuth,
-            vec![Field::new(
-                "auth.json 路径（空白使用当前用户的 .grok/auth.json）",
-                app().settings.accounts.grok_auth_file.display(),
-            )],
-        )?,
         CHAT_SETUP => {
             let selection = selection();
             let account = crate::chat_setup::selected_account(
@@ -3303,7 +3715,7 @@ unsafe fn edit_selected_source() -> Result<()> {
                 "群来自列表。点选后用「监视 / 取消」。",
             ),
             "course" => show_course(Some(i))?,
-            "Codex" | "Grok" => show_account(&kind)?,
+            "subscription" => show_subscription(Some(i), None)?,
             "public" => notify(
                 app().settings_window,
                 "可在 settings.toml 修改公开来源；启用 / 停用可直接在此操作。",
@@ -3455,16 +3867,6 @@ unsafe fn show_general() -> Result<()> {
                 if s.startup { "true" } else { "false" },
                 &[("true", "开启"), ("false", "关闭")],
             ),
-            Field::choice(
-                "自动读取 Codex 每周额度",
-                if s.accounts.codex { "true" } else { "false" },
-                &[("true", "开启"), ("false", "关闭")],
-            ),
-            Field::choice(
-                "自动读取 Grok 账户",
-                if s.accounts.grok { "true" } else { "false" },
-                &[("true", "开启"), ("false", "关闭")],
-            ),
         ],
     )
 }
@@ -3558,62 +3960,7 @@ unsafe fn show_course(index: Option<usize>) -> Result<()> {
         ],
     )
 }
-unsafe fn show_account(provider: &str) -> Result<()> {
-    let a = app();
-    let account = a
-        .accounts
-        .iter()
-        .find(|x| x.provider == provider)
-        .cloned()
-        .unwrap_or_else(|| AccountSnapshot {
-            provider: provider.into(),
-            ..Default::default()
-        });
-    show_form(
-        &format!("Sifmo · {provider} 日期"),
-        FormAction::Account(provider.into()),
-        vec![
-            Field::new("账户备注", &account.account),
-            Field::new(
-                if provider == "Codex" {
-                    "下次每周额度重置（YYYY-MM-DD HH:MM，北京时间；可留空）"
-                } else {
-                    "下次额度重置（YYYY-MM-DD HH:MM，北京时间；可留空）"
-                },
-                account
-                    .resets
-                    .first()
-                    .map(|q| Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai))
-                    .unwrap_or_default(),
-            ),
-            Field::new(
-                "会员续费 / 到期日期（YYYY-MM-DD 或 YYYY-MM-DD HH:MM）",
-                account
-                    .membership_date
-                    .as_ref()
-                    .map(|m| m.label(chrono_tz::Asia::Shanghai))
-                    .unwrap_or_default(),
-            ),
-            Field::choice(
-                "日期含义",
-                if account.membership_kind.is_empty() {
-                    "expiry"
-                } else {
-                    &account.membership_kind
-                },
-                &[("renewal", "自动续费"), ("expiry", "访问权限到期")],
-            ),
-            Field::new(
-                "会员本期开始日期（可留空）",
-                account
-                    .period_start
-                    .as_ref()
-                    .map(|m| m.label(chrono_tz::Asia::Shanghai))
-                    .unwrap_or_default(),
-            ),
-        ],
-    )
-}
+
 fn card_action(event: &Event) -> Action {
     if event.page_url().is_some() {
         Action::Open(event.id.clone())
@@ -3657,6 +4004,14 @@ unsafe fn mark_completed(id: &str) -> Result<()> {
     Ok(())
 }
 unsafe fn show_event(id: Option<String>) -> Result<()> {
+    if let Some(key) = id
+        .as_ref()
+        .and_then(|id| id.strip_prefix("subscription:"))
+        .and_then(|id| id.split(':').next())
+    {
+        return subscription_details(key);
+    }
+
     let a = app();
     let event = id
         .as_ref()
@@ -3808,14 +4163,23 @@ unsafe fn save_form() -> Result<()> {
         .collect();
     let action = form.action.clone();
     match action {
+        FormAction::PickSubscription => {
+            let provider = values[0].clone();
+            let h = a.form_window;
+            a.form_window = HWND::default();
+            a.form = None;
+            let _ = DestroyWindow(h);
+            return show_subscription(None, Some(provider));
+        }
+        FormAction::Subscription(index, provider) => {
+            save_subscription(index, &provider, &values)?;
+        }
         FormAction::General => {
             let mut s = a.settings.clone();
             s.deepseek.base_url = values[1].clone();
             s.deepseek.model = values[2].clone();
             s.hotkey = values[3].clone();
             s.startup = yes(&values[4]);
-            s.accounts.codex = yes(&values[5]);
-            s.accounts.grok = yes(&values[6]);
             s.configured = true;
             s.validate()?;
             let (mods, key) = platform::parse_hotkey(&s.hotkey)?;
@@ -3888,10 +4252,7 @@ unsafe fn save_form() -> Result<()> {
             )?;
             a.message = "连接器配置已保存".into();
         }
-        FormAction::GrokAuth => {
-            a.settings.accounts.grok_auth_file = PathBuf::from(&values[0]);
-            a.settings.save(&a.paths)?;
-        }
+
         FormAction::Course(index) => {
             let url = url::Url::parse(&values[1])?;
             let id = regex::Regex::new(r"/(?:mooc/|spoc/)?learn/([^/]+)")
@@ -3930,50 +4291,7 @@ unsafe fn save_form() -> Result<()> {
             a.settings = settings;
             refresh_course_list();
         }
-        FormAction::Account(provider) => {
-            let mut account = a
-                .accounts
-                .iter()
-                .find(|x| x.provider == provider)
-                .cloned()
-                .unwrap_or_default();
-            account.provider = provider;
-            account.account = values[0].clone();
-            account.fetched_at = Utc::now().timestamp();
-            account.stale = false;
-            if let Some(m) = input_moment(&values[1])? {
-                if m.date_only {
-                    bail!("额度重置需填写精确时间，不能将未注明时间的日期解释为零点");
-                }
-                account.resets = vec![Quota {
-                    id: "manual".into(),
-                    label: if account.provider == "Codex" {
-                        "每周额度 · 手动日期"
-                    } else {
-                        "手动日期"
-                    }
-                    .into(),
-                    resets_at: m.timestamp(chrono_tz::Asia::Shanghai)?,
-                    window_minutes: if account.provider == "Codex" {
-                        Some(CODEX_WEEKLY_WINDOW_MINUTES)
-                    } else {
-                        None
-                    },
-                    used_percent: None,
-                }];
-            } else {
-                account.resets.clear();
-            }
-            account.membership_date = input_moment(&values[2])?;
-            account.membership_kind = values[3].clone();
-            if !["renewal", "expiry"].contains(&account.membership_kind.as_str()) {
-                bail!("日期含义应为 renewal 或 expiry");
-            }
-            account.period_start = input_moment(&values[4])?;
-            a.db.account(&account)?;
-            a.accounts = a.db.accounts()?;
-            a.events = a.db.events()?;
-        }
+
         FormAction::Event(id) => {
             let mut event = id
                 .as_ref()

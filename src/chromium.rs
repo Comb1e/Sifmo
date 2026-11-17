@@ -201,12 +201,26 @@ pub(crate) fn endpoint(text: &str) -> Result<(u16, String)> {
     Ok((port, path.into()))
 }
 pub fn snapshot(paths: &Paths, url: &str, script: &str, login: bool) -> Result<Value> {
+    snapshot_named(paths, "grok-browser", url, script, login)
+}
+pub fn snapshot_named(
+    paths: &Paths,
+    profile_name: &str,
+    url: &str,
+    script: &str,
+    login: bool,
+) -> Result<Value> {
     let parsed = url::Url::parse(url)?;
-    if parsed.scheme() != "https" || parsed.host_str() != Some("grok.com") {
-        bail!("Grok 连接仅打开 grok.com 的 HTTPS 页面");
+    if parsed.scheme() != "https"
+        || !matches!(
+            parsed.host_str(),
+            Some("grok.com" | "chatgpt.com" | "claude.ai" | "github.com")
+        )
+    {
+        bail!("账户连接仅支持内置供应商的 HTTPS 页面");
     }
     // The Grok login stays in this data-directory profile across program updates.
-    let profile = paths.profile("grok-browser");
+    let profile = paths.profile(profile_name);
     fs::create_dir_all(&profile)?;
     let _lock = crate::process::UpdateLock::acquire(&profile)
         .context("Grok 浏览器正在使用，请先完成登录并关闭连接窗口")?;
@@ -293,11 +307,18 @@ pub fn snapshot(paths: &Paths, url: &str, script: &str, login: bool) -> Result<V
             let start = Instant::now();
             let mut latest = Value::Null;
             // Execute only on the account site, never on OAuth/password pages.
-            let expression = format!("location.hostname==='grok.com'?({script}):({{ready:false,login:/^(accounts\\.x\\.ai|accounts\\.google\\.com|x\\.com)$/.test(location.hostname)}})");
+            let allowed_host = url::Url::parse(url)?
+                .host_str()
+                .context("账户网址缺少主机")?
+                .to_string();
+            let expression = format!(
+                "location.hostname==={}?({script}):({{ready:false,login:!!location.hostname}})",
+                serde_json::to_string(&allowed_host)?
+            );
             while start.elapsed() < Duration::from_secs(35) {
                 let result = cdp.call(
                     "Runtime.evaluate",
-                    json!({"expression":expression,"returnByValue":true}),
+                    json!({"expression":expression,"returnByValue":true,"awaitPromise":true}),
                     Some(session),
                 )?;
                 if result.get("exceptionDetails").is_some() {

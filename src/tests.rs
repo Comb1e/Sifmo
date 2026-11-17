@@ -578,18 +578,29 @@ fn qq_refresh_leaves_other_sources_queued() {
     ));
     settings.courses[0].enabled = false;
     assert!(!sync::refresh_targets(&settings, sync::RefreshScope::Mooc));
-    settings.accounts.grok = true;
+    settings.subscriptions.push(crate::subscriptions::Entry {
+        id: "grok-test".into(),
+        provider: "grok".into(),
+        ..Default::default()
+    });
     assert!(sync::refresh_targets(
         &settings,
         sync::RefreshScope::Accounts
     ));
-    settings.accounts.grok = false;
+    settings.subscriptions[0].enabled = false;
     settings.accounts.codex = true;
+    settings.subscriptions.push(crate::subscriptions::Entry {
+        id: "codex-test".into(),
+        provider: "codex".into(),
+        ..Default::default()
+    });
     assert!(sync::refresh_targets(
         &settings,
         sync::RefreshScope::Accounts
     ));
-    settings.accounts.codex = false;
+    for entry in &mut settings.subscriptions {
+        entry.enabled = false;
+    }
     assert!(!sync::refresh_targets(
         &settings,
         sync::RefreshScope::Accounts
@@ -3235,7 +3246,7 @@ fn reopening_the_database_keeps_events_and_a_newer_file_is_not_reset() {
     assert_eq!(loaded[0].status, "completed");
     assert!(loaded[0].manually_edited);
     assert_eq!(db.accounts().unwrap()[0].account, "keep");
-    db.db.execute_batch("PRAGMA user_version=2").unwrap();
+    db.db.execute_batch("PRAGMA user_version=3").unwrap();
     drop(db);
     let error = match Store::open(&path) {
         Err(error) => error.to_string(),
@@ -3252,7 +3263,7 @@ fn reopening_the_database_keeps_events_and_a_newer_file_is_not_reset() {
     let version: i32 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!((events, accounts, version), (1, 1, 2));
+    assert_eq!((events, accounts, version), (1, 1, 3));
     drop(raw);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -3710,7 +3721,7 @@ fn saved_groups_become_accounts_without_resetting_the_database() {
         .db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     db.set_chat_cursor(
         "qq:12345:u_group",
         &crate::store::ChatCursor {
@@ -3961,14 +3972,15 @@ fn settings_pages_refresh_one_section_at_a_time() {
     assert_eq!(ui::section_commands(1)[0], (refresh, "刷新微信"));
     assert_eq!(ui::section_commands(2)[0], (refresh, "刷新 QQ"));
     assert_eq!(ui::section_commands(3)[0], (refresh, "刷新课程"));
-    assert_eq!(ui::section_commands(4)[0], (refresh, "刷新账户"));
+    assert!(ui::section_commands(4).contains(&(refresh, "刷新全部")));
     assert_eq!(ui::section_commands(5)[0], (refresh, "刷新公开活动"));
     let accounts: Vec<_> = ui::section_commands(4)
         .iter()
         .map(|(_, label)| *label)
         .collect();
-    assert!(accounts.contains(&"读取 Codex 每周额度"));
-    assert!(accounts.contains(&"读取 Grok 重置时间"));
+    assert!(accounts.contains(&"添加订阅"));
+    assert!(accounts.contains(&"读取所选"));
+    assert!(!accounts.iter().any(|s| s.contains("手动日期")));
     assert_eq!(
         ui::section_commands(6)
             .iter()

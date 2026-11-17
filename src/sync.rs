@@ -156,20 +156,27 @@ pub(crate) fn refresh_reporting(
         }
     }
     if matches!(scope, RefreshScope::All | RefreshScope::Accounts) {
-        if settings.accounts.codex {
-            store_account(
-                &mut db,
-                "Codex",
-                crate::accounts::codex(settings, paths),
-                &mut report,
-            )?;
-        }
-        if settings.accounts.grok {
-            store_account(&mut db, "Grok", crate::accounts::grok(paths), &mut report)?;
+        for entry in settings
+            .subscriptions
+            .iter()
+            .filter(|e| e.enabled && !e.archived)
+        {
+            if let Err(e) = crate::subscriptions::refresh_one(entry, paths) {
+                report.failures.push(format!("{}: {e}", entry.name()));
+            }
+            progress();
         }
     }
     if settings.syxt && matches!(scope, RefreshScope::All | RefreshScope::Syxt) {
         record_syxt(&mut db, crate::syxt::collect(paths), &mut report)?;
+    }
+    if scope == RefreshScope::Accounts {
+        phase.transition(Phase::Committing)?;
+        db.set_meta("phase", "Committing")?;
+        phase.transition(Phase::Idle)?;
+        db.set_meta("phase", "Idle")?;
+        paths.clean_tmp()?;
+        return Ok(report);
     }
     phase.transition(Phase::Extracting)?;
     db.set_meta("phase", "Extracting")?;
@@ -238,7 +245,10 @@ pub(crate) fn refresh_targets(settings: &Settings, scope: RefreshScope) -> bool 
             .iter()
             .any(|g| g.enabled && g.provider == "qq"),
         RefreshScope::Mooc => settings.courses.iter().any(|c| c.enabled),
-        RefreshScope::Accounts => settings.accounts.codex || settings.accounts.grok,
+        RefreshScope::Accounts => settings
+            .subscriptions
+            .iter()
+            .any(|e| e.enabled && !e.archived),
         RefreshScope::Public => settings.public_sources.iter().any(|p| p.enabled),
         RefreshScope::Syxt => settings.syxt,
     }
@@ -531,40 +541,6 @@ fn sync_mooc_completion(db: &Store) -> Result<()> {
     for (event, status) in events.iter().zip(previous) {
         if event.status != status {
             db.save_generated(event)?;
-        }
-    }
-    Ok(())
-}
-fn store_account(
-    db: &mut Store,
-    provider: &str,
-    result: anyhow::Result<AccountSnapshot>,
-    report: &mut Report,
-) -> Result<()> {
-    match result {
-        Ok(mut a) => {
-            if let Some(old) = db
-                .accounts()?
-                .into_iter()
-                .find(|old| old.provider == provider)
-            {
-                if a.membership_date.is_none() {
-                    a.membership_date = old.membership_date;
-                    a.membership_kind = old.membership_kind;
-                    a.period_start = old.period_start;
-                }
-            }
-            db.account(&a)?;
-            db.status(provider, "Ok", "已读取账户快照")?;
-        }
-        Err(e) => {
-            let message = e.to_string();
-            db.status(provider, failure_state(&message), &message)?;
-            report.failures.push(format!("{provider}: {e}"));
-            if let Some(mut a) = db.accounts()?.into_iter().find(|a| a.provider == provider) {
-                a.stale = true;
-                db.account(&a)?;
-            }
         }
     }
     Ok(())

@@ -5,6 +5,68 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const script = fs.readFileSync('assets/mooc_courses.js', 'utf8');
 const row = (id, term) => ({id, name: '测试课程', schoolPanel: {shortName: 'TEST'}, termPanel: {id: term}});
+const billingScript = fs.readFileSync('assets/subscription.js', 'utf8');
+async function billing(host, replies, account = 'selected') {
+  const calls = [];
+  const result = await vm.runInNewContext(billingScript, {
+    location:{hostname:host,href:`https://${host}/settings/billing`},
+    __sifmoBillingAccount:account,
+    fetch:async (url,options) => {
+      calls.push([url,options]);
+      const value = typeof replies === 'function' ? replies(url,calls.length) : replies[url];
+      return {ok:value !== undefined,status:value === undefined ? 503 : 200,json:async()=>value};
+    }
+  });
+  return {result,calls};
+}
+
+test('ChatGPT billing binds the selected workspace and distinguishes renewal and expiry', async () => {
+  const replies = {
+    '/api/auth/session':{accessToken:'fixture',user:{email:'a@example.test'}},
+    '/backend-api/accounts/check/v4-2023-04-27':{accounts:{selected:{account:{account_id:'selected'}}}},
+    '/backend-api/subscriptions':{active_until:'2030-12-01T00:00:00Z',will_renew:false}
+  };
+  const {result,calls} = await billing('chatgpt.com',replies);
+  assert.equal(result.expires_at,'2030-12-01T00:00:00Z');
+  assert.equal(result.renews_at,null);
+  assert.equal(calls.at(-1)[1].headers['ChatGPT-Account-Id'],'selected');
+  replies['/backend-api/subscriptions'].will_renew = true;
+  assert.equal((await billing('chatgpt.com',replies)).result.renews_at,'2030-12-01T00:00:00Z');
+  replies['/backend-api/accounts/check/v4-2023-04-27'].accounts = {};
+  const rejected = await billing('chatgpt.com',replies);
+  assert.equal(rejected.result.ready,false);
+  assert.equal(rejected.calls.length,2);
+});
+
+test('Claude scheduled expiry takes precedence; date-only precision and explicit empty are retained', async () => {
+  const replies = {
+    '/api/account':{uuid:'alice',memberships:[{organization:{uuid:'selected'}}]},
+    '/api/organizations/selected/subscription_details':{status:'active',plan_ending_at:null,plan_ending_before:'2030-12-01',next_charge_at:null,next_charge_date:'2030-11-30'}
+  };
+  const {result} = await billing('claude.ai',replies);
+  assert.equal(result.ready,true);
+  assert.equal(result.expires_at,'2030-12-01');
+  assert.equal(result.renews_at,null);
+  const dates = replies['/api/organizations/selected/subscription_details'];
+  dates.plan_ending_before = null;
+  assert.equal((await billing('claude.ai',replies)).result.renews_at,'2030-11-30');
+  dates.next_charge_date = null;
+  assert.equal((await billing('claude.ai',replies)).result.ready,true);
+  delete dates.plan_ending_at;
+  assert.equal((await billing('claude.ai',replies)).result.ready,false);
+});
+
+test('billing collection rejects changed principals, foreign organizations and unavailable responses', async () => {
+  let reads = 0;
+  const {result} = await billing('claude.ai',url => {
+    if (url === '/api/account') return {uuid:++reads === 1 ? 'alice' : 'bob',memberships:[{organization:{uuid:'selected'}}]};
+    return {status:'active',plan_ending_at:null,plan_ending_before:null,next_charge_at:null,next_charge_date:null};
+  });
+  assert.equal(result.ready,false);
+  assert.equal((await billing('claude.ai',{'/api/account':{uuid:'alice',memberships:[]}})).calls.length,1);
+  assert.equal((await billing('chatgpt.com',{})).result.ready,false);
+  assert.equal((await billing('example.test',{})).calls.length,0);
+});
 async function collect(reply, csrf = 'fixture') {
   const calls = [];
   const context = vm.createContext({window: {__sifmoCsrf: csrf}, document: {body: {innerText: csrf ? '个人中心 我的课程' : '请先登录'}},

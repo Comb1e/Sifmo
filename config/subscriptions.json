@@ -1,0 +1,29 @@
+{
+  "reference_revision": "d243d970af87e13a243b005d6af73d0375050486",
+  "card_height": 78,
+  "card_gap": 6,
+  "visible_cards": 3,
+  "copilot_client_id": "Iv1.b507a08c87ecfe98",
+  "providers": [
+    {"id":"codex","name":"Codex","kind":"official","base":"https://chatgpt.com","billing":"https://chatgpt.com/#settings/Billing"},
+    {"id":"grok","name":"Grok","kind":"official","base":"https://grok.com","billing":"https://grok.com/?_s=billing"},
+    {"id":"claude","name":"Claude","kind":"official","base":"https://api.anthropic.com","billing":"https://claude.ai/settings/billing"},
+    {"id":"gemini","name":"Gemini","kind":"official","base":"https://cloudcode-pa.googleapis.com","billing":""},
+    {"id":"agy","name":"Antigravity","kind":"official","base":"https://cloudcode-pa.googleapis.com","billing":""},
+    {"id":"copilot","name":"GitHub Copilot","kind":"official","base":"https://api.github.com","billing":"https://github.com/settings/billing"},
+    {"id":"kimi","name":"Kimi Coding","kind":"plan","base":"https://api.kimi.com","billing":""},
+    {"id":"zhipu","name":"GLM / Z.ai","kind":"plan","base":"https://open.bigmodel.cn","billing":""},
+    {"id":"zhipu_team","name":"GLM Team","kind":"plan","base":"https://open.bigmodel.cn","billing":""},
+    {"id":"minimax","name":"MiniMax","kind":"plan","base":"https://api.minimaxi.com","billing":""},
+    {"id":"zenmux","name":"ZenMux","kind":"plan","base":"https://zenmux.ai/api/v1/management/subscription/detail","billing":""},
+    {"id":"volcengine","name":"火山方舟","kind":"plan","base":"https://ark.cn-beijing.volces.com/api/plan","billing":""},
+    {"id":"opencode_go","name":"OpenCode Go","kind":"plan","base":"https://opencode.ai","billing":""},
+    {"id":"command_code","name":"Command Code","kind":"plan","base":"https://api.commandcode.ai","billing":""},
+    {"id":"ollama_cloud","name":"Ollama Cloud","kind":"plan","base":"https://ollama.com","billing":""},
+    {"id":"deepseek","name":"DeepSeek","kind":"balance","base":"https://api.deepseek.com","billing":""},
+    {"id":"stepfun","name":"阶跃星辰","kind":"balance","base":"https://api.stepfun.com","billing":""},
+    {"id":"siliconflow","name":"硅基流动","kind":"balance","base":"https://api.siliconflow.cn","billing":""},
+    {"id":"openrouter","name":"OpenRouter","kind":"balance","base":"https://openrouter.ai","billing":""},
+    {"id":"novita","name":"Novita AI","kind":"balance","base":"https://api.novita.ai","billing":""}
+  ]
+}

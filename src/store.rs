@@ -18,11 +18,21 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(10))?;
         // A newer calendar may have added columns. Opening it here must not rewrite or empty the file.
         let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 1 {
+        if version > 2 {
             bail!("这份数据由更新的日历写入。请用该版本打开；现有日程和登录数据不会重置");
         }
+        if version == 1 {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let backups = parent.join("backups");
+                std::fs::create_dir_all(&backups)?;
+                let backup = backups.join("subscriptions-v1.sqlite");
+                if !backup.exists() {
+                    db.execute("VACUUM INTO ?", [backup.to_string_lossy().as_ref()])?;
+                }
+            }
+        }
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,scope TEXT NOT NULL,hash TEXT NOT NULL,body TEXT NOT NULL,analyzed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,body TEXT NOT NULL,manual INTEGER NOT NULL DEFAULT 0);
@@ -30,11 +40,13 @@ impl Store {
             CREATE TABLE IF NOT EXISTS checkpoints(scope TEXT PRIMARY KEY,stamp INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS chat_cursor(scope TEXT PRIMARY KEY,covered_through INTEGER NOT NULL,pending_before INTEGER,held_through INTEGER);
             CREATE TABLE IF NOT EXISTS accounts(provider TEXT PRIMARY KEY,body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS attachment_cache(hash TEXT PRIMARY KEY,text TEXT NOT NULL);",
         )?;
-        if version < 1 {
-            db.execute_batch("PRAGMA user_version=1")?;
+        if version < 2 {
+            db.execute_batch("PRAGMA user_version=2")?;
         }
+        db.execute_batch("COMMIT")?;
         Ok(Self { db })
     }
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -322,6 +334,159 @@ impl Store {
                 Ok(account)
             })
             .collect()
+    }
+    pub fn subscriptions(&self) -> Result<Vec<crate::subscriptions::Snapshot>> {
+        let mut q = self
+            .db
+            .prepare("SELECT body FROM subscriptions ORDER BY id")?;
+        let bodies = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        bodies
+            .into_iter()
+            .map(|s| Ok(serde_json::from_str(&s)?))
+            .collect()
+    }
+    pub fn migrate_subscription(
+        &self,
+        entry: &crate::subscriptions::Entry,
+        snapshot: &crate::subscriptions::Snapshot,
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO subscriptions VALUES(?,?)",
+            params![entry.id, serde_json::to_string(snapshot)?],
+        )?;
+        if inserted > 0 {
+            let name = crate::subscriptions::provider(&entry.provider)?
+                .name
+                .clone();
+            let prefixes = [
+                format!("account:{name}:{}:", snapshot.identity),
+                format!("membership:{name}:{}:", snapshot.identity),
+            ];
+            for mut event in self
+                .events()?
+                .into_iter()
+                .filter(|e| !e.manually_edited && prefixes.iter().any(|p| e.id.starts_with(p)))
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO meta VALUES(?,?)",
+                    params![
+                        format!("legacy-event:{}", event.id),
+                        serde_json::to_string(&event)?
+                    ],
+                )?;
+                event.status = "dismissed".into();
+                tx.execute(
+                    "UPDATE events SET body=? WHERE id=?",
+                    params![serde_json::to_string(&event)?, event.id],
+                )?;
+            }
+            for event in snapshot.events(entry) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO events VALUES(?,?,0)",
+                    params![event.id, serde_json::to_string(&event)?],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn commit_subscription(
+        &self,
+        entry: &crate::subscriptions::Entry,
+        snapshot: &crate::subscriptions::Snapshot,
+    ) -> Result<()> {
+        let mut snapshot = snapshot.clone();
+        if self.subscriptions()?.iter().any(|s| {
+            s.entry_id == entry.id
+                && s.revision == snapshot.revision
+                && !s.identity.is_empty()
+                && (s.identity != snapshot.identity
+                    || (!s.account_id.is_empty() && s.account_id != snapshot.account_id))
+        }) {
+            bail!("NeedsLogin: 凭据账户已改变，请编辑连接后重新绑定；已保留原账户日期");
+        }
+        if let Some(old) = self.subscriptions()?.into_iter().find(|s| {
+            s.entry_id == entry.id
+                && s.identity == snapshot.identity
+                && s.account_id == snapshot.account_id
+                && s.revision == snapshot.revision
+        }) {
+            if !snapshot.membership.verified {
+                let reason = snapshot.membership.unavailable.clone();
+                snapshot.membership = old.membership;
+                snapshot.membership.unavailable = reason;
+            }
+        }
+        let events = snapshot.events(entry);
+        let prefix = format!("subscription:{}:", entry.id);
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO subscriptions VALUES(?,?)",
+            params![entry.id, serde_json::to_string(&snapshot)?],
+        )?;
+        // Superseded automatic future dates disappear; historical observations remain.
+        let now = chrono::Utc::now().timestamp();
+        for mut e in self.events()?.into_iter().filter(|e| {
+            e.id.starts_with(&prefix) && !e.manually_edited && !events.iter().any(|n| n.id == e.id)
+        }) {
+            if e.sort_time() >= now {
+                e.status = "dismissed".into();
+                tx.execute(
+                    "UPDATE events SET body=? WHERE id=?",
+                    params![serde_json::to_string(&e)?, e.id],
+                )?;
+            }
+        }
+        for event in events {
+            event.validate()?;
+            tx.execute("INSERT INTO events VALUES(?,?,0) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE events.manual=0",params![event.id,serde_json::to_string(&event)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn fail_subscription(
+        &self,
+        entry: &crate::subscriptions::Entry,
+        state: &str,
+        message: &str,
+    ) -> Result<()> {
+        let mut s = self
+            .subscriptions()?
+            .into_iter()
+            .find(|s| s.entry_id == entry.id)
+            .unwrap_or_default();
+        s.entry_id = entry.id.clone();
+        s.stale = true;
+        s.state = state.into();
+        s.message = message.into();
+        self.db.execute(
+            "INSERT OR REPLACE INTO subscriptions VALUES(?,?)",
+            params![entry.id, serde_json::to_string(&s)?],
+        )?;
+        self.status(&entry.scope(), state, message)
+    }
+    pub fn reset_subscription(&self, id: &str) -> Result<()> {
+        // Keep the historical snapshot in meta; never show another connection's dates.
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("INSERT OR REPLACE INTO meta SELECT 'archived-subscription:'||id,body FROM subscriptions WHERE id=?",[id])?;
+        tx.execute("DELETE FROM subscriptions WHERE id=?", [id])?;
+        let prefix = format!("subscription:{id}:");
+        for mut event in self.events()?.into_iter().filter(|e| {
+            e.id.starts_with(&prefix)
+                && !e.manually_edited
+                && e.sort_time() >= chrono::Utc::now().timestamp()
+        }) {
+            event.status = "dismissed".into();
+            tx.execute(
+                "UPDATE events SET body=? WHERE id=?",
+                params![serde_json::to_string(&event)?, event.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     pub fn attachment(&self, h: &str) -> Result<Option<String>> {
         Ok(self

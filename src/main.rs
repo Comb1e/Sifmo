@@ -14,6 +14,7 @@ mod model;
 mod platform;
 mod process;
 mod store;
+mod subscriptions;
 mod sync;
 mod syxt;
 #[cfg(test)]
@@ -105,22 +106,20 @@ fn run() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
-        Some("--refresh-codex") => {
-            let mut settings = config::Settings::load(&paths)?;
-            if !settings.accounts.codex_executable.is_file() {
-                settings.accounts.codex_executable = accounts::default_codex_executable();
-            }
+        Some("--refresh-codex") => refresh_subscription_provider(&paths, "codex"),
+        Some("--refresh-subscription") => {
+            let id = args
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("请指定订阅标识"))?;
+            let settings = config::Settings::load(&paths)?;
+            let entry = settings
+                .subscriptions
+                .iter()
+                .find(|e| &e.id == id && !e.archived)
+                .ok_or_else(|| anyhow::anyhow!("未找到订阅"))?;
             let _lock = process::UpdateLock::acquire(&paths.root)?;
-            let account = accounts::codex(&settings, &paths)?;
-            let db = store::Store::open(&paths.db())?;
-            db.account(&account)?;
-            db.status("Codex", "Ok", "已读取每周额度；五小时窗口不显示")?;
-            settings.accounts.codex = true;
-            settings.save(&paths)?;
-            println!(
-                "{}",
-                serde_json::json!({"provider":"Codex","weekly_resets":account.resets.iter().map(|q| model::Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai)).collect::<Vec<_>>()})
-            );
+            subscriptions::refresh_one(entry, &paths)?;
+            println!("{}", serde_json::json!({"ok":true,"subscription":id}));
             Ok(())
         }
         Some("--refresh-syxt") => {
@@ -129,29 +128,14 @@ fn run() -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"todos": count}));
             Ok(())
         }
-        Some("--refresh-grok") => {
-            let _lock = process::UpdateLock::acquire(&paths.root)?;
-            let account = accounts::grok(&paths)?;
-            let db = store::Store::open(&paths.db())?;
-            db.account(&account)?;
-            db.status("Grok", "Ok", "已读取账户返回的重置时间")?;
-            let mut settings = config::Settings::load(&paths)?;
-            settings.accounts.grok = true;
-            settings.save(&paths)?;
-            println!(
-                "{}",
-                serde_json::json!({"provider":"Grok","resets":account.resets.iter()
-                .map(|q| model::Moment::instant(q.resets_at).label(chrono_tz::Asia::Shanghai)).collect::<Vec<_>>() })
-            );
-            Ok(())
-        }
+        Some("--refresh-grok") => refresh_subscription_provider(&paths, "grok"),
         Some("--check") => {
             let settings = config::Settings::load(&paths)?;
             settings.validate()?;
             let db = store::Store::open(&paths.db())?;
             println!(
                 "{}",
-                serde_json::json!({"ok":true,"data_dir":paths.root,"events":db.events()?.len(),"configured":settings.configured,"statuses":db.statuses()?})
+                serde_json::json!({"ok":true,"data_dir":paths.root,"events":db.events()?.len(),"configured":settings.configured,"subscriptions":settings.subscriptions.iter().filter(|e|!e.archived).count(),"subscription_reference":subscriptions::registry().reference_revision,"statuses":db.statuses()?})
             );
             Ok(())
         }
@@ -175,6 +159,41 @@ fn run() -> anyhow::Result<()> {
     }
 }
 
+fn refresh_subscription_provider(paths: &config::Paths, provider: &str) -> anyhow::Result<()> {
+    let _lock = process::UpdateLock::acquire(&paths.root)?;
+    let mut settings = config::Settings::load(paths)?;
+    if !settings
+        .subscriptions
+        .iter()
+        .any(|e| e.provider == provider && !e.archived)
+    {
+        settings.subscriptions.push(subscriptions::Entry {
+            id: format!("legacy-{provider}"),
+            provider: provider.into(),
+            ..Default::default()
+        });
+        settings.subscriptions_migrated = true;
+        settings.save(paths)?;
+    }
+    let mut failures = Vec::new();
+    for entry in settings
+        .subscriptions
+        .iter()
+        .filter(|e| e.provider == provider && !e.archived)
+    {
+        if let Err(e) = subscriptions::refresh_one(entry, paths) {
+            failures.push(format!("{}: {e}", entry.name()));
+        }
+    }
+    println!(
+        "{}",
+        serde_json::json!({"provider":provider,"failures":failures})
+    );
+    if !failures.is_empty() {
+        anyhow::bail!("部分账户读取失败；缓存已保留");
+    }
+    Ok(())
+}
 fn preserve_account_logins(
     paths: &config::Paths,
     mut settings: config::Settings,

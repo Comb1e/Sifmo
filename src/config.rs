@@ -69,6 +69,10 @@ pub struct Settings {
     pub courses: Vec<Course>,
     #[serde(default)]
     pub accounts: Accounts,
+    #[serde(default)]
+    pub subscriptions: Vec<crate::subscriptions::Entry>,
+    #[serde(default)]
+    pub subscriptions_migrated: bool,
     /// 思源学堂 2.0 todos through WebVPN. Missing settings stay enabled.
     #[serde(default = "default_syxt")]
     pub syxt: bool,
@@ -315,6 +319,16 @@ impl Settings {
             .iter()
             .filter(|id| id.starts_with("mooc:"))
             .collect();
+        if let Some(id) = event
+            .source_ids
+            .iter()
+            .find_map(|id| id.strip_prefix("subscription:"))
+        {
+            return self
+                .subscriptions
+                .iter()
+                .any(|entry| entry.id == id && entry.enabled && !entry.archived);
+        }
         let mooc_visible = mooc.is_empty()
             || mooc.iter().any(|id| {
                 self.courses
@@ -350,12 +364,13 @@ impl Settings {
             return Ok(s);
         }
         let mut s: Self = toml::from_str(&fs::read_to_string(paths.settings())?)?;
+        let migrated = crate::subscriptions::migrate_settings(&mut s, paths)?;
         let before = s.chat_accounts.len();
         s.adopt_accounts_from_groups();
         let synced = s.sync_accounts_to_groups();
         let sources = s.merge_default_public_sources();
         s.validate()?;
-        if s.chat_accounts.len() > before || synced || sources {
+        if s.chat_accounts.len() > before || synced || sources || migrated {
             s.save(paths)?;
         }
         Ok(s)
@@ -434,6 +449,13 @@ impl Settings {
         changed
     }
     pub fn validate(&self) -> Result<()> {
+        let mut subscription_ids = std::collections::HashSet::new();
+        for entry in &self.subscriptions {
+            entry.validate()?;
+            if !subscription_ids.insert(&entry.id) {
+                bail!("订阅标识重复");
+            }
+        }
         if !(100..=900).contains(&self.theme.font_weight) {
             bail!("字体粗细应为 100–900");
         }

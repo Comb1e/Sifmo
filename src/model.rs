@@ -531,6 +531,7 @@ impl Phase {
             (&self, &next),
             (Self::Idle, Self::Collecting)
                 | (Self::Collecting, Self::Extracting)
+                | (Self::Collecting, Self::Committing)
                 | (Self::Extracting, Self::Committing)
                 | (Self::Committing, Self::Idle)
         ) {
