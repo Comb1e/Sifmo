@@ -266,7 +266,7 @@ struct App {
     form: Option<Form>,
     events: Vec<Event>,
     subscriptions: Vec<crate::subscriptions::Snapshot>,
-    subscription_scroll: i32,
+    first_subscription: usize,
     subscription_area: RECT,
     hits: HashMap<isize, Vec<Hit>>,
     selected: NaiveDate,
@@ -717,7 +717,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             form: None,
             events,
             subscriptions,
-            subscription_scroll: 0,
+            first_subscription: 0,
             subscription_area: RECT::default(),
             hits: HashMap::new(),
             selected: today(),
@@ -996,15 +996,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let r = a.subscription_area;
                 if point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
                 {
-                    let registry = crate::subscriptions::registry();
                     let steps = if delta.abs() < 120 {
                         delta.signum()
                     } else {
                         delta / 120
                     };
-                    a.subscription_scroll = (a.subscription_scroll
-                        - steps * (registry.card_height + registry.card_gap))
-                        .max(0);
+                    a.first_subscription =
+                        a.first_subscription.saturating_add_signed(-steps as isize);
                 } else {
                     a.scroll = (a.scroll - delta / 4).max(0);
                 }
@@ -1553,16 +1551,11 @@ unsafe fn paint_subscriptions(
         .cloned()
         .collect();
     let registry = crate::subscriptions::registry();
-    let stride = registry.card_height + registry.card_gap;
-    let count = entries.len().min(registry.visible_cards) as i32;
-    let height = if count == 0 {
-        38
-    } else {
-        count * stride - registry.card_gap
-    };
-    let area = rect(16, top, width - 32, height, s);
-    app().subscription_area = area;
     if entries.is_empty() {
+        let height = theme.buttons.height;
+        let area = rect(16, top, width - 32, height, s);
+        app().first_subscription = 0;
+        app().subscription_area = area;
         button(
             dc,
             "添加订阅 / 余额",
@@ -1574,17 +1567,15 @@ unsafe fn paint_subscriptions(
         );
         return top + height;
     }
-    app().subscription_scroll = app()
-        .subscription_scroll
-        .min(((entries.len() as i32 - count) * stride).max(0));
-    let saved = SaveDC(dc);
-    let _ = IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    let count = entries.len().min(registry.visible_cards);
+    let max_offset = entries.len() - count;
+    let first = app().first_subscription.min(max_offset);
+    app().first_subscription = first;
     let now = Utc::now().timestamp();
-    for (i, entry) in entries.iter().enumerate() {
-        let y = top + i as i32 * stride - app().subscription_scroll;
-        let r = rect(16, y, width - 32, registry.card_height, s);
-        if r.bottom <= area.top || r.top >= area.bottom {
-            continue;
+    let mut y = top;
+    for (i, entry) in entries[first..first + count].iter().enumerate() {
+        if i != 0 {
+            y += registry.card_gap;
         }
         let snapshot = app()
             .subscriptions
@@ -1595,6 +1586,13 @@ unsafe fn paint_subscriptions(
                 state: "NeedsSetup".into(),
                 ..Default::default()
             });
+        let balance_only = entry.balance_only(&snapshot);
+        let height = if balance_only {
+            registry.balance_card_height
+        } else {
+            registry.card_height
+        };
+        let r = rect(16, y, width - 32, height, s);
         rounded(dc, r, color(&theme.card), s);
         line_text(
             dc,
@@ -1605,60 +1603,62 @@ unsafe fn paint_subscriptions(
             true,
             s,
         );
+        let mut summary = snapshot.summary(now);
+        if balance_only && snapshot.stale && !snapshot.metrics.is_empty() {
+            summary.push_str(" · 缓存");
+        }
         line_text(
             dc,
-            &snapshot.summary(now),
+            &summary,
             rect(width - 140, y + 8, 115, 20, s),
             11,
             color(&theme.blue),
             true,
             s,
         );
-        line_text(
-            dc,
-            &format!(
-                "{}{}",
-                snapshot.reset_line(now),
-                if snapshot.stale { " · 缓存" } else { "" }
-            ),
-            rect(27, y + 30, width - 54, 19, s),
-            11,
-            color(&theme.blue),
-            false,
-            s,
-        );
-        line_text(
-            dc,
-            &snapshot.membership_line(
-                crate::subscriptions::provider(&entry.provider).is_ok_and(|p| p.kind == "balance"),
-            ),
-            rect(27, y + 52, width - 54, 19, s),
-            11,
-            color(&theme.text),
-            false,
-            s,
-        );
-        if let Some(hit) = visible_hit(r, area.top, area.bottom) {
-            hits.push(Hit {
-                rect: hit,
-                action: Action::Subscription(entry.id.clone()),
-            });
+        if !balance_only {
+            let mut reset = snapshot.reset_line(now);
+            if snapshot.stale {
+                reset.push_str(" · 缓存");
+            }
+            line_text(
+                dc,
+                &reset,
+                rect(27, y + 30, width - 54, 19, s),
+                11,
+                color(&theme.blue),
+                false,
+                s,
+            );
+            line_text(
+                dc,
+                &snapshot.membership_line(),
+                rect(27, y + 52, width - 54, 19, s),
+                11,
+                color(&theme.text),
+                false,
+                s,
+            );
         }
+        hits.push(Hit {
+            rect: r,
+            action: Action::Subscription(entry.id.clone()),
+        });
+        y += height;
     }
-    let _ = RestoreDC(dc, saved);
-    if entries.len() > registry.visible_cards {
-        let track = height - 10;
-        let thumb = (track * registry.visible_cards as i32 / entries.len() as i32).max(12);
-        let range = ((entries.len() as i32 - count) * stride).max(1);
-        let y = top + 5 + (track - thumb) * app().subscription_scroll / range;
+    app().subscription_area = rect(16, top, width - 32, y - top, s);
+    if max_offset > 0 {
+        let track = y - top - 10;
+        let thumb = (track * count as i32 / entries.len() as i32).max(12);
+        let thumb_top = top + 5 + (track - thumb) * first as i32 / max_offset as i32;
         rounded(
             dc,
-            rect(width - 21, y, 3, thumb, s),
+            rect(width - 21, thumb_top, 3, thumb, s),
             color(&theme.lavender),
             s,
         );
     }
-    top + height
+    y
 }
 
 unsafe fn pick_subscription() -> Result<()> {

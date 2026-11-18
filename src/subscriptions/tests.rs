@@ -11,6 +11,7 @@ fn registry_is_complete_and_unique() {
     let ids: std::collections::HashSet<_> = r.providers.iter().map(|p| &p.id).collect();
     assert_eq!(ids.len(), 20);
     assert!(r.card_height * 2 + r.card_gap <= 234 * 3 / 4);
+    assert_eq!(r.balance_card_height, 34);
 }
 #[test]
 fn grok_expiry_is_not_a_reset_or_renewal() {
@@ -426,6 +427,82 @@ fn placeholder_resets_and_real_billing_periods_stay_distinct() {
 }
 
 #[test]
+fn weekly_cards_show_whole_hours_and_keep_elapsed_resets() {
+    let mut s = snapshot("weekly", "alice");
+    let at = s.metrics[0].resets_at.unwrap();
+    s.metrics[0].window_minutes = Some(CODEX_WEEKLY_WINDOW_MINUTES);
+    for (now, label) in [
+        (at - 36 * 3600 - 1, "周重置  还剩 36 h"),
+        (at - 3600, "周重置  还剩 1 h"),
+        (at - 3599, "周重置  还剩 <1 h"),
+        (at, "周重置已过"),
+        (at + 1, "周重置已过"),
+    ] {
+        assert_eq!(s.reset_line(now), label);
+    }
+    s.metrics[0].window_minutes = Some(300);
+    assert_eq!(
+        s.reset_line(at - 3599),
+        format!(
+            "重置  {}",
+            Moment::instant(at).label(chrono_tz::Asia::Shanghai)
+        )
+    );
+    s.metrics[0].window_minutes = None;
+    assert_eq!(s.reset_line(at - 3599), "周重置  还剩 <1 h");
+    s.metrics[0].resets_at = None;
+    s.metrics[0].reset_date = Some(Moment {
+        value: "2030-12-01".into(),
+        date_only: true,
+    });
+    assert_eq!(s.reset_line(at - 3599), "周重置  2030-12-01");
+}
+
+#[test]
+fn renewal_uses_the_beijing_calendar_day_and_expiry_keeps_its_time() {
+    let mut s = snapshot("renewal", "alice");
+    let renews_at = Moment {
+        value: "2030-11-30T16:09:44Z".into(),
+        date_only: false,
+    };
+    s.membership.renews_at = Some(renews_at.clone());
+    s.membership.expires_at = None;
+    assert_eq!(s.membership_line(), "续费  2030-12-01");
+    assert!(details(&entry("renewal"), &s).contains("自动续费：2030-12-01\n"));
+    assert_eq!(s.membership.renews_at, Some(renews_at.clone()));
+    s.membership.expires_at = Some(renews_at);
+    s.membership.unavailable = "timeout".into();
+    assert_eq!(s.membership_line(), "到期  2030-12-01 00:09:44 · 缓存");
+}
+
+#[test]
+fn pure_balance_cards_and_details_omit_billing_fields() {
+    let mut entry = entry("cash");
+    entry.provider = "deepseek".into();
+    assert!(entry.balance_only(&Snapshot::default()));
+    let s = readers::parse(
+        "deepseek",
+        &json!({"balance_infos":[{"currency":"CNY","total_balance":"0"}]}),
+    )
+    .unwrap();
+    assert!(entry.balance_only(&s));
+    let body = details(&entry, &s);
+    assert!(body.contains("余额：0.00 CNY"));
+    for label in ["重置", "访问到期", "自动续费", "会员"] {
+        assert!(!body.contains(label), "{body}");
+    }
+
+    entry.provider = "zhipu".into();
+    assert!(entry.balance_only(&s));
+    let mut plan = s;
+    plan.metrics[0].resets_at = Some(1922313600);
+    assert!(!entry.balance_only(&plan));
+    plan.metrics[0].resets_at = None;
+    plan.membership.renews_at = Some(Moment::instant(1922313600));
+    assert!(!entry.balance_only(&plan));
+}
+
+#[test]
 fn card_date_text_fits_at_four_dpi_scales_without_smaller_fonts() {
     use windows::{
         core::PCWSTR,
@@ -454,7 +531,8 @@ fn card_date_text_fits_at_four_dpi_scales_without_smaller_fonts() {
             );
             let old = SelectObject(dc, font.into());
             for text in [
-                "周重置已过  2030-12-31 23:59 · 缓存",
+                "周重置  还剩 168 h · 缓存",
+                "续费  2030-12-31",
                 "到期  2030-12-31 23:59 · 缓存",
             ] {
                 let mut extent = SIZE::default();

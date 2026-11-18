@@ -14,6 +14,7 @@ mod tests;
 pub struct Registry {
     pub reference_revision: String,
     pub card_height: i32,
+    pub balance_card_height: i32,
     pub card_gap: i32,
     pub visible_cards: usize,
     pub copilot_client_id: String,
@@ -93,6 +94,22 @@ impl Entry {
     pub fn scope(&self) -> String {
         format!("subscription:{}", self.id)
     }
+    pub fn balance_only(&self, snapshot: &Snapshot) -> bool {
+        // GLM can fall back to a currency balance even though it is configured as a plan.
+        provider(&self.provider).is_ok_and(|p| p.kind == "balance")
+            || (snapshot.membership.renews_at.is_none()
+                && snapshot.membership.expires_at.is_none()
+                && !snapshot.metrics.is_empty()
+                && snapshot.metrics.iter().all(|m| {
+                    matches!(m.unit.as_str(), "CNY" | "USD")
+                        && m.remaining.is_some()
+                        && m.total.is_none()
+                        && m.used_percent.is_none()
+                        && !m.unlimited
+                        && m.resets_at.is_none()
+                        && m.reset_date.is_none()
+                }))
+    }
     pub fn profile(&self) -> String {
         if self.billing_profile.is_empty() {
             format!("subscription-{}", self.id)
@@ -161,6 +178,12 @@ impl Metric {
         self.resets_at
             .map(Moment::instant)
             .or_else(|| self.reset_date.clone())
+    }
+    fn weekly(&self) -> bool {
+        self.window_minutes.map_or_else(
+            || matches!(self.id.as_str(), "weekly" | "每周"),
+            |minutes| minutes == CODEX_WEEKLY_WINDOW_MINUTES,
+        )
     }
     fn elapsed(&self, now: i64) -> bool {
         if let Some(date) = &self.reset_date {
@@ -237,13 +260,22 @@ impl Snapshot {
     pub fn reset_line(&self, now: i64) -> String {
         self.reset(now)
             .map(|m| {
+                if m.weekly() {
+                    if m.elapsed(now) {
+                        return "周重置已过".into();
+                    }
+                    if let Some(at) = m.resets_at {
+                        let hours = at.saturating_sub(now) / 3600;
+                        return if hours == 0 {
+                            "周重置  还剩 <1 h".into()
+                        } else {
+                            format!("周重置  还剩 {hours} h")
+                        };
+                    }
+                }
                 format!(
                     "{}{}  {}",
-                    if m.window_minutes == Some(CODEX_WEEKLY_WINDOW_MINUTES) {
-                        "周"
-                    } else {
-                        ""
-                    },
+                    if m.weekly() { "周" } else { "" },
                     if m.elapsed(now) {
                         "重置已过"
                     } else {
@@ -254,28 +286,21 @@ impl Snapshot {
             })
             .unwrap_or_else(|| "重置  未提供".into())
     }
-    pub fn membership_line(&self, balance: bool) -> String {
+    pub fn membership_line(&self) -> String {
         let m = &self.membership;
-        let (label, date) = if m.expires_at.is_some() {
-            ("到期", &m.expires_at)
+        let (label, date) = if let Some(date) = &m.expires_at {
+            ("到期", date.label(chrono_tz::Asia::Shanghai))
+        } else if let Some(date) = &m.renews_at {
+            ("续费", renewal_day(date))
         } else {
-            ("续费", &m.renews_at)
+            return "会员日期  未提供".into();
         };
-        if let Some(date) = date {
-            format!(
-                "{label}  {}{}",
-                date.label(chrono_tz::Asia::Shanghai),
-                if self.stale || !m.unavailable.is_empty() {
-                    " · 缓存"
-                } else {
-                    ""
-                }
-            )
-        } else if balance {
-            "会员周期  不适用".into()
+        let cached = if self.stale || !m.unavailable.is_empty() {
+            " · 缓存"
         } else {
-            "会员日期  未提供".into()
-        }
+            ""
+        };
+        format!("{label}  {date}{cached}")
     }
     pub fn events(&self, entry: &Entry) -> Vec<Event> {
         let mut events = Vec::new();
@@ -332,6 +357,20 @@ impl Snapshot {
         events
     }
 }
+
+fn renewal_day(date: &Moment) -> String {
+    if date.date_only {
+        return date.value.clone();
+    }
+    DateTime::parse_from_rfc3339(&date.value)
+        .map(|dt| {
+            dt.with_timezone(&chrono_tz::Asia::Shanghai)
+                .date_naive()
+                .to_string()
+        })
+        .unwrap_or_else(|_| "未提供".into())
+}
+
 pub fn migrate_settings(settings: &mut Settings, paths: &Paths) -> Result<bool> {
     if settings.subscriptions_migrated {
         return Ok(false);
@@ -611,7 +650,14 @@ pub fn details(entry: &Entry, s: &Snapshot) -> String {
         s.state,
         s.message
     );
+    let balance_only = entry.balance_only(s);
     for m in &s.metrics {
+        if balance_only {
+            if let Some(remaining) = m.remaining {
+                text.push_str(&format!("\n余额：{remaining:.2} {}\n", m.unit));
+            }
+            continue;
+        }
         text.push_str(&format!(
             "\n{}：{}{}  已用 {}\n总额：{}{}\n重置：{}\n",
             m.label,
@@ -634,29 +680,11 @@ pub fn details(entry: &Entry, s: &Snapshot) -> String {
                 .unwrap_or_else(|| "未提供".into())
         ));
     }
-    for (label, date) in [
-        ("访问到期", &s.membership.expires_at),
-        ("自动续费", &s.membership.renews_at),
-    ] {
-        text.push_str(&format!(
-            "\n{label}：{}",
-            date.as_ref()
-                .map(|d| d.label(chrono_tz::Asia::Shanghai))
-                .unwrap_or_else(|| "未提供".into())
-        ));
-    }
     text.push_str(&format!(
-        "\n用量来源：{}\n会员来源：{}\n会员读取：{}\n{}\n用量读取：{}{}",
+        "\n用量来源：{}\n用量读取：{}{}",
         provider(&entry.provider)
             .map(|p| p.base.as_str())
             .unwrap_or("未提供"),
-        s.membership.source,
-        if s.membership.observed_at > 0 {
-            Moment::instant(s.membership.observed_at).label(chrono_tz::Asia::Shanghai)
-        } else {
-            "未读取".into()
-        },
-        s.membership.unavailable,
         if s.fetched_at > 0 {
             Moment::instant(s.fetched_at).label(chrono_tz::Asia::Shanghai)
         } else {
@@ -664,5 +692,28 @@ pub fn details(entry: &Entry, s: &Snapshot) -> String {
         },
         if s.stale { " · 缓存" } else { "" }
     ));
+    if !balance_only {
+        let membership = &s.membership;
+        text.push_str(&format!(
+            "\n\n访问到期：{}\n自动续费：{}\n会员来源：{}\n会员读取：{}\n{}",
+            membership
+                .expires_at
+                .as_ref()
+                .map(|date| date.label(chrono_tz::Asia::Shanghai))
+                .unwrap_or_else(|| "未提供".into()),
+            membership
+                .renews_at
+                .as_ref()
+                .map(renewal_day)
+                .unwrap_or_else(|| "未提供".into()),
+            membership.source,
+            if membership.observed_at > 0 {
+                Moment::instant(membership.observed_at).label(chrono_tz::Asia::Shanghai)
+            } else {
+                "未读取".into()
+            },
+            membership.unavailable,
+        ));
+    }
     text
 }
