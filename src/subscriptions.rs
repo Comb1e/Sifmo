@@ -1,7 +1,7 @@
 //! Account-scoped, native subscription readers. No model or resident helper.
 use crate::{config::*, model::*, store::Store};
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::OnceLock};
@@ -14,7 +14,6 @@ mod tests;
 pub struct Registry {
     pub reference_revision: String,
     pub card_height: i32,
-    pub balance_card_height: i32,
     pub card_gap: i32,
     pub visible_cards: usize,
     pub copilot_client_id: String,
@@ -257,50 +256,56 @@ impl Snapshot {
         }
         .into()
     }
-    pub fn reset_line(&self, now: i64) -> String {
-        self.reset(now)
-            .map(|m| {
-                if m.weekly() {
-                    if m.elapsed(now) {
-                        return "周重置已过".into();
-                    }
-                    if let Some(at) = m.resets_at {
-                        let hours = at.saturating_sub(now) / 3600;
-                        return if hours == 0 {
-                            "周重置  还剩 <1 h".into()
-                        } else {
-                            format!("周重置  还剩 {hours} h")
-                        };
-                    }
-                }
-                format!(
-                    "{}{}  {}",
-                    if m.weekly() { "周" } else { "" },
-                    if m.elapsed(now) {
-                        "重置已过"
-                    } else {
-                        "重置"
-                    },
-                    m.reset_moment().unwrap().label(chrono_tz::Asia::Shanghai)
-                )
-            })
-            .unwrap_or_else(|| "重置  未提供".into())
+    fn reset_line(&self, now: i64) -> Option<String> {
+        let metric = self.reset(now)?;
+        let label = if metric.weekly() {
+            "周重置"
+        } else {
+            "重置"
+        };
+        if metric.elapsed(now) {
+            return Some(format!("{label}已过"));
+        }
+        if let (true, Some(at)) = (metric.weekly(), metric.resets_at) {
+            let hours = at.saturating_sub(now) / 3600;
+            return Some(if hours == 0 {
+                "周重置还剩 <1 h".into()
+            } else {
+                format!("周重置还剩 {hours} h")
+            });
+        }
+        let date = short_date(&metric.reset_moment()?, true)?;
+        Some(format!("{label} {date}"))
     }
-    pub fn membership_line(&self) -> String {
+    fn membership_line(&self) -> Option<String> {
         let m = &self.membership;
         let (label, date) = if let Some(date) = &m.expires_at {
-            ("到期", date.label(chrono_tz::Asia::Shanghai))
-        } else if let Some(date) = &m.renews_at {
-            ("续费", renewal_day(date))
+            ("到期", short_date(date, true)?)
         } else {
-            return "会员日期  未提供".into();
+            ("续费", short_date(m.renews_at.as_ref()?, false)?)
         };
-        let cached = if self.stale || !m.unavailable.is_empty() {
-            " · 缓存"
+        let cached = if !self.stale && !m.unavailable.is_empty() {
+            " 缓存"
         } else {
             ""
         };
-        format!("{label}  {date}{cached}")
+        Some(format!("{label} {date}{cached}"))
+    }
+    pub fn card_summary(&self, entry: &Entry, now: i64) -> String {
+        let mut summary = self.summary(now);
+        if !entry.balance_only(self) {
+            for detail in [self.reset_line(now), self.membership_line()]
+                .into_iter()
+                .flatten()
+            {
+                summary.push_str(" · ");
+                summary.push_str(&detail);
+            }
+        }
+        if self.stale && (!self.metrics.is_empty() || self.membership.verified) {
+            summary.push_str(" 缓存");
+        }
+        summary
     }
     pub fn events(&self, entry: &Entry) -> Vec<Event> {
         let mut events = Vec::new();
@@ -358,17 +363,16 @@ impl Snapshot {
     }
 }
 
-fn renewal_day(date: &Moment) -> String {
+fn short_date(date: &Moment, include_time: bool) -> Option<String> {
     if date.date_only {
-        return date.value.clone();
+        let day = NaiveDate::parse_from_str(&date.value, "%Y-%m-%d").ok()?;
+        return Some(day.format("%m/%d").to_string());
     }
-    DateTime::parse_from_rfc3339(&date.value)
-        .map(|dt| {
-            dt.with_timezone(&chrono_tz::Asia::Shanghai)
-                .date_naive()
-                .to_string()
-        })
-        .unwrap_or_else(|_| "未提供".into())
+    let local = DateTime::parse_from_rfc3339(&date.value)
+        .ok()?
+        .with_timezone(&chrono_tz::Asia::Shanghai);
+    let format = if include_time { "%m/%d %H:%M" } else { "%m/%d" };
+    Some(local.format(format).to_string())
 }
 
 pub fn migrate_settings(settings: &mut Settings, paths: &Paths) -> Result<bool> {
@@ -704,7 +708,7 @@ pub fn details(entry: &Entry, s: &Snapshot) -> String {
             membership
                 .renews_at
                 .as_ref()
-                .map(renewal_day)
+                .and_then(|date| short_date(date, false))
                 .unwrap_or_else(|| "未提供".into()),
             membership.source,
             if membership.observed_at > 0 {

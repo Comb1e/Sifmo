@@ -347,18 +347,6 @@ unsafe fn text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, sc
         DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 }
-unsafe fn line_text(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, bold: bool, scale: f32) {
-    draw_text(
-        dc,
-        s,
-        r,
-        size,
-        c,
-        bold,
-        scale,
-        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
-}
 unsafe fn draw_text(
     dc: HDC,
     s: &str,
@@ -368,7 +356,7 @@ unsafe fn draw_text(
     bold: bool,
     scale: f32,
     flags: DRAW_TEXT_FORMAT,
-) {
+) -> i32 {
     let font = CreateFontW(
         -(size as f32 * scale) as i32,
         0,
@@ -390,9 +378,20 @@ unsafe fn draw_text(
     SetTextColor(dc, c);
     let mut r = r;
     let mut chars = s.encode_utf16().collect::<Vec<_>>();
+    if flags.contains(DT_RIGHT | DT_SINGLELINE) {
+        let mut measured = RECT::default();
+        DrawTextW(
+            dc,
+            &mut chars,
+            &mut measured,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        r.left = r.left.max(r.right - measured.right);
+    }
     DrawTextW(dc, &mut chars, &mut r, flags);
     SelectObject(dc, old);
     let _ = DeleteObject(font.into());
+    r.left
 }
 unsafe fn underline(dc: HDC, s: &str, r: RECT, size: i32, c: COLORREF, scale: f32) -> i32 {
     let font = CreateFontW(
@@ -1586,65 +1585,36 @@ unsafe fn paint_subscriptions(
                 state: "NeedsSetup".into(),
                 ..Default::default()
             });
-        let balance_only = entry.balance_only(&snapshot);
-        let height = if balance_only {
-            registry.balance_card_height
-        } else {
-            registry.card_height
-        };
-        let r = rect(16, y, width - 32, height, s);
+        let r = rect(16, y, width - 32, registry.card_height, s);
         rounded(dc, r, color(&theme.card), s);
-        line_text(
+        let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+        let metadata_left = draw_text(
+            dc,
+            &snapshot.card_summary(entry, now),
+            rect(83, y, (width - 108).max(0), registry.card_height, s),
+            11,
+            color(&theme.blue),
+            false,
+            s,
+            flags | DT_RIGHT,
+        );
+        let mut name = rect(27, y, width - 52, registry.card_height, s);
+        name.right = metadata_left - (8.0 * s) as i32;
+        draw_text(
             dc,
             &entry.name(),
-            rect(27, y + 6, width - 165, 22, s),
+            name,
             14,
             color(&theme.text),
             true,
             s,
+            flags | DT_LEFT,
         );
-        let mut summary = snapshot.summary(now);
-        if balance_only && snapshot.stale && !snapshot.metrics.is_empty() {
-            summary.push_str(" · 缓存");
-        }
-        line_text(
-            dc,
-            &summary,
-            rect(width - 140, y + 8, 115, 20, s),
-            11,
-            color(&theme.blue),
-            true,
-            s,
-        );
-        if !balance_only {
-            let mut reset = snapshot.reset_line(now);
-            if snapshot.stale {
-                reset.push_str(" · 缓存");
-            }
-            line_text(
-                dc,
-                &reset,
-                rect(27, y + 30, width - 54, 19, s),
-                11,
-                color(&theme.blue),
-                false,
-                s,
-            );
-            line_text(
-                dc,
-                &snapshot.membership_line(),
-                rect(27, y + 52, width - 54, 19, s),
-                11,
-                color(&theme.text),
-                false,
-                s,
-            );
-        }
         hits.push(Hit {
             rect: r,
             action: Action::Subscription(entry.id.clone()),
         });
-        y += height;
+        y += registry.card_height;
     }
     app().subscription_area = rect(16, top, width - 32, y - top, s);
     if max_offset > 0 {

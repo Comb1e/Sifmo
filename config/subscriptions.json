@@ -1,7 +1,6 @@
 {
   "reference_revision": "d243d970af87e13a243b005d6af73d0375050486",
-  "card_height": 78,
-  "balance_card_height": 34,
+  "card_height": 34,
   "card_gap": 6,
   "visible_cards": 3,
   "copilot_client_id": "Iv1.b507a08c87ecfe98",
