@@ -3880,6 +3880,210 @@ fn syxt_login_script_retries_until_the_session_can_read() {
 }
 
 #[test]
+fn syxt_saved_login_is_replayed_without_a_new_login_window() {
+    let legacy = "show_vpn=1; wengine_vpn_ticketwebvpn_xjtu_edu_cn=abc";
+    let cookies = syxt::decode_saved_cookies(legacy, syxt::COOKIE_HOST);
+    let header = syxt::cookies_for_url(&cookies, &syxt::todos_url()).unwrap();
+    assert_eq!(
+        header,
+        "wengine_vpn_ticketwebvpn_xjtu_edu_cn=abc; show_vpn=1"
+    );
+    let cipher = "77726476706e69737468656265737421fcfa52d23f3a7c45300d8db9d6562d";
+    let path = format!("/https/{cipher}");
+    let scoped = syxt::SavedCookie::try_new(
+        "lms".into(),
+        "v".into(),
+        "webvpn.xjtu.edu.cn".into(),
+        path.clone(),
+        true,
+        true,
+        0.0,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        syxt::cookies_for_url(std::slice::from_ref(&scoped), &syxt::todos_url()).unwrap(),
+        "lms=v"
+    );
+    assert!(syxt::cookies_for_url(
+        std::slice::from_ref(&scoped),
+        "https://webvpn.xjtu.edu.cn/other"
+    )
+    .is_none());
+    let sibling = syxt::SavedCookie::try_new(
+        "lms".into(),
+        "v".into(),
+        "webvpn.xjtu.edu.cn".into(),
+        format!("{path}X"),
+        true,
+        true,
+        0.0,
+        1,
+    )
+    .unwrap();
+    assert!(syxt::cookies_for_url(std::slice::from_ref(&sibling), &syxt::todos_url()).is_none());
+    let cas = syxt::SavedCookie::try_new(
+        "CASTGC".into(),
+        "t".into(),
+        "org.xjtu.edu.cn".into(),
+        "/".into(),
+        true,
+        true,
+        0.0,
+        1,
+    )
+    .unwrap();
+    assert!(syxt::cookies_for_url(std::slice::from_ref(&cas), &syxt::todos_url()).is_none());
+    assert!(syxt::SavedCookie::try_new(
+        "a".into(),
+        "b".into(),
+        "xjtu.edu.cn.evil.com".into(),
+        "/".into(),
+        true,
+        true,
+        0.0,
+        1,
+    )
+    .is_none());
+    assert!(syxt::SavedCookie::try_new(
+        "a".into(),
+        "b".into(),
+        "notxjtu.edu.cn".into(),
+        "/".into(),
+        true,
+        true,
+        0.0,
+        1,
+    )
+    .is_none());
+    assert!(syxt::SavedCookie::try_new(
+        "n".into(),
+        "a".repeat(2048),
+        "webvpn.xjtu.edu.cn".into(),
+        "/".into(),
+        true,
+        true,
+        0.0,
+        1,
+    )
+    .is_some());
+    assert!(syxt::SavedCookie::try_new(
+        "n".into(),
+        "a".repeat(2049),
+        "webvpn.xjtu.edu.cn".into(),
+        "/".into(),
+        true,
+        true,
+        0.0,
+        1,
+    )
+    .is_none());
+    let text = syxt::encode_saved_cookies(&[scoped.clone(), cas.clone()]).unwrap();
+    let restored = syxt::decode_saved_cookies(&text, "ignored.example");
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].domain, "org.xjtu.edu.cn");
+    assert_eq!(restored[1].path, path);
+    assert!(syxt::decode_saved_cookies("{not-json", syxt::COOKIE_HOST).is_empty());
+    assert_eq!(syxt::classify_replay(200, ""), syxt::ReplayHop::ReadBody);
+    assert_eq!(
+        syxt::classify_replay(401, ""),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(
+        syxt::classify_replay(403, ""),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(syxt::classify_replay(500, ""), syxt::ReplayHop::Unavailable);
+    assert_eq!(
+        syxt::classify_replay(302, "https://org.xjtu.edu.cn/cas"),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(
+        syxt::classify_replay(302, "https://webvpn.xjtu.edu.cn.evil.com/"),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(
+        syxt::classify_replay(302, "http://webvpn.xjtu.edu.cn/"),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(
+        syxt::classify_replay(302, "https://user:pass@webvpn.xjtu.edu.cn/"),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(
+        syxt::classify_replay(302, "https://webvpn.xjtu.edu.cn/a b"),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(
+        syxt::classify_replay(302, ""),
+        syxt::ReplayHop::AuthRejected
+    );
+    assert_eq!(
+        syxt::classify_replay(302, "/https/ticket"),
+        syxt::ReplayHop::Follow("https://webvpn.xjtu.edu.cn/https/ticket".into())
+    );
+    assert_eq!(
+        syxt::classify_replay(303, "//webvpn.xjtu.edu.cn/api"),
+        syxt::ReplayHop::Follow("https://webvpn.xjtu.edu.cn/api".into())
+    );
+    let mut kept = syxt::decode_saved_cookies("wengine_vpn_ticket=good", syxt::COOKIE_HOST);
+    syxt::absorb_set_cookies(&mut kept, &["wengine_vpn_ticket=a\nb; Path=/".into()]);
+    assert_eq!(kept[0].value, "good");
+    syxt::absorb_set_cookies(
+        &mut kept,
+        &["show_vpn=1; Path=/; Domain=webvpn.xjtu.edu.cn".into()],
+    );
+    assert!(kept
+        .iter()
+        .any(|cookie| cookie.name == "show_vpn" && cookie.value == "1"));
+    let mut wide = Vec::new();
+    for index in 0..4 {
+        wide.push(
+            syxt::SavedCookie::try_new(
+                format!("c{index}"),
+                "x".repeat(2000),
+                "webvpn.xjtu.edu.cn".into(),
+                "/".into(),
+                true,
+                true,
+                0.0,
+                1,
+            )
+            .unwrap(),
+        );
+    }
+    wide.push(
+        syxt::SavedCookie::try_new(
+            "wengine_vpn_ticket".into(),
+            "y".repeat(2000),
+            "webvpn.xjtu.edu.cn".into(),
+            "/".into(),
+            true,
+            true,
+            0.0,
+            1,
+        )
+        .unwrap(),
+    );
+    let packed = syxt::cookies_for_url(&wide, &syxt::todos_url()).unwrap();
+    assert!(packed.starts_with("wengine_vpn_ticket="));
+    assert!(packed.contains("c2="));
+    assert!(!packed.contains("c3="));
+    assert!(packed.len() <= 8192);
+    assert!(!syxt::session_rejected("页面无法加载"));
+    assert!(syxt::session_rejected("NeedsLogin: 请在设置中连接思源学堂"));
+    let root = std::env::temp_dir().join(format!("sifmo-syxt-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = crate::config::Paths { root: root.clone() };
+    std::fs::create_dir_all(paths.profile("syxt")).unwrap();
+    let file = syxt::session_file(&paths);
+    std::fs::write(&file, b"not-a-seal").unwrap();
+    assert!(syxt::events_from_saved_session(&paths).unwrap().is_none());
+    assert!(file.is_file());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn syxt_blank_script_error_still_reads_todos() {
     let value = json!({
         "ready": true,

@@ -2,6 +2,7 @@
 use crate::{config::SYXT_TODO_LIMIT, model::*};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -25,22 +26,326 @@ pub fn login_script() -> String {
     include_str!("../assets/syxt_todos.js").replace("__SYXT_TODO_URL__", &todos_url())
 }
 
-pub fn document_script() -> String {
-    r#"(() => {
-  const root = document.body || document.documentElement;
-  const text = root ? (root.innerText || root.textContent || "") : "";
-  const sample = text.slice(0, 1500);
-  const html = /^\s*</.test(sample);
-  return {
-    ready: text.length > 0,
-    login: html && /登录|统一身份认证|webvpn/i.test(sample),
-    status: 200,
-    truncated: text.length >= 2000000,
-    body: text.slice(0, 2000000),
-    error: ""
-  };
-})()"#
-        .into()
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub expires: f64,
+    #[serde(default = "lax_same_site")]
+    pub same_site: i32,
+}
+fn lax_same_site() -> i32 {
+    1
+}
+#[derive(Serialize, Deserialize)]
+struct SavedJar {
+    cookies: Vec<SavedCookie>,
+}
+impl SavedCookie {
+    pub(crate) fn try_new(
+        name: String,
+        value: String,
+        domain: String,
+        path: String,
+        secure: bool,
+        http_only: bool,
+        expires: f64,
+        same_site: i32,
+    ) -> Option<Self> {
+        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let path = if path.is_empty() {
+            "/".to_string()
+        } else {
+            path
+        };
+        if !school_domain(&domain) || !path_ok(&path) {
+            return None;
+        }
+        cookie_header(&[(name.clone(), value.clone())])?;
+        let same_site = if matches!(same_site, 0..=2) {
+            same_site
+        } else {
+            1
+        };
+        Some(Self {
+            name,
+            value,
+            domain,
+            path,
+            secure,
+            http_only,
+            expires,
+            same_site,
+        })
+    }
+}
+fn school_domain(domain: &str) -> bool {
+    let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    domain == "xjtu.edu.cn" || domain.ends_with(".xjtu.edu.cn")
+}
+fn path_ok(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 512
+        && path
+            .chars()
+            .all(|c| c.is_ascii() && !c.is_control() && c != ';' && c != '?' && c != '#')
+}
+fn domain_matches(domain: &str, host: &str) -> bool {
+    let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+}
+fn path_matches(cookie_path: &str, request_path: &str) -> bool {
+    let cookie_path = if cookie_path.is_empty() {
+        "/"
+    } else {
+        cookie_path
+    };
+    if cookie_path == "/" {
+        return true;
+    }
+    if request_path == cookie_path {
+        return true;
+    }
+    let prefix = cookie_path.strip_suffix('/').unwrap_or(cookie_path);
+    request_path.starts_with(prefix)
+        && request_path.len() > prefix.len()
+        && request_path.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+pub(crate) fn decode_saved_cookies(text: &str, legacy_domain: &str) -> Vec<SavedCookie> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.starts_with('{') {
+        let Ok(jar) = serde_json::from_str::<SavedJar>(text) else {
+            return Vec::new();
+        };
+        return jar
+            .cookies
+            .into_iter()
+            .filter_map(|cookie| {
+                SavedCookie::try_new(
+                    cookie.name,
+                    cookie.value,
+                    cookie.domain,
+                    cookie.path,
+                    cookie.secure,
+                    cookie.http_only,
+                    cookie.expires,
+                    cookie.same_site,
+                )
+            })
+            .take(32)
+            .collect();
+    }
+    cookie_pairs(text)
+        .into_iter()
+        .filter_map(|(name, value)| {
+            SavedCookie::try_new(
+                name,
+                value,
+                legacy_domain.to_string(),
+                "/".into(),
+                true,
+                true,
+                0.0,
+                1,
+            )
+        })
+        .collect()
+}
+pub(crate) fn encode_saved_cookies(cookies: &[SavedCookie]) -> Option<String> {
+    let mut cookies: Vec<_> = cookies
+        .iter()
+        .filter_map(|cookie| {
+            SavedCookie::try_new(
+                cookie.name.clone(),
+                cookie.value.clone(),
+                cookie.domain.clone(),
+                cookie.path.clone(),
+                cookie.secure,
+                cookie.http_only,
+                cookie.expires,
+                cookie.same_site,
+            )
+        })
+        .take(32)
+        .collect();
+    if cookies.is_empty() {
+        return None;
+    }
+    cookies.sort_by(|left, right| {
+        (&left.domain, &left.path, &left.name).cmp(&(&right.domain, &right.path, &right.name))
+    });
+    let text = serde_json::to_string(&SavedJar { cookies }).ok()?;
+    if text.len() > 32_768 {
+        None
+    } else {
+        Some(text)
+    }
+}
+pub(crate) fn cookies_for_url(cookies: &[SavedCookie], url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let path = url.path().to_string();
+    let mut matched: Vec<&SavedCookie> = cookies
+        .iter()
+        .filter(|cookie| domain_matches(&cookie.domain, host) && path_matches(&cookie.path, &path))
+        .collect();
+    matched.sort_by(|left, right| {
+        replay_rank(&left.name)
+            .cmp(&replay_rank(&right.name))
+            .then(left.name.cmp(&right.name))
+    });
+    let mut header = String::new();
+    for cookie in matched.into_iter().take(32) {
+        let piece = format!("{}={}", cookie.name, cookie.value);
+        let next = if header.is_empty() {
+            piece.len()
+        } else {
+            header.len() + 2 + piece.len()
+        };
+        if next > 8192 {
+            break;
+        }
+        if !header.is_empty() {
+            header.push_str("; ");
+        }
+        header.push_str(&piece);
+    }
+    if header.is_empty() {
+        None
+    } else {
+        Some(header)
+    }
+}
+fn replay_rank(name: &str) -> u8 {
+    let name = name.to_ascii_lowercase();
+    if name.contains("ticket") || name.contains("wengine") {
+        0
+    } else {
+        1
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayHop {
+    ReadBody,
+    Follow(String),
+    AuthRejected,
+    Unavailable,
+}
+pub(crate) fn classify_replay(status: u32, location: &str) -> ReplayHop {
+    if (200..300).contains(&status) {
+        return ReplayHop::ReadBody;
+    }
+    if status == 401 || status == 403 {
+        return ReplayHop::AuthRejected;
+    }
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return match same_site_target(location) {
+            Some(url) => ReplayHop::Follow(url),
+            None => ReplayHop::AuthRejected,
+        };
+    }
+    ReplayHop::Unavailable
+}
+fn same_site_target(location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty()
+        || location.len() > 2048
+        || location
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let absolute = if let Some(rest) = location.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if location.starts_with('/') {
+        format!("https://{COOKIE_HOST}{location}")
+    } else {
+        location.to_string()
+    };
+    let url = url::Url::parse(&absolute).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some(COOKIE_HOST)
+        || !url.username().is_empty()
+        || !url.password().unwrap_or("").is_empty()
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+pub(crate) fn absorb_set_cookies(cookies: &mut Vec<SavedCookie>, lines: &[String]) {
+    for line in lines {
+        let Some((name, value, domain, path)) = split_set_cookie(line) else {
+            continue;
+        };
+        if cookie_header(&[(name.clone(), value.clone())]).is_none() {
+            continue;
+        }
+        if let Some(slot) = cookies.iter_mut().find(|cookie| cookie.name == name) {
+            slot.value = value;
+            if school_domain(&domain) {
+                slot.domain = domain;
+            }
+            if path_ok(&path) {
+                slot.path = path;
+            }
+            continue;
+        }
+        if cookies.len() == 32 {
+            continue;
+        }
+        let domain = if domain.is_empty() {
+            COOKIE_HOST.to_string()
+        } else {
+            domain
+        };
+        let path = if path.is_empty() {
+            "/".to_string()
+        } else {
+            path
+        };
+        if let Some(cookie) = SavedCookie::try_new(name, value, domain, path, true, true, 0.0, 1) {
+            cookies.push(cookie);
+        }
+    }
+}
+fn split_set_cookie(line: &str) -> Option<(String, String, String, String)> {
+    let (name, rest) = line.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split(';');
+    let value = parts.next()?.trim().to_string();
+    let mut domain = String::new();
+    let mut path = String::new();
+    for attr in parts {
+        let attr = attr.trim();
+        let (key, raw) = attr.split_once('=').unwrap_or((attr, ""));
+        match key.trim().to_ascii_lowercase().as_str() {
+            "domain" => domain = raw.trim().trim_start_matches('.').to_ascii_lowercase(),
+            "path" => path = raw.trim().to_string(),
+            _ => {}
+        }
+    }
+    Some((name.to_string(), value, domain, path))
+}
+pub(crate) fn session_rejected(message: &str) -> bool {
+    message.contains("NeedsLogin")
 }
 
 pub fn session_file(paths: &crate::config::Paths) -> std::path::PathBuf {
@@ -129,47 +434,94 @@ pub fn store(paths: &crate::config::Paths, events: &[Event]) -> Result<usize> {
 }
 
 pub fn collect(paths: &crate::config::Paths) -> Result<Vec<Event>> {
-    if let Some(events) = events_from_saved_session(paths)? {
-        return Ok(events);
+    let replay_error = match events_from_saved_session(paths) {
+        Ok(Some(events)) => return Ok(events),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    // A saved ticket stays on disk until the WebView replay also sees a login page.
+    // The first connection has no ticket, so the caller opens the login window at once.
+    // A WinHTTP body that is not the todo list still gets that WebView attempt.
+    if session_file(paths).is_file() {
+        let result = crate::browser::run_timed(
+            paths,
+            "syxt",
+            &todos_url(),
+            &login_script(),
+            std::time::Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS),
+        )?;
+        match events_from_snapshot(&result) {
+            Ok(events) => return Ok(events),
+            Err(error) if session_rejected(&error.to_string()) => {
+                let _ = std::fs::remove_file(session_file(paths));
+                return Err(error);
+            }
+            Err(error) => return Err(replay_error.unwrap_or(error)),
+        }
     }
-    let result = crate::browser::run_timed(
-        paths,
-        "syxt",
-        &todos_url(),
-        &document_script(),
-        std::time::Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS),
-    )?;
-    events_from_snapshot(&result)
+    if let Some(error) = replay_error {
+        return Err(error);
+    }
+    bail!("NeedsLogin: 请在设置中连接思源学堂");
 }
 
 pub(crate) fn events_from_saved_session(
     paths: &crate::config::Paths,
 ) -> Result<Option<Vec<Event>>> {
     let path = session_file(paths);
-    let cookie = match crate::platform::unseal(&path) {
+    let sealed = match crate::platform::unseal(&path) {
         Ok(cookie) => cookie,
         Err(_) => return Ok(None),
     };
-    let response = match crate::http::request(
-        "GET",
-        &todos_url(),
-        &[("Accept", "application/json".into()), ("Cookie", cookie)],
-        &[],
-        crate::config::SYXT_HTTP_TIMEOUT_SECONDS,
-        2_000_000,
-    ) {
-        Ok(response) => response,
-        Err(_) => return Ok(None),
-    };
-    let body = String::from_utf8_lossy(&response.bytes);
-    match events_from_todo_body(response.status as i64, &body, false) {
-        Ok(events) => Ok(Some(events)),
-        Err(error) if error.to_string().contains("NeedsLogin") => {
-            let _ = std::fs::remove_file(path);
-            Ok(None)
-        }
-        Err(error) => Err(error),
+    let mut cookies = decode_saved_cookies(&sealed, COOKIE_HOST);
+    if cookies.is_empty() {
+        return Ok(None);
     }
+    let mut current = todos_url();
+    for _ in 0..3 {
+        let Some(header) = cookies_for_url(&cookies, &current) else {
+            return Ok(None);
+        };
+        let response = match crate::http::request_without_redirect(
+            "GET",
+            &current,
+            &[
+                ("Accept", "application/json".into()),
+                ("Referer", login_url()),
+                ("Cookie", header),
+            ],
+            &[],
+            crate::config::SYXT_HTTP_TIMEOUT_SECONDS,
+            2_000_000,
+        ) {
+            Ok(response) => response,
+            Err(_) => return Ok(None),
+        };
+        match classify_replay(response.status, &response.location) {
+            ReplayHop::Follow(next) => {
+                absorb_set_cookies(&mut cookies, &response.set_cookies);
+                current = next;
+            }
+            ReplayHop::AuthRejected | ReplayHop::Unavailable => return Ok(None),
+            ReplayHop::ReadBody => {
+                let body = String::from_utf8_lossy(&response.bytes);
+                match events_from_todo_body(response.status as i64, &body, false) {
+                    Ok(events) => {
+                        absorb_set_cookies(&mut cookies, &response.set_cookies);
+                        if let Some(text) = encode_saved_cookies(&cookies) {
+                            if text != sealed {
+                                let _ = crate::platform::seal(&path, &text, "Sifmo Syxt");
+                            }
+                        }
+                        return Ok(Some(events));
+                    }
+                    Err(error) if session_rejected(&error.to_string()) => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub fn events_from_snapshot(result: &Value) -> Result<Vec<Event>> {

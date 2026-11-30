@@ -3604,14 +3604,14 @@ unsafe fn login(profile: &str, url: &str) {
         let result = (|| -> Result<()> {
             if profile == "syxt" {
                 reading = true;
-                let saved = {
-                    let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
-                    crate::syxt::events_from_saved_session(&paths)?
-                };
-                if let Some(events) = saved {
-                    let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
-                    crate::syxt::store(&paths, &events)?;
-                    return Ok(());
+                match crate::syxt::collect(&paths) {
+                    Ok(events) => {
+                        let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
+                        crate::syxt::store(&paths, &events)?;
+                        return Ok(());
+                    }
+                    Err(error) if crate::syxt::session_rejected(&error.to_string()) => {}
+                    Err(error) => return Err(error),
                 }
             }
             let bytes = crate::process::bounded(

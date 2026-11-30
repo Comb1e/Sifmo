@@ -13,6 +13,7 @@ impl Drop for Internet {
 pub struct Response {
     pub status: u32,
     pub bytes: Vec<u8>,
+    pub location: String,
     pub grpc_status: Option<i64>,
     pub grpc_message: String,
     pub set_cookies: Vec<String>,
@@ -185,11 +186,34 @@ fn request_inner(
         Ok(Response {
             status,
             bytes,
+            location: known_header(req.0, WINHTTP_QUERY_LOCATION),
             grpc_status: header("grpc-status").parse().ok(),
             grpc_message: header("grpc-message"),
             set_cookies: set_cookie_headers(req.0),
         })
     }
+}
+fn known_header(request: *mut std::ffi::c_void, query: u32) -> String {
+    let mut buffer = vec![0u16; 2048];
+    let mut size = (buffer.len() * 2) as u32;
+    let result = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            query,
+            None,
+            Some(buffer.as_mut_ptr() as *mut _),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    if result.is_err() {
+        return String::new();
+    }
+    let end = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
 }
 fn set_cookie_headers(request: *mut std::ffi::c_void) -> Vec<String> {
     let mut values = Vec::new();

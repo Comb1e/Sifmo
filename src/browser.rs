@@ -72,14 +72,40 @@ unsafe fn store_saved_session(
         ),
         _ => return,
     };
-    let url = format!("https://{host}/");
-    let Ok(header) = host_cookies(web, &url) else {
-        return;
+    let text = if profile == "syxt" {
+        let Ok(cookies) = read_cookies(web, "") else {
+            return;
+        };
+        let cookies: Vec<_> = cookies
+            .into_iter()
+            .filter_map(|cookie| {
+                crate::syxt::SavedCookie::try_new(
+                    cookie.name,
+                    cookie.value,
+                    cookie.domain,
+                    cookie.path,
+                    cookie.secure,
+                    cookie.http_only,
+                    cookie.expires,
+                    cookie.same_site,
+                )
+            })
+            .collect();
+        let Some(text) = crate::syxt::encode_saved_cookies(&cookies) else {
+            return;
+        };
+        text
+    } else {
+        let url = format!("https://{host}/");
+        let Ok(pairs) = host_cookie_pairs(web, &url) else {
+            return;
+        };
+        let Some(text) = crate::syxt::cookie_header(&pairs) else {
+            return;
+        };
+        text
     };
-    let Some(header) = crate::syxt::cookie_header(&header) else {
-        return;
-    };
-    let _ = crate::platform::seal(file, &header, label);
+    let _ = crate::platform::seal(file, &text, label);
 }
 pub fn snapshot_failure(value: &serde_json::Value) -> Option<&str> {
     value
@@ -87,49 +113,76 @@ pub fn snapshot_failure(value: &serde_json::Value) -> Option<&str> {
         .and_then(|item| item.as_str())
         .filter(|text| !text.is_empty())
 }
-unsafe fn install_saved_cookies(paths: &Paths, web: &ICoreWebView2, profile: &str) {
-    let (file, host) = match profile {
+unsafe fn install_saved_cookies(paths: &Paths, web: &ICoreWebView2, profile: &str) -> Vec<String> {
+    let (file, legacy_domain) = match profile {
         "syxt" => (crate::syxt::session_file(paths), crate::syxt::COOKIE_HOST),
         "jwxt" => (crate::jwxt::session_file(paths), crate::jwxt::COOKIE_HOST),
-        _ => return,
+        _ => return Vec::new(),
     };
-    let Ok(header) = crate::platform::unseal(&file) else {
-        return;
+    let Ok(text) = crate::platform::unseal(&file) else {
+        return Vec::new();
     };
+    let cookies = crate::syxt::decode_saved_cookies(&text, legacy_domain);
     let Ok(manager) = web
         .cast::<ICoreWebView2_2>()
         .and_then(|view| view.CookieManager())
     else {
-        return;
+        return Vec::new();
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0);
-    let Some(expiry) = crate::syxt::persisted_cookie_expiry(now, true, 0.0) else {
-        return;
-    };
-    let domain = wide(host);
-    let path = wide("/");
-    for (name, value) in crate::syxt::cookie_pairs(&header) {
-        let name_w = wide(&name);
-        let value_w = wide(&value);
-        let Ok(cookie) = manager.CreateCookie(
+    let mut names = Vec::new();
+    for cookie in cookies {
+        let name_w = wide(&cookie.name);
+        let value_w = wide(&cookie.value);
+        let domain_w = wide(&cookie.domain);
+        let path_w = wide(&cookie.path);
+        let Ok(created) = manager.CreateCookie(
             PCWSTR(name_w.as_ptr()),
             PCWSTR(value_w.as_ptr()),
-            PCWSTR(domain.as_ptr()),
-            PCWSTR(path.as_ptr()),
+            PCWSTR(domain_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
         ) else {
             continue;
         };
-        if cookie.SetExpires(expiry).is_err() {
+        let expiry = crate::syxt::persisted_cookie_expiry(now, true, cookie.expires)
+            .unwrap_or(cookie.expires);
+        if expiry > 0.0 && created.SetExpires(expiry).is_err() {
             continue;
         }
-        let _ = cookie.SetIsSecure(true);
-        let _ = manager.AddOrUpdateCookie(&cookie);
+        let _ = created.SetIsSecure(true);
+        let _ = created.SetIsHttpOnly(cookie.http_only);
+        let kind = match cookie.same_site {
+            0 => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+            2 => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+            _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+        };
+        let _ = created.SetSameSite(kind);
+        if manager.AddOrUpdateCookie(&created).is_ok() && cookie.domain == legacy_domain {
+            names.push(cookie.name);
+        }
     }
+    names
 }
-unsafe fn host_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<(String, String)>> {
+unsafe fn host_cookie_pairs(web: &ICoreWebView2, url: &str) -> Result<Vec<(String, String)>> {
+    Ok(read_cookies(web, url)?
+        .into_iter()
+        .map(|cookie| (cookie.name, cookie.value))
+        .collect())
+}
+struct ReadCookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    secure: bool,
+    http_only: bool,
+    expires: f64,
+    same_site: i32,
+}
+unsafe fn read_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<ReadCookie>> {
     let manager = web.cast::<ICoreWebView2_2>()?.CookieManager()?;
     let (tx, rx) = mpsc::channel();
     let url = wide(url);
@@ -151,8 +204,11 @@ unsafe fn host_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<(String, St
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0);
-    let mut pairs = Vec::new();
+    let mut found = Vec::new();
     for i in 0..count {
+        if found.len() == 32 {
+            break;
+        }
         let cookie = cookies.GetValueAtIndex(i)?;
         let mut session = BOOL(0);
         cookie.IsSession(&mut session)?;
@@ -162,19 +218,103 @@ unsafe fn host_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<(String, St
         {
             if cookie.SetExpires(expiry).is_ok() {
                 let _ = manager.AddOrUpdateCookie(&cookie);
+                expires = expiry;
             }
         }
-        let mut name = PWSTR::null();
-        cookie.Name(&mut name)?;
-        let name_text = name.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(name.0 as *const _));
-        let mut value = PWSTR::null();
-        cookie.Value(&mut value)?;
-        let value_text = value.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(value.0 as *const _));
-        pairs.push((name_text, value_text));
+        let name = take_pwstr(|slot| unsafe { cookie.Name(slot) })?;
+        let value = take_pwstr(|slot| unsafe { cookie.Value(slot) })?;
+        let domain = take_pwstr(|slot| unsafe { cookie.Domain(slot) })?;
+        let path = take_pwstr(|slot| unsafe { cookie.Path(slot) })?;
+        let mut secure = BOOL(0);
+        cookie.IsSecure(&mut secure)?;
+        let mut http_only = BOOL(0);
+        cookie.IsHttpOnly(&mut http_only)?;
+        let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+        cookie.SameSite(&mut same_site)?;
+        found.push(ReadCookie {
+            name,
+            value,
+            domain,
+            path,
+            secure: secure.as_bool(),
+            http_only: http_only.as_bool(),
+            expires,
+            same_site: same_site.0,
+        });
     }
-    Ok(pairs)
+    Ok(found)
+}
+unsafe fn take_pwstr(read: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> Result<String> {
+    let mut slot = PWSTR::null();
+    read(&mut slot)?;
+    let text = slot.to_string().unwrap_or_default();
+    if !slot.0.is_null() {
+        CoTaskMemFree(Some(slot.0 as *const _));
+    }
+    Ok(text)
+}
+fn sealed_replay_header(paths: &Paths, url: &str) -> Option<String> {
+    let text = crate::platform::unseal(&crate::syxt::session_file(paths)).ok()?;
+    let cookies = crate::syxt::decode_saved_cookies(&text, crate::syxt::COOKIE_HOST);
+    crate::syxt::cookies_for_url(&cookies, url)
+}
+fn sealed_session_present(paths: &Paths, profile: &str) -> bool {
+    let file = if profile == "syxt" {
+        crate::syxt::session_file(paths)
+    } else if profile == "jwxt" {
+        crate::jwxt::session_file(paths)
+    } else {
+        return false;
+    };
+    crate::platform::unseal(&file)
+        .ok()
+        .is_some_and(|text| !text.trim().is_empty())
+}
+unsafe fn navigate_to(web: &ICoreWebView2, url: &str, timeout: Duration) -> Result<bool> {
+    let (tx, rx) = mpsc::channel();
+    let mut token = 0i64;
+    web.add_NavigationCompleted(
+        &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let mut success = BOOL(0);
+            if let Some(args) = args {
+                unsafe { args.IsSuccess(&mut success)? };
+            }
+            let _ = tx.send(success.as_bool());
+            Ok(())
+        })),
+        &mut token,
+    )?;
+    let started = web.Navigate(PCWSTR(wide(url).as_ptr()));
+    let result = if let Err(error) = started {
+        Err(anyhow::Error::from(error))
+    } else {
+        pump_until(&rx, timeout)
+    };
+    let _ = web.remove_NavigationCompleted(token);
+    result
+}
+unsafe fn cookies_landed(web: &ICoreWebView2, url: &str, names: &[String]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        if let Ok(found) = read_cookies(web, url) {
+            if names
+                .iter()
+                .any(|name| found.iter().any(|cookie| cookie.name == *name))
+            {
+                return true;
+            }
+        }
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = tx.send(());
+        });
+        let _ = pump_until(&rx, Duration::from_millis(200));
+    }
+    false
 }
 fn pump_until<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
     let start = Instant::now();
@@ -314,31 +454,55 @@ pub fn snapshot(
         })?;
         controller.SetIsVisible(true)?;
         web.Settings()?.SetAreDevToolsEnabled(false)?;
-        if profile == "syxt" || profile == "jwxt" {
-            // The profile directory survives an exe update, but the login ticket is a
-            // session cookie and a normal close deletes it. Put the saved ticket back
-            // before navigation so this process is already logged in.
-            install_saved_cookies(paths, &web, profile);
+        let mut replay_token = None;
+        if profile == "syxt" {
+            if let Some(header) = sealed_replay_header(paths, url) {
+                let filter = wide("https://webvpn.xjtu.edu.cn/*");
+                web.AddWebResourceRequestedFilter(
+                    PCWSTR(filter.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                )?;
+                let mut token = 0i64;
+                web.add_WebResourceRequested(
+                    &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            if let Ok(request) = args.Request() {
+                                if let Ok(headers) = request.Headers() {
+                                    let value = wide(&header);
+                                    let _ = headers.SetHeader(w!("Cookie"), PCWSTR(value.as_ptr()));
+                                }
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+                replay_token = Some(token);
+            }
         }
-        let (tx, rx) = mpsc::channel();
-        let mut token = 0;
-        web.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                let mut success = BOOL(0);
-                if let Some(a) = args {
-                    a.IsSuccess(&mut success)?;
+        if (profile == "syxt" || profile == "jwxt") && sealed_session_present(paths, profile) {
+            // A cookie written before its host has been opened is dropped. Open the host,
+            // put the sealed ticket back, and only then request the signed-in page.
+            let host = if profile == "jwxt" {
+                crate::jwxt::COOKIE_HOST
+            } else {
+                crate::syxt::COOKIE_HOST
+            };
+            let _ = navigate_to(&web, &format!("https://{host}/"), Duration::from_secs(8));
+            let names = install_saved_cookies(paths, &web, profile);
+            // Once the jar has the ticket, stop replacing Cookie. A hop can rotate it,
+            // and the sealed header would otherwise overwrite that new value.
+            if cookies_landed(&web, url, &names) {
+                if let Some(token) = replay_token.take() {
+                    let _ = web.remove_WebResourceRequested(token);
                 }
-                let _ = tx.send(success.as_bool());
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        web.Navigate(PCWSTR(wide(url).as_ptr()))?;
+            }
+        }
         if login && profile != "jwxt" {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let result = (|| -> Result<serde_json::Value> {
-            if !pump_until(&rx, Duration::from_secs(45))? {
+            if !navigate_to(&web, url, Duration::from_secs(45))? {
                 bail!("页面无法加载，请检查网络");
             }
             let value = if login && script.is_empty() {
@@ -402,7 +566,9 @@ pub fn snapshot(
             }
             Ok(value)
         })();
-        let _ = web.remove_NavigationCompleted(token);
+        if let Some(token) = replay_token {
+            let _ = web.remove_WebResourceRequested(token);
+        }
         let _ = controller.Close();
         drop(web);
         drop(controller);
