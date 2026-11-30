@@ -3868,6 +3868,8 @@ fn syxt_login_script_retries_until_the_session_can_read() {
     let script = include_str!("../assets/syxt_todos.js");
     assert!(script.contains("job.done && job.login"));
     assert!(script.contains("job.started = false"));
+    assert!(script.contains("input[type=password]"));
+    assert!(!script.contains("/webvpn/i"));
     assert!(syxt::login_script().contains("/api/todos?no-intercept=true"));
     let header = syxt::cookie_header(&[
         ("wengine_vpn_ticket".into(), "abc".into()),
@@ -4165,6 +4167,14 @@ fn syxt_snapshot_rejects_a_login_page() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("NeedsLogin"));
+    let portal = syxt::events_from_todo_body(200, "<html>webvpn 退出登录</html>", false)
+        .unwrap_err()
+        .to_string();
+    assert!(!portal.contains("NeedsLogin"), "{portal}");
+    let form = syxt::events_from_todo_body(200, "<html><input type=\"password\"></html>", false)
+        .unwrap_err()
+        .to_string();
+    assert!(form.contains("NeedsLogin"), "{form}");
 }
 
 #[test]

@@ -575,10 +575,13 @@ fn looks_like_login(body: &str) -> bool {
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return false;
     }
-    let head: String = trimmed.chars().take(1500).collect();
-    head.contains("登录")
-        || head.contains("统一身份认证")
-        || head.to_ascii_lowercase().contains("webvpn")
+    let head: String = trimmed.chars().take(4000).collect();
+    let lower = head.to_ascii_lowercase();
+    // A proxied page names webvpn in its scripts. That is not a login form.
+    head.contains("统一身份认证")
+        || lower.contains("type=\"password\"")
+        || lower.contains("type='password'")
+        || lower.contains("/cas/login")
 }
 
 fn todo_rows(value: &Value) -> Result<&Vec<Value>> {

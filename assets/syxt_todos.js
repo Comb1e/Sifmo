@@ -1,5 +1,12 @@
 (() => {
   const job = window.__syxtTodos || (window.__syxtTodos = {started: false, done: false, login: false});
+  const href = String(location.href || "");
+  const password = document.querySelector("input[type=password]");
+  const gate = /org\.xjtu\.edu\.cn/i.test(href)
+    || /\/login(?:[/?#]|$)/i.test(href)
+    || /cas_login/i.test(href)
+    || !!(password && password.offsetParent !== null);
+  if (gate) return {ready: false, login: true};
   if (job.done && job.login) {
     job.started = false;
     job.done = false;
@@ -16,7 +23,7 @@
         job.body = text.slice(0, cap);
         const head = text.slice(0, 1500);
         const html = /^\s*</.test(text);
-        job.login = response.status === 401 || response.status === 403 || (html && /登录|统一身份认证|webvpn/i.test(head));
+        job.login = response.status === 401 || response.status === 403 || (html && /统一身份认证|type=["']password["']|\/cas\/login/i.test(head));
       })
       .catch(() => { job.error = "待办读取失败"; })
       .finally(() => { job.done = true; });

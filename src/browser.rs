@@ -56,7 +56,21 @@ unsafe fn store_saved_session(
     profile: &str,
     value: &serde_json::Value,
 ) {
-    if !session_ready(profile, value) {
+    let syxt_cookies = if profile == "syxt" {
+        read_cookies(web, "").ok()
+    } else {
+        None
+    };
+    let ticket = syxt_cookies
+        .as_ref()
+        .is_some_and(|cookies| cookies.iter().any(|cookie| is_vpn_ticket(&cookie.name)));
+    // The ticket is the login. Keep it even when the todo request has not finished,
+    // so closing the window does not throw away a login that already succeeded.
+    if profile == "syxt" {
+        if !ticket && !session_ready(profile, value) {
+            return;
+        }
+    } else if !session_ready(profile, value) {
         return;
     }
     let (file, host, label) = match profile {
@@ -73,7 +87,7 @@ unsafe fn store_saved_session(
         _ => return,
     };
     let text = if profile == "syxt" {
-        let Ok(cookies) = read_cookies(web, "") else {
+        let Some(cookies) = syxt_cookies else {
             return;
         };
         let cookies: Vec<_> = cookies
@@ -206,7 +220,7 @@ unsafe fn read_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<ReadCookie>
         .unwrap_or(0);
     let mut found = Vec::new();
     for i in 0..count {
-        if found.len() == 32 {
+        if found.len() == 128 {
             break;
         }
         let cookie = cookies.GetValueAtIndex(i)?;
@@ -242,7 +256,19 @@ unsafe fn read_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<ReadCookie>
             same_site: same_site.0,
         });
     }
+    if found.len() > 32 {
+        found.sort_by_key(|cookie| usize::from(!is_vpn_ticket(&cookie.name)));
+        found.truncate(32);
+    }
     Ok(found)
+}
+fn is_vpn_ticket(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("wengine_vpn_ticket")
+}
+unsafe fn syxt_ticket(web: &ICoreWebView2) -> bool {
+    read_cookies(web, "https://webvpn.xjtu.edu.cn/")
+        .ok()
+        .is_some_and(|cookies| cookies.iter().any(|cookie| is_vpn_ticket(&cookie.name)))
 }
 unsafe fn take_pwstr(read: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> Result<String> {
     let mut slot = PWSTR::null();
@@ -455,7 +481,9 @@ pub fn snapshot(
         controller.SetIsVisible(true)?;
         web.Settings()?.SetAreDevToolsEnabled(false)?;
         let mut replay_token = None;
-        if profile == "syxt" {
+        // Interactive login must use the jar the portal just set. Forcing an older
+        // Cookie header here consumes the one-time login and the portal asks again.
+        if profile == "syxt" && !login {
             if let Some(header) = sealed_replay_header(paths, url) {
                 let filter = wide("https://webvpn.xjtu.edu.cn/*");
                 web.AddWebResourceRequestedFilter(
@@ -480,7 +508,10 @@ pub fn snapshot(
                 replay_token = Some(token);
             }
         }
-        if (profile == "syxt" || profile == "jwxt") && sealed_session_present(paths, profile) {
+        if !login
+            && (profile == "syxt" || profile == "jwxt")
+            && sealed_session_present(paths, profile)
+        {
             // A cookie written before its host has been opened is dropped. Open the host,
             // put the sealed ticket back, and only then request the signed-in page.
             let host = if profile == "jwxt" {
@@ -498,10 +529,36 @@ pub fn snapshot(
                 }
             }
         }
-        if login && profile != "jwxt" {
+        if login && profile != "jwxt" && profile != "syxt" {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let result = (|| -> Result<serde_json::Value> {
+            if login && profile == "syxt" {
+                // The portal sets the ticket while this document is open. A todos
+                // fetch before that ticket exists is a second login.
+                if !navigate_to(&web, "https://webvpn.xjtu.edu.cn/", Duration::from_secs(45))? {
+                    bail!("页面无法加载，请检查网络");
+                }
+                if !syxt_ticket(&web) {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let start = Instant::now();
+                    while !syxt_ticket(&web) {
+                        if !IsWindow(Some(hwnd)).as_bool()
+                            || start.elapsed() >= Duration::from_secs(600)
+                        {
+                            let value = serde_json::json!({"login_window_closed": true});
+                            store_saved_session(paths, &web, profile, &value);
+                            return Ok(value);
+                        }
+                        let (tx, rx) = mpsc::channel::<()>();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(400));
+                            let _ = tx.send(());
+                        });
+                        let _ = pump_until(&rx, Duration::from_secs(2));
+                    }
+                }
+            }
             if !navigate_to(&web, url, Duration::from_secs(45))? {
                 bail!("页面无法加载，请检查网络");
             }
@@ -539,7 +596,7 @@ pub fn snapshot(
                         Err(_) if login => {}
                         Err(error) => return Err(error),
                     }
-                    if profile == "jwxt" && latest["login"] == true {
+                    if (profile == "jwxt" || profile == "syxt") && latest["login"] == true {
                         let _ = ShowWindow(hwnd, SW_SHOW);
                     }
                     if latest["ready"] == true && (!login || latest["login"] != true) {
