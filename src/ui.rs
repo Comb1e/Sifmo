@@ -12,7 +12,14 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::*, Threading::*},
+        System::{
+            LibraryLoader::*,
+            RemoteDesktop::{
+                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+                NOTIFY_FOR_THIS_SESSION,
+            },
+            Threading::*,
+        },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -260,6 +267,7 @@ struct App {
     settings: Settings,
     db: Store,
     widget: HWND,
+    hotkey_window: HWND,
     calendar: HWND,
     settings_window: HWND,
     form_window: HWND,
@@ -298,6 +306,25 @@ struct App {
     group_rows: Vec<usize>,
 }
 static mut APP: *mut App = std::ptr::null_mut();
+static mut TASKBAR_CREATED: u32 = 0;
+/// A window counts as visible only when its rectangle meets the work area.
+/// Touching an edge is still off-screen: the next hotkey brings it back.
+pub(crate) fn work_area_contains_window(window: RECT, work: RECT) -> bool {
+    window.left < work.right
+        && window.right > work.left
+        && window.top < work.bottom
+        && window.bottom > work.top
+}
+pub(crate) fn widget_restore_origin(work: RECT) -> (i32, i32) {
+    (work.left.saturating_add(12), work.top.saturating_add(12))
+}
+/// Sleep and lid-close drop a `RegisterHotKey` binding. Lock and suspend do not.
+pub(crate) fn hotkey_binding_expired(power_event: u32) -> bool {
+    matches!(power_event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND)
+}
+pub(crate) fn session_needs_hotkey(session_event: u32) -> bool {
+    session_event == WTS_SESSION_UNLOCK
+}
 fn color(hex: &str) -> COLORREF {
     let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
     COLORREF(((rgb & 255) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 255))
@@ -710,6 +737,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             settings,
             db,
             widget: HWND::default(),
+            hotkey_window: HWND::default(),
             calendar: HWND::default(),
             settings_window: HWND::default(),
             form_window: HWND::default(),
@@ -806,22 +834,28 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
             &corner as *const _ as *const _,
             4,
         );
-        let (modifiers, key) = platform::parse_hotkey(&a.settings.hotkey)?;
-        if RegisterHotKey(Some(a.widget), 1, modifiers, key).is_err() {
+        a.hotkey_window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(wide(WIDGET_CLASS).as_ptr()),
+            PCWSTR(wide("SifmoHotkey").as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance),
+            None,
+        )?;
+        // The binding lives on a message-only window. Hiding the widget no longer
+        // drops it, and a later resume can register the same id again.
+        if !rebind_hotkey() {
             a.message = "快捷键已被占用，请在设置中修改".into();
         }
-        let mut icon = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: a.widget,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: TRAY,
-            hIcon: small_icon,
-            ..Default::default()
-        };
-        let tip = wide("Sifmo · 双击打开月历");
-        icon.szTip[..tip.len()].copy_from_slice(&tip);
-        let _ = Shell_NotifyIconW(NIM_ADD, &icon);
+        restore_tray(a.widget);
+        TASKBAR_CREATED = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let _ = WTSRegisterSessionNotification(a.widget, NOTIFY_FOR_THIS_SESSION);
         let _ = ShowWindow(a.widget, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             a.widget,
@@ -857,8 +891,10 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
         }
         let a = Box::from_raw(APP);
         APP = std::ptr::null_mut();
-        let _ = UnregisterHotKey(Some(a.widget), 1);
-        let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
+        let _ = UnregisterHotKey(Some(a.hotkey_window), 1);
+        let _ = WTSUnRegisterSessionNotification(a.widget);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(a.widget, small_icon));
+        let _ = DestroyWindow(a.hotkey_window);
         let _ = a.paths.clean_tmp();
         for font in a.control_fonts.values() {
             let _ = DeleteObject((*font).into());
@@ -1026,6 +1062,32 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_HOTKEY => {
             toggle();
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if hwnd == app().widget => {
+            if hotkey_binding_expired(w.0 as u32) {
+                let _ = rebind_hotkey();
+                if IsWindowVisible(hwnd).as_bool() {
+                    move_onto_work_area(hwnd);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_WTSSESSION_CHANGE if hwnd == app().widget => {
+            if session_needs_hotkey(w.0 as u32) {
+                let _ = rebind_hotkey();
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE if hwnd == app().widget => {
+            if IsWindowVisible(hwnd).as_bool() {
+                move_onto_work_area(hwnd);
+            }
+            LRESULT(0)
+        }
+        msg if msg != 0 && msg == TASKBAR_CREATED && hwnd == app().widget => {
+            restore_tray(hwnd);
+            let _ = rebind_hotkey();
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1255,13 +1317,128 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
 }
 unsafe fn toggle() {
-    let a = app();
-    let show = if IsWindowVisible(a.widget).as_bool() {
-        SW_HIDE
+    let hwnd = app().widget;
+    if widget_is_present(hwnd) {
+        let _ = ShowWindow(hwnd, SW_HIDE);
     } else {
-        SW_SHOWNOACTIVATE
+        reveal_widget();
+    }
+}
+unsafe fn widget_is_present(hwnd: HWND) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return false;
+    }
+    let mut window = RECT::default();
+    let Some(work) = monitor_work_area(hwnd) else {
+        return false;
     };
-    let _ = ShowWindow(a.widget, show);
+    GetWindowRect(hwnd, &mut window).is_ok() && work_area_contains_window(window, work)
+}
+unsafe fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, std::ptr::addr_of_mut!(info)).as_bool() {
+        return None;
+    }
+    Some(info.rcWork)
+}
+unsafe fn reveal_widget() {
+    let hwnd = app().widget;
+    move_onto_work_area(hwnd);
+    // SW_SHOWNOACTIVATE leaves a tool window under whichever topmost window
+    // appeared while this one was hidden, and there is no taskbar button.
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    if !SetForegroundWindow(hwnd).as_bool() {
+        let foreground = GetForegroundWindow();
+        let fore = GetWindowThreadProcessId(foreground, None);
+        let current = GetCurrentThreadId();
+        if fore != 0 && fore != current && AttachThreadInput(fore, current, true).as_bool() {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(fore, current, false);
+        }
+    }
+    invalidate(hwnd);
+}
+unsafe fn move_onto_work_area(hwnd: HWND) {
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_ok()
+        && monitor_work_area(hwnd).is_some_and(|work| work_area_contains_window(window, work))
+    {
+        return;
+    }
+    let mut cursor = POINT::default();
+    if GetCursorPos(&mut cursor).is_err() {
+        return;
+    }
+    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, std::ptr::addr_of_mut!(info)).as_bool() {
+        return;
+    }
+    let (x, y) = widget_restore_origin(info.rcWork);
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        x,
+        y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+unsafe fn rebind_hotkey() -> bool {
+    let hwnd = app().hotkey_window;
+    let Ok((modifiers, key)) = platform::parse_hotkey(&app().settings.hotkey) else {
+        return false;
+    };
+    let _ = UnregisterHotKey(Some(hwnd), 1);
+    let registered = RegisterHotKey(Some(hwnd), 1, modifiers, key).is_ok();
+    if !registered {
+        platform::log(&app().paths, "快捷键重新登记失败");
+    }
+    registered
+}
+unsafe fn tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = wide("Sifmo · 双击打开月历");
+    data.szTip[..tip.len()].copy_from_slice(&tip);
+    data
+}
+unsafe fn restore_tray(hwnd: HWND) {
+    let Ok(icon) = platform::app_icon(app().instance, true) else {
+        return;
+    };
+    let data = tray_data(hwnd, icon);
+    if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+    }
 }
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
@@ -3368,9 +3545,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         COURSE_PICKER => show_course_picker()?,
         SAVE_COURSES => save_course_selection()?,
         DISCOVER_COURSES | REFRESH_CODEX | VERIFY_API | REFRESH_GROK => start_source_work(id),
-        SHOW => {
-            let _ = ShowWindow(app().widget, SW_SHOWNOACTIVATE);
-        }
+        SHOW => reveal_widget(),
         MONTH => show_calendar()?,
         REFRESH => start_refresh(),
         REFRESH_SECTION => start_section_refresh(),
@@ -4154,10 +4329,11 @@ unsafe fn save_form() -> Result<()> {
             s.validate()?;
             let (mods, key) = platform::parse_hotkey(&s.hotkey)?;
             if s.hotkey != a.settings.hotkey {
-                RegisterHotKey(Some(a.widget), 2, mods, key).context("快捷键已被其他应用占用")?;
-                let _ = UnregisterHotKey(Some(a.widget), 1);
-                let _ = UnregisterHotKey(Some(a.widget), 2);
-                RegisterHotKey(Some(a.widget), 1, mods, key)?;
+                let hotkey = a.hotkey_window;
+                RegisterHotKey(Some(hotkey), 2, mods, key).context("快捷键已被其他应用占用")?;
+                let _ = UnregisterHotKey(Some(hotkey), 1);
+                let _ = UnregisterHotKey(Some(hotkey), 2);
+                RegisterHotKey(Some(hotkey), 1, mods, key)?;
             }
             if !values[0].is_empty() {
                 platform::protect(&a.paths, &values[0])?;

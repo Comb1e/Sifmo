@@ -1632,6 +1632,70 @@ fn hotkey_validation_requires_modifier() {
     assert!(crate::platform::parse_hotkey("Ctrl+A+B").is_err());
 }
 #[test]
+fn hidden_widget_returns_to_the_current_work_area() {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{
+            PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WTS_SESSION_LOCK,
+            WTS_SESSION_UNLOCK,
+        },
+    };
+    let screen = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    let inside = |l, t, r, b| {
+        crate::ui::work_area_contains_window(
+            RECT {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            },
+            screen,
+        )
+    };
+    assert!(inside(12, 12, 372, 652));
+    assert!(inside(-199, 10, 1, 110));
+    assert!(!inside(-200, 10, 0, 110));
+    assert!(!inside(10, -100, 210, 0));
+    assert!(!inside(1920, 10, 2120, 110));
+    assert_eq!(crate::ui::widget_restore_origin(screen), (12, 12));
+    let left_monitor = RECT {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1080,
+    };
+    assert!(crate::ui::work_area_contains_window(
+        RECT {
+            left: -100,
+            top: 0,
+            right: -50,
+            bottom: 40
+        },
+        left_monitor
+    ));
+    assert!(!crate::ui::work_area_contains_window(
+        RECT {
+            left: 10,
+            top: 10,
+            right: 110,
+            bottom: 110
+        },
+        left_monitor
+    ));
+    assert_eq!(crate::ui::widget_restore_origin(left_monitor), (-1908, 12));
+    assert!(crate::ui::hotkey_binding_expired(PBT_APMRESUMEAUTOMATIC));
+    assert!(crate::ui::hotkey_binding_expired(PBT_APMRESUMESUSPEND));
+    assert!(!crate::ui::hotkey_binding_expired(PBT_APMSUSPEND));
+    assert!(!crate::ui::hotkey_binding_expired(0));
+    assert!(crate::ui::session_needs_hotkey(WTS_SESSION_UNLOCK));
+    assert!(!crate::ui::session_needs_hotkey(WTS_SESSION_LOCK));
+}
+#[test]
 fn browser_endpoint_stays_local_and_uses_only_the_browser_target() {
     assert_eq!(
         crate::chromium::endpoint("54000\n/devtools/browser/fixture\n").unwrap(),
