@@ -3869,6 +3869,7 @@ fn syxt_login_script_retries_until_the_session_can_read() {
     assert!(script.contains("job.done && job.login"));
     assert!(script.contains("job.started = false"));
     assert!(script.contains("input[type=password]"));
+    assert!(script.contains("job.seen"));
     assert!(!script.contains("/webvpn/i"));
     assert!(syxt::login_script().contains("/api/todos?no-intercept=true"));
     let header = syxt::cookie_header(&[

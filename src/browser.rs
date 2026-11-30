@@ -56,21 +56,8 @@ unsafe fn store_saved_session(
     profile: &str,
     value: &serde_json::Value,
 ) {
-    let syxt_cookies = if profile == "syxt" {
-        read_cookies(web, "").ok()
-    } else {
-        None
-    };
-    let ticket = syxt_cookies
-        .as_ref()
-        .is_some_and(|cookies| cookies.iter().any(|cookie| is_vpn_ticket(&cookie.name)));
-    // The ticket is the login. Keep it even when the todo request has not finished,
-    // so closing the window does not throw away a login that already succeeded.
-    if profile == "syxt" {
-        if !ticket && !session_ready(profile, value) {
-            return;
-        }
-    } else if !session_ready(profile, value) {
+    // A leftover WebVPN ticket is not a finished login. Seal it only after todos load.
+    if !session_ready(profile, value) {
         return;
     }
     let (file, host, label) = match profile {
@@ -87,7 +74,7 @@ unsafe fn store_saved_session(
         _ => return,
     };
     let text = if profile == "syxt" {
-        let Some(cookies) = syxt_cookies else {
+        let Ok(cookies) = read_cookies(web, "") else {
             return;
         };
         let cookies: Vec<_> = cookies
@@ -265,10 +252,33 @@ unsafe fn read_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<ReadCookie>
 fn is_vpn_ticket(name: &str) -> bool {
     name.to_ascii_lowercase().contains("wengine_vpn_ticket")
 }
-unsafe fn syxt_ticket(web: &ICoreWebView2) -> bool {
-    read_cookies(web, "https://webvpn.xjtu.edu.cn/")
-        .ok()
-        .is_some_and(|cookies| cookies.iter().any(|cookie| is_vpn_ticket(&cookie.name)))
+unsafe fn clear_vpn_tickets(web: &ICoreWebView2) {
+    let Ok(manager) = web
+        .cast::<ICoreWebView2_2>()
+        .and_then(|view| view.CookieManager())
+    else {
+        return;
+    };
+    // The profile jar is readable once a document has opened. about:blank does not
+    // send the dead ticket to WebVPN.
+    let _ = navigate_to(web, "about:blank", Duration::from_secs(5));
+    let mut names = vec!["wengine_vpn_ticketwebvpn_xjtu_edu_cn".to_string()];
+    if let Ok(cookies) = read_cookies(web, "https://webvpn.xjtu.edu.cn/") {
+        for cookie in cookies {
+            if is_vpn_ticket(&cookie.name) && !names.contains(&cookie.name) {
+                names.push(cookie.name);
+            }
+        }
+    }
+    for name in names {
+        let name_w = wide(&name);
+        let empty = wide("");
+        let _ = manager.DeleteCookiesWithDomainAndPath(
+            PCWSTR(name_w.as_ptr()),
+            PCWSTR(empty.as_ptr()),
+            PCWSTR(empty.as_ptr()),
+        );
+    }
 }
 unsafe fn take_pwstr(read: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> Result<String> {
     let mut slot = PWSTR::null();
@@ -529,36 +539,14 @@ pub fn snapshot(
                 }
             }
         }
-        if login && profile != "jwxt" && profile != "syxt" {
+        if login && profile == "syxt" {
+            // A dead ticket sent with the new CAS login makes WebVPN show the form again.
+            clear_vpn_tickets(&web);
+        }
+        if login && profile != "jwxt" {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let result = (|| -> Result<serde_json::Value> {
-            if login && profile == "syxt" {
-                // The portal sets the ticket while this document is open. A todos
-                // fetch before that ticket exists is a second login.
-                if !navigate_to(&web, "https://webvpn.xjtu.edu.cn/", Duration::from_secs(45))? {
-                    bail!("页面无法加载，请检查网络");
-                }
-                if !syxt_ticket(&web) {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let start = Instant::now();
-                    while !syxt_ticket(&web) {
-                        if !IsWindow(Some(hwnd)).as_bool()
-                            || start.elapsed() >= Duration::from_secs(600)
-                        {
-                            let value = serde_json::json!({"login_window_closed": true});
-                            store_saved_session(paths, &web, profile, &value);
-                            return Ok(value);
-                        }
-                        let (tx, rx) = mpsc::channel::<()>();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(400));
-                            let _ = tx.send(());
-                        });
-                        let _ = pump_until(&rx, Duration::from_secs(2));
-                    }
-                }
-            }
             if !navigate_to(&web, url, Duration::from_secs(45))? {
                 bail!("页面无法加载，请检查网络");
             }

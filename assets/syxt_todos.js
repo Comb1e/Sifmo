@@ -1,12 +1,21 @@
 (() => {
-  const job = window.__syxtTodos || (window.__syxtTodos = {started: false, done: false, login: false});
+  const job = window.__syxtTodos || (window.__syxtTodos = {started: false, done: false, login: false, href: "", seen: 0});
   const href = String(location.href || "");
   const password = document.querySelector("input[type=password]");
-  const gate = /org\.xjtu\.edu\.cn/i.test(href)
+  const asking = /org\.xjtu\.edu\.cn/i.test(href)
     || /\/login(?:[/?#]|$)/i.test(href)
     || /cas_login/i.test(href)
     || !!(password && password.offsetParent !== null);
-  if (gate) return {ready: false, login: true};
+  if (asking) return {ready: false, login: true};
+  const onApp = /\/user\/index/.test(href) || /\/api\/todos/.test(href);
+  if (!onApp || document.readyState !== "complete") return {ready: false};
+  if (job.href !== href) {
+    job.href = href;
+    job.seen = 1;
+    return {ready: false};
+  }
+  job.seen += 1;
+  if (job.seen < 2) return {ready: false};
   if (job.done && job.login) {
     job.started = false;
     job.done = false;
