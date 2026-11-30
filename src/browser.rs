@@ -184,6 +184,13 @@ struct ReadCookie {
     same_site: i32,
 }
 unsafe fn read_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<ReadCookie>> {
+    read_cookies_ext(web, url, true)
+}
+unsafe fn read_cookies_ext(
+    web: &ICoreWebView2,
+    url: &str,
+    extend_session: bool,
+) -> Result<Vec<ReadCookie>> {
     let manager = web.cast::<ICoreWebView2_2>()?.CookieManager()?;
     let (tx, rx) = mpsc::channel();
     let url = wide(url);
@@ -215,11 +222,14 @@ unsafe fn read_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<ReadCookie>
         cookie.IsSession(&mut session)?;
         let mut expires = 0f64;
         cookie.Expires(&mut expires)?;
-        if let Some(expiry) = crate::syxt::persisted_cookie_expiry(now, session.as_bool(), expires)
-        {
-            if cookie.SetExpires(expiry).is_ok() {
-                let _ = manager.AddOrUpdateCookie(&cookie);
-                expires = expiry;
+        if extend_session {
+            if let Some(expiry) =
+                crate::syxt::persisted_cookie_expiry(now, session.as_bool(), expires)
+            {
+                if cookie.SetExpires(expiry).is_ok() {
+                    let _ = manager.AddOrUpdateCookie(&cookie);
+                    expires = expiry;
+                }
             }
         }
         let name = take_pwstr(|slot| unsafe { cookie.Name(slot) })?;
@@ -252,6 +262,71 @@ unsafe fn read_cookies(web: &ICoreWebView2, url: &str) -> Result<Vec<ReadCookie>
 fn is_vpn_ticket(name: &str) -> bool {
     name.to_ascii_lowercase().contains("wengine_vpn_ticket")
 }
+/// Host-only WebVPN tickets are stored on `webvpn.xjtu.edu.cn` with path `/`.
+/// An empty domain does not match that row.
+pub(crate) fn vpn_ticket_delete_keys(domain: &str, path: &str) -> Vec<(String, String)> {
+    let host = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if host != "webvpn.xjtu.edu.cn" {
+        return Vec::new();
+    }
+    let path = if path.is_empty() { "/" } else { path };
+    vec![
+        (host.clone(), path.to_string()),
+        (format!(".{host}"), path.to_string()),
+    ]
+}
+/// Delete a leftover WebVPN ticket before the WebView process loads the jar.
+/// A later in-process delete does not stop that process from sending the row
+/// it already read.
+pub(crate) fn purge_stale_vpn_tickets(profile_dir: &std::path::Path) -> rusqlite::Result<usize> {
+    let mut deleted = 0;
+    for db in [
+        profile_dir
+            .join("EBWebView")
+            .join("Default")
+            .join("Network")
+            .join("Cookies"),
+        profile_dir
+            .join("EBWebView")
+            .join("Default")
+            .join("Cookies"),
+    ] {
+        if !db.is_file() {
+            continue;
+        }
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        deleted += conn.execute(
+            "DELETE FROM cookies WHERE host_key IN (?1, ?2) AND name LIKE '%wengine_vpn_ticket%'",
+            ["webvpn.xjtu.edu.cn", ".webvpn.xjtu.edu.cn"],
+        )?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    Ok(deleted)
+}
+unsafe fn delete_vpn_ticket(manager: &ICoreWebView2CookieManager, cookie: &ReadCookie) {
+    let name = wide(&cookie.name);
+    let uri = wide("https://webvpn.xjtu.edu.cn/");
+    let _ = manager.DeleteCookies(PCWSTR(name.as_ptr()), PCWSTR(uri.as_ptr()));
+    for (domain, path) in vpn_ticket_delete_keys(&cookie.domain, &cookie.path) {
+        let domain_w = wide(&domain);
+        let path_w = wide(&path);
+        let _ = manager.DeleteCookiesWithDomainAndPath(
+            PCWSTR(name.as_ptr()),
+            PCWSTR(domain_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+        );
+        let value = wide("x");
+        if let Ok(created) = manager.CreateCookie(
+            PCWSTR(name.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            PCWSTR(domain_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+        ) {
+            let _ = manager.DeleteCookie(&created);
+        }
+    }
+}
 unsafe fn clear_vpn_tickets(web: &ICoreWebView2) {
     let Ok(manager) = web
         .cast::<ICoreWebView2_2>()
@@ -259,25 +334,36 @@ unsafe fn clear_vpn_tickets(web: &ICoreWebView2) {
     else {
         return;
     };
-    // The profile jar is readable once a document has opened. about:blank does not
-    // send the dead ticket to WebVPN.
+    // about:blank opens the jar without sending the ticket to WebVPN.
     let _ = navigate_to(web, "about:blank", Duration::from_secs(5));
-    let mut names = vec!["wengine_vpn_ticketwebvpn_xjtu_edu_cn".to_string()];
-    if let Ok(cookies) = read_cookies(web, "https://webvpn.xjtu.edu.cn/") {
-        for cookie in cookies {
-            if is_vpn_ticket(&cookie.name) && !names.contains(&cookie.name) {
-                names.push(cookie.name);
-            }
+    let start = Instant::now();
+    let mut saw_store = false;
+    while start.elapsed() < Duration::from_secs(2) {
+        let Ok(cookies) = read_cookies_ext(web, "", false) else {
+            return;
+        };
+        if cookies
+            .iter()
+            .any(|cookie| cookie.domain.contains("xjtu.edu.cn"))
+        {
+            saw_store = true;
         }
-    }
-    for name in names {
-        let name_w = wide(&name);
-        let empty = wide("");
-        let _ = manager.DeleteCookiesWithDomainAndPath(
-            PCWSTR(name_w.as_ptr()),
-            PCWSTR(empty.as_ptr()),
-            PCWSTR(empty.as_ptr()),
-        );
+        let tickets: Vec<_> = cookies
+            .into_iter()
+            .filter(|cookie| is_vpn_ticket(&cookie.name))
+            .collect();
+        if tickets.is_empty() && saw_store {
+            return;
+        }
+        for cookie in &tickets {
+            delete_vpn_ticket(&manager, cookie);
+        }
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = tx.send(());
+        });
+        let _ = pump_until(&rx, Duration::from_millis(200));
     }
 }
 unsafe fn take_pwstr(read: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> Result<String> {
@@ -457,6 +543,10 @@ pub fn snapshot(
         // Login cookies stay in this data-directory profile across program updates.
         let user_dir = paths.profile(profile);
         std::fs::create_dir_all(&user_dir)?;
+        if login && profile == "syxt" {
+            // Drop the ticket row before this process reads the cookie store.
+            let _ = purge_stale_vpn_tickets(&user_dir);
+        }
         let (tx, rx) = mpsc::channel();
         CreateCoreWebView2EnvironmentWithOptions(
             None,

@@ -3872,6 +3872,13 @@ fn syxt_login_script_retries_until_the_session_can_read() {
     assert!(script.contains("job.seen"));
     assert!(!script.contains("/webvpn/i"));
     assert!(syxt::login_script().contains("/api/todos?no-intercept=true"));
+    assert!(browser::vpn_ticket_delete_keys("webvpn.xjtu.edu.cn", "/")
+        .contains(&("webvpn.xjtu.edu.cn".into(), "/".into())));
+    assert!(browser::vpn_ticket_delete_keys(".webvpn.xjtu.edu.cn", "")
+        .contains(&(".webvpn.xjtu.edu.cn".into(), "/".into())));
+    assert!(browser::vpn_ticket_delete_keys("webvpn.xjtu.edu.cn.evil.com", "/").is_empty());
+    assert!(browser::vpn_ticket_delete_keys("notxjtu.edu.cn", "/").is_empty());
+    assert!(browser::vpn_ticket_delete_keys("", "/").is_empty());
     let header = syxt::cookie_header(&[
         ("wengine_vpn_ticket".into(), "abc".into()),
         ("bad name".into(), "no".into()),
@@ -3880,6 +3887,61 @@ fn syxt_login_script_retries_until_the_session_can_read() {
     .unwrap();
     assert_eq!(header, "wengine_vpn_ticket=abc; show_vpn=1");
     assert!(syxt::cookie_header(&[("a".into(), "x\ny".into())]).is_none());
+}
+
+#[test]
+fn syxt_login_purges_only_the_webvpn_ticket_row() {
+    let root = std::env::temp_dir().join(format!("sifmo-syxt-ticket-{}", std::process::id()));
+    let db = root
+        .join("EBWebView")
+        .join("Default")
+        .join("Network")
+        .join("Cookies");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT);
+         INSERT INTO cookies VALUES
+           ('webvpn.xjtu.edu.cn', 'wengine_vpn_ticketwebvpn_xjtu_edu_cn', 'stale'),
+           ('.webvpn.xjtu.edu.cn', 'wengine_vpn_ticketwebvpn_xjtu_edu_cn', 'stale-dot'),
+           ('webvpn.xjtu.edu.cn', 'show_vpn', '1'),
+           ('notxjtu.edu.cn', 'wengine_vpn_ticketwebvpn_xjtu_edu_cn', 'keep'),
+           ('webvpn.xjtu.edu.cn.evil.com', 'wengine_vpn_ticket', 'keep');",
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(browser::purge_stale_vpn_tickets(&root).unwrap(), 2);
+    let names = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut rows = conn
+            .prepare("SELECT host_key, name FROM cookies ORDER BY host_key, name")
+            .unwrap();
+        let found = rows
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        found.map(|row| row.unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names,
+        vec![
+            (
+                "notxjtu.edu.cn".to_string(),
+                "wengine_vpn_ticketwebvpn_xjtu_edu_cn".to_string()
+            ),
+            ("webvpn.xjtu.edu.cn".to_string(), "show_vpn".to_string()),
+            (
+                "webvpn.xjtu.edu.cn.evil.com".to_string(),
+                "wengine_vpn_ticket".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        browser::purge_stale_vpn_tickets(&root.join("missing")).unwrap(),
+        0
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
