@@ -318,10 +318,33 @@ fn date_range_oracle_matches_enumerated_days() {
     }
 }
 #[test]
-fn widget_excludes_today() {
+fn widget_starts_today_and_covers_four_days() {
+    let zone = chrono_tz::Asia::Shanghai;
     let (from, until) = widget_dates();
-    assert_eq!(from, today() + Duration::days(1));
-    assert_eq!(until - from, Duration::days(3));
+    let today = today();
+    assert_eq!(from, today);
+    assert_eq!(until, today + Duration::days(4));
+    let on = |day: NaiveDate| event(&day.to_string(), "");
+    assert!(on(today).overlaps(from, until, zone));
+    assert!(on(today + Duration::days(3)).overlaps(from, until, zone));
+    assert!(!on(today - Duration::days(1)).overlaps(from, until, zone));
+    assert!(!on(today + Duration::days(4)).overlaps(from, until, zone));
+    let mut deadline_last = event("", "");
+    deadline_last.deadline = moment(&(today + Duration::days(3)).to_string());
+    assert!(deadline_last.overlaps(from, until, zone));
+    let mut deadline_after = event("", "");
+    deadline_after.deadline = moment(&(today + Duration::days(4)).to_string());
+    assert!(!deadline_after.overlaps(from, until, zone));
+    let spanning = event(
+        &(today - Duration::days(1)).to_string(),
+        &(today + Duration::days(4)).to_string(),
+    );
+    assert!(!spanning.overlaps(from, until, zone));
+    let ends_inside = event(
+        &(today - Duration::days(2)).to_string(),
+        &(today + Duration::days(3)).to_string(),
+    );
+    assert!(ends_inside.overlaps(from, until, zone));
 }
 #[test]
 fn state_machine_rejects_skipped_phase() {

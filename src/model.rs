@@ -553,6 +553,8 @@ pub fn beijing_clock(now: DateTime<Tz>) -> String {
 pub fn beijing_date_label(now: DateTime<Tz>) -> String {
     format!("北京时间  ·  {}", now.format("%m月%d日"))
 }
+/// Half-open Beijing window `[today, today + 4)`. The widget shows today and the next three days.
 pub fn widget_dates() -> (NaiveDate, NaiveDate) {
-    (today() + Duration::days(1), today() + Duration::days(4))
+    let start = today();
+    (start, start + Duration::days(4))
 }

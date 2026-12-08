@@ -588,10 +588,10 @@ fn card_heading(event: &Event) -> String {
 }
 fn column_empty(column: ScheduleColumn, widget: bool) -> &'static str {
     match (widget, column) {
-        (true, ScheduleColumn::Done) => "这三天暂无已完成",
-        (true, ScheduleColumn::Hot) => "这三天暂无热点信息",
-        (true, ScheduleColumn::Open) => "这三天暂无未完成",
-        (true, ScheduleColumn::Agenda) => "这三天暂无日程",
+        (true, ScheduleColumn::Done) => "这四天暂无已完成",
+        (true, ScheduleColumn::Hot) => "这四天暂无热点信息",
+        (true, ScheduleColumn::Open) => "这四天暂无未完成",
+        (true, ScheduleColumn::Agenda) => "这四天暂无日程",
         (false, ScheduleColumn::Done) => "暂无已完成",
         (false, ScheduleColumn::Hot) => "暂无热点信息",
         (false, ScheduleColumn::Open) => "暂无未完成",
@@ -1549,7 +1549,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
     text(
         dc,
         &format!(
-            "明天起三天  {} — {}",
+            "今天起四天  {} — {}",
             from.format("%m.%d"),
             (until - Duration::days(1)).format("%m.%d")
         ),
@@ -1592,7 +1592,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         rounded(dc, rect(16, y, width - 32, 115, s), color(&t.card), s);
         text(
             dc,
-            "这三天暂无事件",
+            "这四天暂无事件",
             rect(30, y + 22, width - 60, 28, s),
             16,
             color(&t.text),
@@ -1601,7 +1601,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         );
         text(
             dc,
-            "打开月历查看今天和其他日期",
+            "打开月历查看其他日期",
             rect(30, y + 57, width - 60, 26, s),
             12,
             color(&t.muted),
