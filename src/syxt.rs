@@ -22,6 +22,221 @@ fn proxied(path: &str) -> String {
     format!("https://webvpn.xjtu.edu.cn/https/{LMS_CIPHER}{path}")
 }
 
+const VPN_PREFIX: &str = "77726476706e69737468656265737421";
+const VPN_KEY: &[u8; 16] = b"wrdvpnisthebest!";
+
+/// Rewrite one school `http`/`https` URL onto `webvpn.xjtu.edu.cn`.
+/// An address that is already on that host is returned unchanged.
+/// The host cipher is AES-128-CFB with the public WebVPN key and IV.
+pub fn webvpn_url(raw: &str) -> Result<String> {
+    let parsed = url::Url::parse(raw).context("学校地址无法识别")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("学校地址无法识别");
+    }
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        bail!("学校地址无法识别");
+    }
+    let host = parsed
+        .host_str()
+        .context("学校地址无法识别")?
+        .to_ascii_lowercase();
+    if host == COOKIE_HOST {
+        if scheme == "https" {
+            return Ok(raw.to_string());
+        }
+        bail!("学校地址无法识别");
+    }
+    if !(host == "xjtu.edu.cn" || host.ends_with(".xjtu.edu.cn")) {
+        bail!("学校地址无法识别");
+    }
+    let port = parsed
+        .port()
+        .map(|port| format!("-{port}"))
+        .unwrap_or_default();
+    let path = parsed.path().trim_start_matches('/');
+    let query = parsed
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let cipher = encrypt_host(&host)?;
+    Ok(format!(
+        "https://{COOKIE_HOST}/{scheme}{port}/{VPN_PREFIX}{cipher}/{path}{query}"
+    ))
+}
+
+fn encrypt_host(host: &str) -> Result<String> {
+    let plain = host.as_bytes();
+    if plain.is_empty() || plain.len() > 253 {
+        bail!("学校地址无法识别");
+    }
+    use windows::Win32::Security::Cryptography::{
+        BCryptEncrypt, BCryptGenerateSymmetricKey, BCryptGetProperty, BCryptOpenAlgorithmProvider,
+        BCryptSetProperty, BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_CHAINING_MODE,
+        BCRYPT_CHAIN_MODE_ECB, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE, BCRYPT_OBJECT_LENGTH,
+    };
+    unsafe {
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        let status =
+            BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_AES_ALGORITHM, None, Default::default());
+        if status.0 != 0 {
+            bail!("WebVPN 地址无法生成");
+        }
+        let alg = CloseAlg(alg);
+        let mode = wide_property(BCRYPT_CHAIN_MODE_ECB);
+        let status = BCryptSetProperty((*alg).into(), BCRYPT_CHAINING_MODE, &mode, 0);
+        if status.0 != 0 {
+            bail!("WebVPN 地址无法生成");
+        }
+        let mut len_buf = [0u8; 4];
+        let mut written = 0u32;
+        let status = BCryptGetProperty(
+            (*alg).into(),
+            BCRYPT_OBJECT_LENGTH,
+            Some(&mut len_buf),
+            &mut written,
+            0,
+        );
+        if status.0 != 0 || written != 4 {
+            bail!("WebVPN 地址无法生成");
+        }
+        let object_len = usize::try_from(u32::from_le_bytes(len_buf)).unwrap_or(0);
+        if object_len == 0 || object_len > 1_048_576 {
+            bail!("WebVPN 地址无法生成");
+        }
+        let mut object = vec![0u8; object_len];
+        let mut key = BCRYPT_KEY_HANDLE::default();
+        let status = BCryptGenerateSymmetricKey(*alg, &mut key, Some(&mut object), VPN_KEY, 0);
+        if status.0 != 0 {
+            bail!("WebVPN 地址无法生成");
+        }
+        let key = CloseKey(key);
+        let mut shift = *VPN_KEY;
+        let mut out = Vec::with_capacity(plain.len());
+        let mut offset = 0;
+        while offset < plain.len() {
+            let mut keystream = [0u8; 16];
+            let mut out_len = 0u32;
+            let status = BCryptEncrypt(
+                *key,
+                Some(&shift),
+                None,
+                None,
+                Some(&mut keystream),
+                &mut out_len,
+                BCRYPT_FLAGS(0),
+            );
+            if status.0 != 0 || out_len != 16 {
+                bail!("WebVPN 地址无法生成");
+            }
+            let n = (plain.len() - offset).min(16);
+            let mut next = [0u8; 16];
+            for (i, plain_byte) in plain[offset..offset + n].iter().enumerate() {
+                let cipher = plain_byte ^ keystream[i];
+                out.push(cipher);
+                next[i] = cipher;
+            }
+            if n == 16 {
+                shift = next;
+            }
+            offset += n;
+        }
+        drop(key);
+        drop(object);
+        Ok(out.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+}
+
+struct CloseAlg(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE);
+impl Drop for CloseAlg {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_invalid() {
+                let _ =
+                    windows::Win32::Security::Cryptography::BCryptCloseAlgorithmProvider(self.0, 0);
+            }
+        }
+    }
+}
+impl std::ops::Deref for CloseAlg {
+    type Target = windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+struct CloseKey(windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE);
+impl Drop for CloseKey {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_invalid() {
+                let _ = windows::Win32::Security::Cryptography::BCryptDestroyKey(self.0);
+            }
+        }
+    }
+}
+impl std::ops::Deref for CloseKey {
+    type Target = windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn wide_property(value: windows::core::PCWSTR) -> Vec<u8> {
+    let mut count = 0usize;
+    unsafe {
+        while count < 64 && *value.0.add(count) != 0 {
+            count += 1;
+        }
+        std::slice::from_raw_parts(value.0, count + 1)
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect()
+    }
+}
+
+/// Fold cookies captured on a school page into the shared WebVPN jar.
+/// A raw cookie header is never written over that JSON.
+pub(crate) fn merge_shared_session(paths: &crate::config::Paths, incoming: &[SavedCookie]) {
+    if incoming.is_empty() {
+        return;
+    }
+    let path = session_file(paths);
+    let sealed = crate::platform::unseal(&path).unwrap_or_default();
+    let mut cookies = decode_saved_cookies(&sealed, COOKIE_HOST);
+    let before = encode_saved_cookies(&cookies);
+    for cookie in incoming {
+        let Some(cookie) = SavedCookie::try_new(
+            cookie.name.clone(),
+            cookie.value.clone(),
+            cookie.domain.clone(),
+            cookie.path.clone(),
+            cookie.secure,
+            cookie.http_only,
+            cookie.expires,
+            cookie.same_site,
+        ) else {
+            continue;
+        };
+        if let Some(slot) = cookies.iter_mut().find(|found| {
+            found.name == cookie.name && found.domain == cookie.domain && found.path == cookie.path
+        }) {
+            *slot = cookie;
+            continue;
+        }
+        if cookies.len() == 32 {
+            continue;
+        }
+        cookies.push(cookie);
+    }
+    let Some(text) = encode_saved_cookies(&cookies) else {
+        return;
+    };
+    if Some(&text) == before.as_ref() {
+        return;
+    }
+    let _ = crate::platform::seal(&path, &text, "Sifmo Syxt");
+}
+
 pub fn login_script() -> String {
     include_str!("../assets/syxt_todos.js").replace("__SYXT_TODO_URL__", &todos_url())
 }

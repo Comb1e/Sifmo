@@ -118,9 +118,30 @@ unsafe fn store_saved_session(
         text
     } else {
         let url = format!("https://{host}/");
-        let Ok(pairs) = host_cookie_pairs(web, &url) else {
+        let Ok(cookies) = read_cookies(web, &url) else {
             return;
         };
+        let shared: Vec<_> = cookies
+            .iter()
+            .filter_map(|cookie| {
+                crate::syxt::SavedCookie::try_new(
+                    cookie.name.clone(),
+                    cookie.value.clone(),
+                    cookie.domain.clone(),
+                    cookie.path.clone(),
+                    cookie.secure,
+                    cookie.http_only,
+                    cookie.expires,
+                    cookie.same_site,
+                )
+            })
+            .collect();
+        // The shared jar stays JSON. The jwxt file keeps the header used for the next read.
+        crate::syxt::merge_shared_session(paths, &shared);
+        let pairs: Vec<_> = cookies
+            .iter()
+            .map(|cookie| (cookie.name.clone(), cookie.value.clone()))
+            .collect();
         let Some(text) = crate::syxt::cookie_header(&pairs) else {
             return;
         };
@@ -186,12 +207,6 @@ unsafe fn install_saved_cookies(paths: &Paths, web: &ICoreWebView2, profile: &st
         }
     }
     names
-}
-unsafe fn host_cookie_pairs(web: &ICoreWebView2, url: &str) -> Result<Vec<(String, String)>> {
-    Ok(read_cookies(web, url)?
-        .into_iter()
-        .map(|cookie| (cookie.name, cookie.value))
-        .collect())
 }
 struct ReadCookie {
     name: String,
@@ -715,19 +730,40 @@ pub fn snapshot(
                 replay_token = Some(token);
             }
         }
-        if !login
-            && !autofill
-            && (profile == "syxt" || profile == "jwxt")
-            && sealed_session_present(paths, profile)
+        if profile == "jwxt" {
+            // Reuse the sealed 思源 WebVPN jar. Do not purge its ticket: this window
+            // is the same portal, and --login on the syxt profile would delete it.
+            let have_syxt = sealed_session_present(paths, "syxt");
+            let have_jwxt = !login && !autofill && sealed_session_present(paths, "jwxt");
+            if have_syxt || have_jwxt {
+                let _ = navigate_to(
+                    &web,
+                    &format!("https://{}/", crate::syxt::COOKIE_HOST),
+                    Duration::from_secs(8),
+                );
+                let mut names = if have_syxt {
+                    install_saved_cookies(paths, &web, "syxt")
+                } else {
+                    Vec::new()
+                };
+                if have_jwxt {
+                    names.extend(install_saved_cookies(paths, &web, "jwxt"));
+                }
+                if cookies_landed(&web, url, &names) {
+                    if let Some(token) = replay_token.take() {
+                        let _ = web.remove_WebResourceRequested(token);
+                    }
+                }
+            }
+        } else if !login && !autofill && profile == "syxt" && sealed_session_present(paths, profile)
         {
             // A cookie written before its host has been opened is dropped. Open the host,
             // put the sealed ticket back, and only then request the signed-in page.
-            let host = if profile == "jwxt" {
-                crate::jwxt::COOKIE_HOST
-            } else {
-                crate::syxt::COOKIE_HOST
-            };
-            let _ = navigate_to(&web, &format!("https://{host}/"), Duration::from_secs(8));
+            let _ = navigate_to(
+                &web,
+                &format!("https://{}/", crate::syxt::COOKIE_HOST),
+                Duration::from_secs(8),
+            );
             let names = install_saved_cookies(paths, &web, profile);
             // Once the jar has the ticket, stop replacing Cookie. A hop can rotate it,
             // and the sealed header would otherwise overwrite that new value.
@@ -783,6 +819,7 @@ pub fn snapshot(
                 let mut posts = 0u32;
                 let mut first_post: Option<Instant> = None;
                 let mut submit_at: Option<Instant> = None;
+                let mut cleared_jwxt_ticket = false;
                 while start.elapsed() < limit && IsWindow(Some(hwnd)).as_bool() {
                     match eval_script(&web, &script) {
                         Ok(value) => latest = value,
@@ -836,6 +873,15 @@ pub fn snapshot(
                         && (profile == "jwxt" || profile == "syxt")
                         && latest["login"] == true
                     {
+                        if jwxt_ticket_on_login(profile, true, cleared_jwxt_ticket)
+                            == JwxtTicket::ClearOnce
+                        {
+                            // The saved ticket was rejected. Drop it before the CAS form
+                            // is submitted, or WebVPN sends the person back to login.
+                            clear_vpn_tickets(&web);
+                            cleared_jwxt_ticket = true;
+                            let _ = navigate_to(&web, url, Duration::from_secs(45));
+                        }
                         let _ = ShowWindow(hwnd, SW_SHOW);
                     }
                     if latest["ready"] == true && (!login || latest["login"] != true) {
@@ -900,6 +946,22 @@ pub fn snapshot(
         }
         CoUninitialize();
         result
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JwxtTicket {
+    Keep,
+    ClearOnce,
+}
+
+/// Try the sealed WebVPN ticket first. After the timetable page asks for login,
+/// drop that ticket once. 思源 login has its own purge and is left alone here.
+pub(crate) fn jwxt_ticket_on_login(profile: &str, asks_login: bool, cleared: bool) -> JwxtTicket {
+    if profile == "jwxt" && asks_login && !cleared {
+        JwxtTicket::ClearOnce
+    } else {
+        JwxtTicket::Keep
     }
 }
 

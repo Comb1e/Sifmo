@@ -4876,6 +4876,106 @@ fn jwxt_saved_session_parses_the_timetable_without_opening_a_browser() {
 }
 
 #[test]
+fn school_channels_use_webvpn() {
+    let todos = syxt::todos_url();
+    assert_eq!(
+        syxt::webvpn_url("https://lms.xjtu.edu.cn/api/todos?no-intercept=true").unwrap(),
+        todos
+    );
+    assert_eq!(
+        syxt::webvpn_url("https://LMS.XJTU.EDU.CN/api/todos?no-intercept=true").unwrap(),
+        todos
+    );
+    assert_eq!(todos.matches("77726476706e69737468656265737421").count(), 1);
+    assert!(todos.contains("fcfa52d23f3a7c45300d8db9d6562d"));
+    assert_eq!(syxt::webvpn_url(&todos).unwrap(), todos);
+    assert_eq!(
+        syxt::webvpn_url("https://webvpn.xjtu.edu.cn/https/not-a-cipher/user/index").unwrap(),
+        "https://webvpn.xjtu.edu.cn/https/not-a-cipher/user/index"
+    );
+
+    let jwxt_page = syxt::webvpn_url(jwxt::TIMETABLE_URL).unwrap();
+    let dean_page = syxt::webvpn_url(jwxt::CALENDAR_PAGE).unwrap();
+    assert!(jwxt_page.starts_with("https://webvpn.xjtu.edu.cn/https/"));
+    assert!(dean_page.starts_with("https://webvpn.xjtu.edu.cn/https/"));
+    assert!(jwxt_page.contains("/jwapp/sys/wdkb/*default/index.do"));
+    assert!(dean_page.ends_with("/xxfw/xl.htm"));
+    assert!(!jwxt_page.contains("jwxt.xjtu.edu.cn"));
+    assert!(!dean_page.contains("dean.xjtu.edu.cn"));
+    assert!(!jwxt_page.contains("https-443"));
+    assert_ne!(jwxt_page, dean_page);
+    let jwxt_cipher = jwxt_page
+        .trim_start_matches("https://webvpn.xjtu.edu.cn/https/")
+        .split('/')
+        .next()
+        .unwrap();
+    let dean_cipher = dean_page
+        .trim_start_matches("https://webvpn.xjtu.edu.cn/https/")
+        .split('/')
+        .next()
+        .unwrap();
+    assert_eq!(jwxt_cipher.len(), 64);
+    assert_eq!(dean_cipher.len(), 64);
+    assert!(jwxt_cipher.starts_with("77726476706e69737468656265737421"));
+    assert_ne!(jwxt_cipher, dean_cipher);
+
+    let explicit = syxt::webvpn_url("https://dean.xjtu.edu.cn:443/xxfw/xl.htm").unwrap();
+    assert_eq!(explicit, dean_page);
+    let custom = syxt::webvpn_url("https://jwxt.xjtu.edu.cn:8443/jwapp/a").unwrap();
+    assert!(custom.starts_with("https://webvpn.xjtu.edu.cn/https-8443/"));
+    assert!(custom.ends_with("/jwapp/a"));
+    assert!(!custom.contains("jwxt.xjtu.edu.cn"));
+    let http_image = syxt::webvpn_url("http://dean.xjtu.edu.cn/old.jpg").unwrap();
+    assert!(http_image.starts_with("https://webvpn.xjtu.edu.cn/http/"));
+    assert!(http_image.ends_with("/old.jpg"));
+    assert_ne!(
+        http_image,
+        syxt::webvpn_url("https://dean.xjtu.edu.cn/old.jpg").unwrap()
+    );
+    let fragment = syxt::webvpn_url("https://dean.xjtu.edu.cn/xxfw/xl.htm#top").unwrap();
+    assert!(!fragment.contains('#'));
+    assert!(fragment.ends_with("/xxfw/xl.htm"));
+    let apex = syxt::webvpn_url("https://xjtu.edu.cn/").unwrap();
+    assert!(apex.starts_with("https://webvpn.xjtu.edu.cn/https/"));
+    assert!(!apex.contains("://xjtu.edu.cn"));
+
+    assert!(syxt::webvpn_url("https://example.com/").is_err());
+    assert!(syxt::webvpn_url("ftp://jwxt.xjtu.edu.cn/a").is_err());
+    assert!(syxt::webvpn_url("https://user:pass@jwxt.xjtu.edu.cn/").is_err());
+    assert!(syxt::webvpn_url("http://webvpn.xjtu.edu.cn/").is_err());
+    assert!(syxt::webvpn_url("https://webvpn.xjtu.edu.cn.evil.com/").is_err());
+    assert!(syxt::webvpn_url("https://notxjtu.edu.cn/").is_err());
+    assert!(syxt::webvpn_url("https://xjtu.edu.cn.evil.com/").is_err());
+
+    let script = jwxt::timetable_script();
+    let origin = syxt::webvpn_url("https://jwxt.xjtu.edu.cn/")
+        .unwrap()
+        .trim_end_matches('/')
+        .to_string();
+    assert!(script.contains(&origin));
+    assert!(script.contains("location.hostname !== \"webvpn.xjtu.edu.cn\""));
+    assert!(!script.contains("jwxt.xjtu.edu.cn"));
+    assert!(!script.contains("https://jwxt.xjtu.edu.cn"));
+    assert_eq!(jwxt::COOKIE_HOST, syxt::COOKIE_HOST);
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", true, false),
+        browser::JwxtTicket::ClearOnce
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", true, true),
+        browser::JwxtTicket::Keep
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", false, false),
+        browser::JwxtTicket::Keep
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("syxt", true, false),
+        browser::JwxtTicket::Keep
+    );
+}
+
+#[test]
 fn timetable_uses_the_calendar_week_and_the_bell_schedule() {
     let script = jwxt::timetable_script();
     assert!(script.contains("/jwapp/sys/wdkb/modules/jshkcb/dqxnxq.do"));
@@ -4885,6 +4985,8 @@ fn timetable_uses_the_calendar_week_and_the_bell_schedule() {
     assert!(script.contains("JSON.parse"));
     assert!(script.contains("AbortController"));
     assert!(!script.contains("loginFailed"));
+    assert!(!script.contains("jwxt.xjtu.edu.cn"));
+    assert!(script.contains("webvpn.xjtu.edu.cn"));
     assert!(!script.to_ascii_lowercase().contains("password"));
     assert_eq!(
         jwxt::parse_term("2026-2027-1").unwrap(),

@@ -1,6 +1,8 @@
 //! Undergraduate timetable from the XJTU dean system.
 //! Week dates come from that year's calendar image on the dean's site.
-//! Class clocks come from the published 作息时间 table. Nothing here is sent to a model.
+//! Class clocks come from the published 作息时间 table.
+//! Timetable, exams, and the calendar page are read through the shared WebVPN session.
+//! Nothing here is sent to a model.
 use crate::{http, model::*, process, store::Store};
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Weekday};
@@ -52,18 +54,23 @@ const WEEKDAY_LABELS: [&str; 7] = [
     "星期日",
 ];
 
-pub fn timetable_script() -> &'static str {
-    include_str!("../assets/jwxt_schedule.js")
+pub fn timetable_script() -> String {
+    let origin = crate::syxt::webvpn_url("https://jwxt.xjtu.edu.cn/")
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_string();
+    include_str!("../assets/jwxt_schedule.js").replace("__JWXT_ORIGIN__", &origin)
 }
 
 pub fn import(paths: &crate::config::Paths) -> Result<String> {
-    let value = read_timetable(paths)?;
+    let (value, cookie) = read_timetable(paths)?;
     if let Some(error) = crate::browser::snapshot_failure(&value) {
         bail!("{error}");
     }
     if value["login_window_closed"] == true || value["login"] == true || value["ready"] != true {
-        bail!("NeedsLogin: 没有读到本研课表。请在综合教学服务平台登录后再试");
+        bail!("NeedsLogin: 没有读到本研课表。请在 WebVPN 的综合教学服务平台登录后再试");
     }
+    let mut cookie = cookie.context("没有 WebVPN 登录")?;
     let term = value["term"].as_str().unwrap_or("").trim();
     let (year, index) = parse_term(term)?;
     let term_start = value["termStart"].as_str().and_then(parse_term_start);
@@ -74,14 +81,16 @@ pub fn import(paths: &crate::config::Paths) -> Result<String> {
     if rows.len() > 300 {
         bail!("课表行数异常");
     }
-    let page = http::request("GET", CALENDAR_PAGE, &[], &[], 20, 2_000_000)?;
+    let page_url = crate::syxt::webvpn_url(CALENDAR_PAGE)?;
+    let page = school_get(&mut cookie, &page_url, 20, 2_000_000)?;
     if page.status != 200 {
         bail!("校历页面无法打开");
     }
     let html = String::from_utf8_lossy(&page.bytes);
     let images = parse_calendar_images(&html, CALENDAR_PAGE);
     let image = calendar_image(&images, &year)?;
-    let picture = http::request("GET", &image.url, &[], &[], 30, 8_000_000)?;
+    let image_url = crate::syxt::webvpn_url(&image.url)?;
+    let picture = school_get(&mut cookie, &image_url, 30, 8_000_000)?;
     if picture.status != 200 || !is_image(&picture.bytes) {
         bail!("校历图片无法下载");
     }
@@ -97,10 +106,11 @@ pub fn import(paths: &crate::config::Paths) -> Result<String> {
     let mut db = Store::open(&paths.db())?;
     db.commit_jwxt(term, &events)?;
     let exams = (|| -> Result<usize> {
-        let exams = read_term_exams(paths, term, now.naive_local())?;
+        let exams = read_term_exams(&mut cookie, term, now.naive_local())?;
         db.commit_jwxt_exams(term, &exams)?;
         Ok(exams.len())
     })();
+    persist_cookie(paths, &cookie);
     let message = format!(
         "{} {} 节课{}",
         term_label(term),
@@ -111,67 +121,158 @@ pub fn import(paths: &crate::config::Paths) -> Result<String> {
     Ok(message)
 }
 
-fn read_timetable(paths: &crate::config::Paths) -> Result<Value> {
-    if let Some(value) = timetable_from_saved_session(paths) {
-        return Ok(value);
+fn read_timetable(paths: &crate::config::Paths) -> Result<(Value, Option<SchoolCookie>)> {
+    if let Some(found) = read_saved_timetable(paths) {
+        return Ok((found.0, Some(found.1)));
     }
+    let page = crate::syxt::webvpn_url(TIMETABLE_URL)?;
     let bytes = process::bounded(
         &std::env::current_exe()?,
-        &["--login".into(), "jwxt".into(), TIMETABLE_URL.into()],
+        &["--login".into(), "jwxt".into(), page],
         &paths.root,
         &[],
-        Some(timetable_script().to_string()),
+        Some(timetable_script()),
         std::time::Duration::from_secs(660),
         8 * 1024 * 1024,
     )?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let value: Value = serde_json::from_slice(&bytes)?;
+    if value["ready"] != true || value["login"] == true {
+        return Ok((value, None));
+    }
+    Ok((value, session_after_browser(paths)))
 }
 
-pub const COOKIE_HOST: &str = "jwxt.xjtu.edu.cn";
+pub const COOKIE_HOST: &str = crate::syxt::COOKIE_HOST;
+
+fn proxied_page(url: &str) -> String {
+    crate::syxt::webvpn_url(url).unwrap_or_else(|_| url.to_string())
+}
 
 pub fn session_file(paths: &crate::config::Paths) -> std::path::PathBuf {
     paths.profile("jwxt").join("session.protected")
 }
 
-/// Replay the sealed login with WinHTTP. A missing or rejected session returns
-/// nothing so the caller can open the login window. The cookie stays in the
-/// data directory and is not cleared by replacing the program.
-pub(crate) fn timetable_from_saved_session(paths: &crate::config::Paths) -> Option<Value> {
-    let path = session_file(paths);
-    let Ok(cookie) = crate::platform::unseal(&path) else {
-        return None;
-    };
-    if cookie.is_empty() {
+enum FetchFail {
+    Auth,
+    Other,
+}
+
+enum SchoolCookie {
+    Jar {
+        cookies: Vec<crate::syxt::SavedCookie>,
+        sealed: String,
+    },
+    Header {
+        header: String,
+        sealed: String,
+    },
+}
+
+impl SchoolCookie {
+    fn header_for(&self, url: &str) -> Option<String> {
+        match self {
+            Self::Jar { cookies, .. } => crate::syxt::cookies_for_url(cookies, url),
+            Self::Header { header, .. } if !header.is_empty() => Some(header.clone()),
+            Self::Header { .. } => None,
+        }
+    }
+
+    fn absorb(&mut self, lines: &[String]) {
+        match self {
+            Self::Jar { cookies, .. } => crate::syxt::absorb_set_cookies(cookies, lines),
+            Self::Header { header, .. } => {
+                if let Some(updated) = merge_set_cookies(header, lines) {
+                    *header = updated;
+                }
+            }
+        }
+    }
+}
+
+fn load_syxt_cookie(paths: &crate::config::Paths) -> Option<SchoolCookie> {
+    let sealed = crate::platform::unseal(&crate::syxt::session_file(paths)).ok()?;
+    let cookies = crate::syxt::decode_saved_cookies(&sealed, crate::syxt::COOKIE_HOST);
+    if cookies.is_empty() {
         return None;
     }
-    let term = post_form(&cookie, "/jwapp/sys/wdkb/modules/jshkcb/dqxnxq.do", "").ok()?;
+    let probe = crate::syxt::webvpn_url("https://jwxt.xjtu.edu.cn/").ok()?;
+    crate::syxt::cookies_for_url(&cookies, &probe)?;
+    Some(SchoolCookie::Jar { cookies, sealed })
+}
+
+fn load_jwxt_header(paths: &crate::config::Paths) -> Option<SchoolCookie> {
+    let sealed = crate::platform::unseal(&session_file(paths)).ok()?;
+    let header = sealed.trim().to_string();
+    if header.is_empty() || header.starts_with('{') {
+        return None;
+    }
+    Some(SchoolCookie::Header {
+        header: header.clone(),
+        sealed: header,
+    })
+}
+
+fn session_after_browser(paths: &crate::config::Paths) -> Option<SchoolCookie> {
+    load_jwxt_header(paths).or_else(|| load_syxt_cookie(paths))
+}
+
+#[cfg(test)]
+pub(crate) fn timetable_from_saved_session(paths: &crate::config::Paths) -> Option<Value> {
+    read_saved_timetable(paths).map(|(value, _)| value)
+}
+
+fn read_saved_timetable(paths: &crate::config::Paths) -> Option<(Value, SchoolCookie)> {
+    if let Some(mut cookie) = load_syxt_cookie(paths) {
+        match fetch_timetable(&mut cookie) {
+            Ok(value) => {
+                persist_cookie(paths, &cookie);
+                return Some((value, cookie));
+            }
+            Err(FetchFail::Auth) => {}
+            Err(FetchFail::Other) => return None,
+        }
+    }
+    let mut cookie = load_jwxt_header(paths)?;
+    match fetch_timetable(&mut cookie) {
+        Ok(value) => {
+            persist_cookie(paths, &cookie);
+            Some((value, cookie))
+        }
+        Err(FetchFail::Auth) => {
+            let _ = std::fs::remove_file(session_file(paths));
+            None
+        }
+        Err(FetchFail::Other) => None,
+    }
+}
+
+fn fetch_timetable(cookie: &mut SchoolCookie) -> Result<Value, FetchFail> {
+    let term = post_form(cookie, "/jwapp/sys/wdkb/modules/jshkcb/dqxnxq.do", "")
+        .map_err(|_| FetchFail::Other)?;
     let term_body = String::from_utf8_lossy(&term.bytes).into_owned();
     if auth_rejected(term.status, &term_body) {
-        let _ = std::fs::remove_file(&path);
-        return None;
+        return Err(FetchFail::Auth);
     }
     let schedule_term = match current_term(&term_body) {
         Ok(term) => term,
-        Err(error) if error.to_string().contains("NeedsLogin") => {
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
-        Err(_) => return None,
+        Err(error) if error.to_string().contains("NeedsLogin") => return Err(FetchFail::Auth),
+        Err(_) => return Err(FetchFail::Other),
     };
-    let (year, semester) = term_query(&schedule_term)?;
+    let Some((year, semester)) = term_query(&schedule_term) else {
+        return Err(FetchFail::Other);
+    };
     let schedule = post_form(
-        &cookie,
+        cookie,
         "/jwapp/sys/wdkb/modules/xskcb/xskcb.do",
         &format!("XNXQDM={}", form_escape(&schedule_term)),
     )
-    .ok()?;
+    .map_err(|_| FetchFail::Other)?;
     let schedule_body = String::from_utf8_lossy(&schedule.bytes).into_owned();
     if auth_rejected(schedule.status, &schedule_body) {
-        let _ = std::fs::remove_file(&path);
-        return None;
+        return Err(FetchFail::Auth);
     }
     let start = post_form(
-        &cookie,
+        cookie,
         "/jwapp/sys/wdkb/modules/jshkcb/cxjcs.do",
         &format!("XN={}&XQ={}", form_escape(&year), form_escape(&semester)),
     )
@@ -190,11 +291,8 @@ pub(crate) fn timetable_from_saved_session(paths: &crate::config::Paths) -> Opti
         start_body.as_deref(),
     ) {
         Ok(value) => value,
-        Err(error) if error.to_string().contains("NeedsLogin") => {
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
-        Err(_) => return None,
+        Err(error) if error.to_string().contains("NeedsLogin") => return Err(FetchFail::Auth),
+        Err(_) => return Err(FetchFail::Other),
     };
     let mut lines = term.set_cookies;
     lines.extend(schedule.set_cookies);
@@ -203,18 +301,76 @@ pub(crate) fn timetable_from_saved_session(paths: &crate::config::Paths) -> Opti
     }) {
         lines.extend(start.set_cookies.clone());
     }
-    if let Some(updated) = merge_set_cookies(&cookie, &lines) {
-        if updated != cookie {
-            let _ = crate::platform::seal(&path, &updated, "Sifmo Jwxt");
-        }
-    }
-    Some(value)
+    cookie.absorb(&lines);
+    Ok(value)
 }
 
-fn post_form(cookie: &str, path: &str, body: &str) -> Result<crate::http::Response> {
+fn persist_cookie(paths: &crate::config::Paths, cookie: &SchoolCookie) {
+    match cookie {
+        SchoolCookie::Jar { cookies, sealed } => {
+            let Some(text) = crate::syxt::encode_saved_cookies(cookies) else {
+                return;
+            };
+            if text != *sealed {
+                let _ =
+                    crate::platform::seal(crate::syxt::session_file(paths), &text, "Sifmo Syxt");
+            }
+        }
+        SchoolCookie::Header { header, sealed } => {
+            if header != sealed && !header.is_empty() {
+                let _ = crate::platform::seal(session_file(paths), header, "Sifmo Jwxt");
+            }
+        }
+    }
+}
+
+fn school_get(
+    cookie: &mut SchoolCookie,
+    url: &str,
+    timeout: u32,
+    limit: usize,
+) -> Result<crate::http::Response> {
+    let mut current = url.to_string();
+    for _ in 0..3 {
+        let header = cookie.header_for(&current).context("没有 WebVPN 登录")?;
+        let response = http::request_without_redirect(
+            "GET",
+            &current,
+            &[
+                (
+                    "Accept",
+                    "text/html,application/xhtml+xml,image/*,*/*".into(),
+                ),
+                ("Cookie", header),
+            ],
+            &[],
+            timeout,
+            limit,
+        )?;
+        match crate::syxt::classify_replay(response.status, &response.location) {
+            crate::syxt::ReplayHop::Follow(next) => {
+                cookie.absorb(&response.set_cookies);
+                current = next;
+            }
+            crate::syxt::ReplayHop::ReadBody => {
+                cookie.absorb(&response.set_cookies);
+                return Ok(response);
+            }
+            crate::syxt::ReplayHop::AuthRejected => {
+                bail!("NeedsLogin: 校历需要 WebVPN 登录");
+            }
+            crate::syxt::ReplayHop::Unavailable => bail!("校历页面无法打开"),
+        }
+    }
+    bail!("校历页面无法打开")
+}
+
+fn post_form(cookie: &SchoolCookie, path: &str, body: &str) -> Result<crate::http::Response> {
+    let url = crate::syxt::webvpn_url(&format!("https://jwxt.xjtu.edu.cn{path}"))?;
+    let header = cookie.header_for(&url).context("没有 WebVPN 登录")?;
     http::request_without_redirect(
         "POST",
-        &format!("https://{COOKIE_HOST}{path}"),
+        &url,
         &[
             (
                 "Accept",
@@ -224,7 +380,7 @@ fn post_form(cookie: &str, path: &str, body: &str) -> Result<crate::http::Respon
                 "Content-Type",
                 "application/x-www-form-urlencoded; charset=UTF-8".into(),
             ),
-            ("Cookie", cookie.to_string()),
+            ("Cookie", header),
         ],
         body.as_bytes(),
         20,
@@ -253,7 +409,7 @@ fn current_term(body: &str) -> Result<String> {
         .trim()
         .to_string();
     if term.is_empty() {
-        bail!("NeedsLogin: 没有读到本研课表。请在综合教学服务平台登录后再试");
+        bail!("NeedsLogin: 没有读到本研课表。请在 WebVPN 的综合教学服务平台登录后再试");
     }
     Ok(term)
 }
@@ -1226,7 +1382,7 @@ pub(crate) fn meetings_to_events(
                 uncertain: false,
                 notes: meeting_note(term, week, &place, &teacher),
                 source_ids: vec![format!("jwxt:{term}")],
-                source_url: TIMETABLE_URL.into(),
+                source_url: proxied_page(TIMETABLE_URL),
                 manually_edited: false,
             };
             event.validate()?;
@@ -1251,17 +1407,12 @@ fn exam_clause(result: Result<usize>) -> String {
 }
 
 fn read_term_exams(
-    paths: &crate::config::Paths,
+    cookie: &mut SchoolCookie,
     term: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<Vec<Event>> {
-    let path = session_file(paths);
-    let cookie = crate::platform::unseal(&path).context("没有本研课表登录")?;
-    if cookie.is_empty() {
-        bail!("没有本研课表登录");
-    }
     let response = post_form(
-        &cookie,
+        cookie,
         EXAM_PATH,
         &format!("XNXQDM={}&%2Aorder=-KSRQ%2C-KSSJMS", form_escape(term)),
     )?;
@@ -1269,11 +1420,7 @@ fn read_term_exams(
     if auth_rejected(response.status, &body) {
         bail!("NeedsLogin: 没有读到考试安排");
     }
-    if let Some(updated) = merge_set_cookies(&cookie, &response.set_cookies) {
-        if updated != cookie {
-            let _ = crate::platform::seal(&path, &updated, "Sifmo Jwxt");
-        }
-    }
+    cookie.absorb(&response.set_cookies);
     exams_from_body(response.status, &body, term, now)
 }
 
@@ -1348,7 +1495,7 @@ fn exam_event(row: &Value, term: &str, now: chrono::NaiveDateTime) -> Result<Opt
         uncertain: false,
         notes: place,
         source_ids: vec![format!("jwxt-exam:{term}")],
-        source_url: format!("https://{COOKIE_HOST}{EXAM_PATH}"),
+        source_url: proxied_page(&format!("https://jwxt.xjtu.edu.cn{EXAM_PATH}")),
         manually_edited: false,
     };
     event.validate()?;

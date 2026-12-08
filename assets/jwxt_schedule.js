@@ -2,7 +2,7 @@
   const empty = {ready: false, login: false, term: "", termStart: "", rows: []};
   const ask = {ready: false, login: true, term: "", termStart: "", rows: []};
   const job = window.__sifmoJwxt || (window.__sifmoJwxt = {started: false, done: false, login: false, value: null});
-  if (location.hostname !== "jwxt.xjtu.edu.cn") return ask;
+  if (location.hostname !== "webvpn.xjtu.edu.cn") return ask;
   if (job.value) return job.value;
   // A login page or a request that raced the redirect must be tried again.
   // Leaving the failure latched made the window sit until the whole budget expired.
@@ -21,7 +21,7 @@
     const post = (path, body) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 20000);
-      return fetch("https://jwxt.xjtu.edu.cn" + path, {
+      return fetch("__JWXT_ORIGIN__" + path, {
         method: "POST",
         credentials: "include",
         headers,
