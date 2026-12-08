@@ -609,6 +609,62 @@ fn qq_refresh_leaves_other_sources_queued() {
     assert!(sync::refresh_targets(&settings, sync::RefreshScope::Syxt));
 }
 #[test]
+fn widget_refresh_reads_syxt_and_accounts_only() {
+    let mut settings = Settings::defaults();
+    assert_eq!(
+        sync::widget_refresh_scopes(&settings),
+        &[sync::RefreshScope::Syxt]
+    );
+    settings.groups.push(wechat_group("123@chatroom"));
+    settings.groups.push(Group {
+        provider: "qq".into(),
+        account: "10001".into(),
+        conversation_id: "888".into(),
+        name: "QQ 群".into(),
+        executable: "qq.exe".into(),
+        profile: "qq-profile".into(),
+        sha256: String::new(),
+        attachment_roots: vec![],
+        enabled: true,
+    });
+    settings.courses.push(Course {
+        id: "1".into(),
+        term_id: "2".into(),
+        name: "数学".into(),
+        url: "https://www.icourse163.org/learn/A-1?tid=2".into(),
+        enabled: true,
+    });
+    assert!(settings.public_sources.iter().any(|source| source.enabled));
+    assert_eq!(
+        sync::widget_refresh_scopes(&settings),
+        &[sync::RefreshScope::Syxt]
+    );
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::Wechat));
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::Qq));
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::Mooc));
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::Public));
+    assert!(sync::refresh_targets(&settings, sync::RefreshScope::All));
+    settings.subscriptions.push(crate::subscriptions::Entry {
+        id: "grok-widget".into(),
+        provider: "grok".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        sync::widget_refresh_scopes(&settings),
+        &[sync::RefreshScope::Syxt, sync::RefreshScope::Accounts]
+    );
+    settings.syxt = false;
+    assert_eq!(
+        sync::widget_refresh_scopes(&settings),
+        &[sync::RefreshScope::Accounts]
+    );
+    settings.subscriptions[0].archived = true;
+    assert!(sync::widget_refresh_scopes(&settings).is_empty());
+    settings.subscriptions[0].archived = false;
+    settings.subscriptions[0].enabled = false;
+    assert!(sync::widget_refresh_scopes(&settings).is_empty());
+}
+#[test]
 fn public_row_updates_after_that_source_is_analyzed() {
     let mut settings = Settings::defaults();
     for source in &mut settings.public_sources {

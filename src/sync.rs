@@ -233,6 +233,19 @@ pub(crate) fn refresh_reporting(
     paths.clean_tmp()?;
     Ok(report)
 }
+/// The widget header reads 思源 todos and account dates. Chat, courses and
+/// public sources stay on the tray's full refresh and the section buttons.
+pub(crate) fn widget_refresh_scopes(settings: &Settings) -> &'static [RefreshScope] {
+    match (
+        refresh_targets(settings, RefreshScope::Syxt),
+        refresh_targets(settings, RefreshScope::Accounts),
+    ) {
+        (false, false) => &[],
+        (true, false) => &[RefreshScope::Syxt],
+        (false, true) => &[RefreshScope::Accounts],
+        (true, true) => &[RefreshScope::Syxt, RefreshScope::Accounts],
+    }
+}
 pub(crate) fn refresh_targets(settings: &Settings, scope: RefreshScope) -> bool {
     match scope {
         RefreshScope::All => true,

@@ -29,6 +29,7 @@ const TRAY: u32 = WM_APP + 2;
 const SHOW: u32 = 101;
 const MONTH: u32 = 102;
 const REFRESH: u32 = 103;
+const WIDGET_REFRESH: u32 = 106;
 const SETTINGS: u32 = 104;
 const QUIT: u32 = 105;
 const GENERAL: u32 = 201;
@@ -1195,7 +1196,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             invalidate(app().calendar);
             if app().refresh_pending {
                 app().refresh_pending = false;
-                start_work(true, false);
+                start_work(WorkAfterSyxt::All, false);
             }
             LRESULT(0)
         }
@@ -1518,7 +1519,7 @@ unsafe fn paint_widget(dc: HDC, client: RECT, s: f32, hits: &mut Vec<Hit>) {
         dc,
         if a.busy { "更新中" } else { "刷新" },
         rect(width - 130, 23, 54, 31, s),
-        Action::Command(REFRESH),
+        Action::Command(WIDGET_REFRESH),
         hits,
         s,
         &t,
@@ -2460,8 +2461,36 @@ fn scope_tag(scope: crate::sync::RefreshScope) -> isize {
         _ => 0,
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkAfterSyxt {
+    None,
+    Accounts,
+    All,
+}
 unsafe fn start_refresh() {
-    start_work(true, true);
+    start_work(WorkAfterSyxt::All, true);
+}
+unsafe fn start_widget_refresh() {
+    if app().busy {
+        return;
+    }
+    let scopes = crate::sync::widget_refresh_scopes(&app().settings);
+    if scopes.is_empty() {
+        app().message = "没有可刷新的内容".into();
+        invalidate(app().settings_window);
+        invalidate(app().widget);
+        return;
+    }
+    let accounts = scopes.contains(&crate::sync::RefreshScope::Accounts);
+    let syxt = scopes.contains(&crate::sync::RefreshScope::Syxt);
+    start_work(
+        if accounts {
+            WorkAfterSyxt::Accounts
+        } else {
+            WorkAfterSyxt::None
+        },
+        syxt,
+    );
 }
 unsafe fn start_section_refresh() {
     if app().busy {
@@ -2480,7 +2509,7 @@ unsafe fn start_section_refresh() {
         return;
     }
     if scope == crate::sync::RefreshScope::Syxt {
-        start_work(false, true);
+        start_work(WorkAfterSyxt::None, true);
         return;
     }
     a.busy = true;
@@ -2512,19 +2541,26 @@ unsafe fn start_section_refresh() {
     });
 }
 unsafe fn start_session(refresh_boot: bool) {
-    start_work(refresh_boot, app().settings.syxt);
+    start_work(
+        if refresh_boot {
+            WorkAfterSyxt::All
+        } else {
+            WorkAfterSyxt::None
+        },
+        app().settings.syxt,
+    );
 }
-unsafe fn start_work(full: bool, include_syxt: bool) {
+unsafe fn start_work(after: WorkAfterSyxt, include_syxt: bool) {
     heal_codex_executable();
     let a = app();
-    if a.busy || (!full && !include_syxt) {
+    if a.busy || (after == WorkAfterSyxt::None && !include_syxt) {
         return;
     }
     a.busy = true;
-    a.message = if full {
-        "正在收集更新…".into()
-    } else {
-        "正在读取思源待办…".into()
+    a.message = match after {
+        WorkAfterSyxt::All => "正在收集更新…".into(),
+        WorkAfterSyxt::Accounts if !(include_syxt && a.settings.syxt) => "正在读取账户日期…".into(),
+        _ => "正在读取思源待办…".into(),
     };
     invalidate(a.widget);
     invalidate(a.settings_window);
@@ -2553,7 +2589,7 @@ unsafe fn start_work(full: bool, include_syxt: bool) {
                     code
                 }
             };
-            let continue_refresh = full && code != 2;
+            let continue_refresh = after != WorkAfterSyxt::None && code != 2;
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(hwnd as *mut _)),
@@ -2569,28 +2605,27 @@ unsafe fn start_work(full: bool, include_syxt: bool) {
         } else if !include_syxt {
             settings.syxt = false;
         }
-        if full {
-            let result = crate::sync::refresh_reporting(
-                &paths,
-                &settings,
-                crate::sync::RefreshScope::All,
-                &mut || {
-                    post_source_status(hwnd);
-                },
+        let scope = match after {
+            WorkAfterSyxt::None => return,
+            WorkAfterSyxt::Accounts => crate::sync::RefreshScope::Accounts,
+            WorkAfterSyxt::All => crate::sync::RefreshScope::All,
+        };
+        let tag = isize::from(after == WorkAfterSyxt::Accounts && !include_syxt) * 4;
+        let result = crate::sync::refresh_reporting(&paths, &settings, scope, &mut || {
+            post_source_status(hwnd);
+        });
+        if result.is_err() {
+            platform::log(&paths, "refresh aborted; cached data retained");
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                FINISHED,
+                WPARAM(usize::from(
+                    result.as_ref().is_err() || result.is_ok_and(|r| !r.failures.is_empty()),
+                )),
+                LPARAM(tag),
             );
-            if result.is_err() {
-                platform::log(&paths, "refresh aborted; cached data retained");
-            }
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(hwnd as *mut _)),
-                    FINISHED,
-                    WPARAM(usize::from(
-                        result.as_ref().is_err() || result.is_ok_and(|r| !r.failures.is_empty()),
-                    )),
-                    LPARAM(0),
-                );
-            }
         }
     });
 }
@@ -3548,6 +3583,7 @@ unsafe fn command(hwnd: HWND, id: u32) -> Result<()> {
         SHOW => reveal_widget(),
         MONTH => show_calendar()?,
         REFRESH => start_refresh(),
+        WIDGET_REFRESH => start_widget_refresh(),
         REFRESH_SECTION => start_section_refresh(),
         SETTINGS => show_settings()?,
         SHOW_STATUS => show_failure_status()?,
