@@ -4957,20 +4957,48 @@ fn school_channels_use_webvpn() {
     assert!(!script.contains("jwxt.xjtu.edu.cn"));
     assert!(!script.contains("https://jwxt.xjtu.edu.cn"));
     assert_eq!(jwxt::COOKIE_HOST, syxt::COOKIE_HOST);
+    let portal = "https://webvpn.xjtu.edu.cn/login?cas_login=true";
+    let portal_slash = "https://webvpn.xjtu.edu.cn/login/";
+    let cas = "https://webvpn.xjtu.edu.cn/https/abc/cas/login?service=jwxt";
+    let app = "https://webvpn.xjtu.edu.cn/https/abc/jwapp/sys/wdkb/*default/index.do";
     assert_eq!(
-        browser::jwxt_ticket_on_login("jwxt", true, false),
+        browser::jwxt_ticket_on_login("jwxt", portal, true, false),
         browser::JwxtTicket::ClearOnce
     );
     assert_eq!(
-        browser::jwxt_ticket_on_login("jwxt", true, true),
+        browser::jwxt_ticket_on_login("jwxt", portal_slash, true, false),
+        browser::JwxtTicket::ClearOnce
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", cas, true, false),
         browser::JwxtTicket::Keep
     );
     assert_eq!(
-        browser::jwxt_ticket_on_login("jwxt", false, false),
+        browser::jwxt_ticket_on_login("jwxt", app, true, false),
         browser::JwxtTicket::Keep
     );
     assert_eq!(
-        browser::jwxt_ticket_on_login("syxt", true, false),
+        browser::jwxt_ticket_on_login("jwxt", "https://webvpn.xjtu.edu.cn/loginfoo", true, false),
+        browser::JwxtTicket::Keep
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", "http://webvpn.xjtu.edu.cn/login", true, false),
+        browser::JwxtTicket::Keep
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", "https://login.xjtu.edu.cn/cas/login", true, false),
+        browser::JwxtTicket::Keep
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", portal, true, true),
+        browser::JwxtTicket::Keep
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("jwxt", portal, false, false),
+        browser::JwxtTicket::Keep
+    );
+    assert_eq!(
+        browser::jwxt_ticket_on_login("syxt", portal, true, false),
         browser::JwxtTicket::Keep
     );
 }
@@ -4984,6 +5012,11 @@ fn timetable_uses_the_calendar_week_and_the_bell_schedule() {
     assert!(script.contains("job.started = false"));
     assert!(script.contains("JSON.parse"));
     assert!(script.contains("AbortController"));
+    assert!(script.contains("window.__sifmoFilled"));
+    assert!(script.contains("/jwapp/"));
+    let login_gate = script.find("/login").expect("login gate");
+    let fetch_start = script.find("job.started = true").expect("fetch");
+    assert!(login_gate < fetch_start);
     assert!(!script.contains("loginFailed"));
     assert!(!script.contains("jwxt.xjtu.edu.cn"));
     assert!(script.contains("webvpn.xjtu.edu.cn"));

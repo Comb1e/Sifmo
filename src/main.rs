@@ -73,15 +73,18 @@ fn run() -> anyhow::Result<()> {
             let _ = std::io::stdin()
                 .take(1024 * 1024)
                 .read_to_string(&mut script);
+            let profile = args
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("missing profile"))?;
+            let autofill = profile == "jwxt" && args.get(4).is_some_and(|flag| flag == "autofill");
             let result = browser::snapshot(
                 &paths,
-                args.get(2)
-                    .ok_or_else(|| anyhow::anyhow!("missing profile"))?,
+                profile,
                 args.get(3).ok_or_else(|| anyhow::anyhow!("missing URL"))?,
                 &script,
                 true,
                 false,
-                false,
+                autofill,
             );
             match result {
                 Ok(value) => println!("{value}"),

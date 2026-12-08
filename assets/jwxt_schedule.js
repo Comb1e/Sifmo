@@ -1,11 +1,19 @@
 (() => {
-  const empty = {ready: false, login: false, term: "", termStart: "", rows: []};
-  const ask = {ready: false, login: true, term: "", termStart: "", rows: []};
+  const empty = {ready: false, login: false, challenge: false, filled: "", term: "", termStart: "", rows: []};
+  const challenge = !!document.querySelector("input[name*='captcha' i], input[name*='sms' i], input[name*='otp' i], img[src*='captcha' i], .geetest, #captcha");
+  const filled = window.__sifmoFilled || "";
+  const ask = {ready: false, login: true, challenge, filled, term: "", termStart: "", rows: []};
+  const href = String(location.href || "");
+  // The proxied CAS page is still webvpn.xjtu.edu.cn. Report it as login and do not
+  // call the timetable API, or a failed call is mistaken for a dead WebVPN ticket.
+  const asking = location.hostname !== "webvpn.xjtu.edu.cn"
+    || /org\.xjtu\.edu\.cn/i.test(href)
+    || /\/login(?:[/?#]|$)/i.test(href)
+    || /cas_login/i.test(href);
+  if (asking) return ask;
+  if (!href.includes("/jwapp/")) return empty;
   const job = window.__sifmoJwxt || (window.__sifmoJwxt = {started: false, done: false, login: false, value: null});
-  if (location.hostname !== "webvpn.xjtu.edu.cn") return ask;
   if (job.value) return job.value;
-  // A login page or a request that raced the redirect must be tried again.
-  // Leaving the failure latched made the window sit until the whole budget expired.
   if (job.done && job.login) {
     job.started = false;
     job.done = false;
@@ -73,7 +81,7 @@
       try {
         termStart = String(start.datas.cxjcs.rows[0].XQKSRQ || "");
       } catch (error) {}
-      job.value = {ready: true, login: false, term, termStart, rows};
+      job.value = {ready: true, login: false, challenge: false, filled: "", term, termStart, rows};
       job.login = false;
     }).catch(() => {
       job.login = true;

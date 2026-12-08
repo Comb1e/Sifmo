@@ -68,7 +68,7 @@ pub fn import(paths: &crate::config::Paths) -> Result<String> {
         bail!("{error}");
     }
     if value["login_window_closed"] == true || value["login"] == true || value["ready"] != true {
-        bail!("NeedsLogin: 没有读到本研课表。请在 WebVPN 的综合教学服务平台登录后再试");
+        bail!("NeedsLogin: 没有读到本研课表。WebVPN 会话还在，教务认证未完成");
     }
     let mut cookie = cookie.context("没有 WebVPN 登录")?;
     let term = value["term"].as_str().unwrap_or("").trim();
@@ -126,9 +126,13 @@ fn read_timetable(paths: &crate::config::Paths) -> Result<(Value, Option<SchoolC
         return Ok((found.0, Some(found.1)));
     }
     let page = crate::syxt::webvpn_url(TIMETABLE_URL)?;
+    let mut launch = vec!["--login".into(), "jwxt".into(), page];
+    if crate::syxt::credentials_ready(paths) {
+        launch.push("autofill".into());
+    }
     let bytes = process::bounded(
         &std::env::current_exe()?,
-        &["--login".into(), "jwxt".into(), page],
+        &launch,
         &paths.root,
         &[],
         Some(timetable_script()),

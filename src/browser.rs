@@ -362,6 +362,40 @@ unsafe fn delete_vpn_ticket(manager: &ICoreWebView2CookieManager, cookie: &ReadC
         }
     }
 }
+unsafe fn clear_host_cookies(web: &ICoreWebView2, host: &str) {
+    let Ok(manager) = web
+        .cast::<ICoreWebView2_2>()
+        .and_then(|view| view.CookieManager())
+    else {
+        return;
+    };
+    let Ok(mut cookies) = read_cookies_ext(web, &format!("https://{host}/"), false) else {
+        return;
+    };
+    for cookie in &mut cookies {
+        let domain = cookie
+            .domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if domain == host || domain.ends_with(&format!(".{host}")) {
+            let name = wide(&cookie.name);
+            let domain_w = wide(&cookie.domain);
+            let path = if cookie.path.is_empty() {
+                "/"
+            } else {
+                cookie.path.as_str()
+            };
+            let path_w = wide(path);
+            let _ = manager.DeleteCookiesWithDomainAndPath(
+                PCWSTR(name.as_ptr()),
+                PCWSTR(domain_w.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+            );
+        }
+        crate::syxt::wipe_secret(&mut cookie.value);
+    }
+}
 unsafe fn clear_vpn_tickets(web: &ICoreWebView2) {
     let Ok(manager) = web
         .cast::<ICoreWebView2_2>()
@@ -730,17 +764,55 @@ pub fn snapshot(
                 replay_token = Some(token);
             }
         }
+        let mut ticket_landed = false;
         if profile == "jwxt" {
             // Reuse the sealed 思源 WebVPN jar. Do not purge its ticket: this window
             // is the same portal, and --login on the syxt profile would delete it.
+            // Opening the host first lets the portal mint an anonymous ticket.
+            // That ticket is sent together with the sealed one and the timetable
+            // is bounced to the portal login. Remove the anonymous jar, then install.
             let have_syxt = sealed_session_present(paths, "syxt");
             let have_jwxt = !login && !autofill && sealed_session_present(paths, "jwxt");
             if have_syxt || have_jwxt {
-                let _ = navigate_to(
-                    &web,
-                    &format!("https://{}/", crate::syxt::COOKIE_HOST),
-                    Duration::from_secs(8),
-                );
+                if let Some(header) = sealed_replay_header(paths, url) {
+                    let filter = wide("https://webvpn.xjtu.edu.cn/*");
+                    if web
+                        .AddWebResourceRequestedFilter(
+                            PCWSTR(filter.as_ptr()),
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                        )
+                        .is_ok()
+                    {
+                        let mut token = 0i64;
+                        if web
+                            .add_WebResourceRequested(
+                                &WebResourceRequestedEventHandler::create(Box::new(
+                                    move |_, args| {
+                                        if let Some(args) = args {
+                                            if let Ok(request) = args.Request() {
+                                                if let Ok(headers) = request.Headers() {
+                                                    let value = wide(&header);
+                                                    let _ = headers.SetHeader(
+                                                        w!("Cookie"),
+                                                        PCWSTR(value.as_ptr()),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                                &mut token,
+                            )
+                            .is_ok()
+                        {
+                            replay_token = Some(token);
+                        }
+                    }
+                }
+                let host = format!("https://{}/", crate::syxt::COOKIE_HOST);
+                let _ = navigate_to(&web, &host, Duration::from_secs(8));
+                clear_host_cookies(&web, crate::syxt::COOKIE_HOST);
                 let mut names = if have_syxt {
                     install_saved_cookies(paths, &web, "syxt")
                 } else {
@@ -749,7 +821,12 @@ pub fn snapshot(
                 if have_jwxt {
                     names.extend(install_saved_cookies(paths, &web, "jwxt"));
                 }
-                if cookies_landed(&web, url, &names) {
+                let tickets: Vec<_> = names
+                    .into_iter()
+                    .filter(|name| is_vpn_ticket(name))
+                    .collect();
+                ticket_landed = cookies_landed(&web, url, &tickets);
+                if ticket_landed {
                     if let Some(token) = replay_token.take() {
                         let _ = web.remove_WebResourceRequested(token);
                     }
@@ -808,7 +885,9 @@ pub fn snapshot(
                 } else {
                     script.to_string()
                 };
-                let limit = if autofill {
+                let limit = if profile == "jwxt" && login {
+                    Duration::from_secs(600)
+                } else if autofill {
                     Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS)
                 } else {
                     snapshot_poll_limit(login, profile, url)
@@ -826,7 +905,22 @@ pub fn snapshot(
                         Err(_) if login || autofill => {}
                         Err(error) => return Err(error),
                     }
-                    if autofill {
+                    let page = page_url(&web);
+                    if ticket_landed
+                        && jwxt_ticket_on_login(
+                            profile,
+                            &page,
+                            latest["login"] == true,
+                            cleared_jwxt_ticket,
+                        ) == JwxtTicket::ClearOnce
+                    {
+                        // Only the portal login means this ticket was rejected.
+                        // A proxied CAS page still needs it. Dropping it there
+                        // sends the next navigation back to the portal login.
+                        clear_vpn_tickets(&web);
+                        cleared_jwxt_ticket = true;
+                        let _ = navigate_to(&web, url, Duration::from_secs(45));
+                    } else if autofill {
                         let filled = latest["filled"].as_str().unwrap_or("");
                         if filled == "submit" && submit_at.is_none() {
                             submit_at = Some(Instant::now());
@@ -850,7 +944,7 @@ pub fn snapshot(
                         if matches!(
                             action,
                             crate::syxt::LoginFill::Submit | crate::syxt::LoginFill::FillOnly
-                        ) && crate::syxt::school_login_source(&page_url(&web))
+                        ) && crate::syxt::school_login_source(&page)
                         {
                             let _ = post_saved_login(
                                 &web,
@@ -866,22 +960,16 @@ pub fn snapshot(
                         if matches!(
                             action,
                             crate::syxt::LoginFill::Reveal | crate::syxt::LoginFill::FillOnly
-                        ) {
+                        ) || (profile == "jwxt"
+                            && latest["login"] == true
+                            && !crate::syxt::school_login_source(&page))
+                        {
                             let _ = ShowWindow(hwnd, SW_SHOW);
                         }
                     } else if !quiet_login
                         && (profile == "jwxt" || profile == "syxt")
                         && latest["login"] == true
                     {
-                        if jwxt_ticket_on_login(profile, true, cleared_jwxt_ticket)
-                            == JwxtTicket::ClearOnce
-                        {
-                            // The saved ticket was rejected. Drop it before the CAS form
-                            // is submitted, or WebVPN sends the person back to login.
-                            clear_vpn_tickets(&web);
-                            cleared_jwxt_ticket = true;
-                            let _ = navigate_to(&web, url, Duration::from_secs(45));
-                        }
                         let _ = ShowWindow(hwnd, SW_SHOW);
                     }
                     if latest["ready"] == true && (!login || latest["login"] != true) {
@@ -955,14 +1043,31 @@ pub(crate) enum JwxtTicket {
     ClearOnce,
 }
 
-/// Try the sealed WebVPN ticket first. After the timetable page asks for login,
-/// drop that ticket once. 思源 login has its own purge and is left alone here.
-pub(crate) fn jwxt_ticket_on_login(profile: &str, asks_login: bool, cleared: bool) -> JwxtTicket {
-    if profile == "jwxt" && asks_login && !cleared {
+/// Drop a rejected ticket only on the WebVPN portal login.
+/// The proxied 统一身份认证 page is still `webvpn.xjtu.edu.cn` and needs that ticket.
+/// 思源 login has its own purge and is left alone here.
+pub(crate) fn jwxt_ticket_on_login(
+    profile: &str,
+    page: &str,
+    asks_login: bool,
+    cleared: bool,
+) -> JwxtTicket {
+    if profile == "jwxt" && asks_login && !cleared && webvpn_portal_login(page) {
         JwxtTicket::ClearOnce
     } else {
         JwxtTicket::Keep
     }
+}
+
+fn webvpn_portal_login(page: &str) -> bool {
+    let Ok(url) = url::Url::parse(page) else {
+        return false;
+    };
+    if url.scheme() != "https" || url.host_str() != Some(crate::syxt::COOKIE_HOST) {
+        return false;
+    }
+    let path = url.path();
+    path == "/login" || path.starts_with("/login/")
 }
 
 /// Course outline calls often return just after the generic page budget.
