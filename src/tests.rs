@@ -5168,3 +5168,226 @@ fn timetable_import_replaces_one_term_and_keeps_manual_edits() {
     assert!(db.commit_jwxt("2026-2027-1", &duplicate).is_err());
     assert!(db.commit_jwxt("2026-2027-9", &again).is_err());
 }
+
+#[test]
+fn exam_schedule_keeps_returned_time_and_place() {
+    let now = date("2026-12-08").and_hms_opt(8, 0, 0).unwrap();
+    let body = json!({
+        "datas": {"wdksap": {"rows": [
+            {"KCM":"高等数学","KSSJMS":"2026-12-20 14:00-16:00","JASMC":"主楼A-201","ZWH":"16"},
+            {"KCM":"大学物理","KSSJMS":"2026-12-20 14：00—16：00(第5-8节)","JASMC":"中二-101"},
+            {"KCM":"线代","KSSJMS":"2026-12-21 9: 00-11: 00","JASMC":"主楼B"},
+            {"KCM":"电路","KSSJMS":"２０２６-１２-２０　０８：００－１０：００","JASMC":"西一-201"},
+            {"KCM":"补考","KSSJMS":"2026-12-01 08:00-10:00","JASMC":"主楼G"},
+            {"KCM":"边界","KSSJMS":"2026-12-08 07:00-08:00","JASMC":"主楼H"},
+            {"KCM":"英语","KSSJMS":"待定","JASMC":"主楼C"},
+            {"KCM":"化学","KSSJMS":"2026-12-22 08:00-10:00","JASMC":"待定"},
+            {"KCM":"生物","KSSJMS":"2026-12-22","JASMC":"主楼D"},
+            {"KCM":"体育","KSSJMS":"2026-12-22 08:00-08:00","JASMC":"主楼E"},
+            {"KCM":"政治","KSSJMS":"2026-12-22 23:00-24:00","JASMC":"主楼F"},
+            {"KCM":"空地点","KSSJMS":"2026-12-22 08:00-10:00","JASMC":""},
+            {"KCM":"其他学期","KSSJMS":"2026-12-20 14:00-16:00","JASMC":"主楼I","XNXQDM":"2025-2026-1"},
+            class_row("普通上课", "1000", 1, 1, 2),
+            {"KCM":"成绩行","CJ":"90","XF":"4","JASMC":"主楼J"}
+        ]}}
+    })
+    .to_string();
+    let exams = jwxt::exams_from_body(200, &body, "2026-2027-1", now).unwrap();
+    let mut titles: Vec<_> = exams.iter().map(|event| event.title.clone()).collect();
+    let mut expected = vec![
+        "高等数学考试 · 主楼A-201".to_string(),
+        "大学物理考试 · 中二-101".to_string(),
+        "线代考试 · 主楼B".to_string(),
+        "电路考试 · 西一-201".to_string(),
+        "补考考试 · 主楼G".to_string(),
+        "边界考试 · 主楼H".to_string(),
+    ];
+    titles.sort();
+    expected.sort();
+    assert_eq!(titles, expected);
+    let math = exams
+        .iter()
+        .find(|event| event.title.starts_with("高等数学"))
+        .unwrap();
+    assert_eq!(math.category, Category::Exam);
+    assert_eq!(math.notes, "主楼A-201");
+    assert!(!math.notes.contains("16"));
+    assert!(!math.title.contains("16"));
+    assert!(math.deadline.is_none());
+    assert!(!math.has_deadline());
+    assert!(math
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("2026-12-20T14:00:00+08:00"));
+    assert!(math
+        .end
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("2026-12-20T16:00:00+08:00"));
+    assert_eq!(math.status, "active");
+    assert!(math.overlaps(
+        date("2026-12-20"),
+        date("2026-12-21"),
+        chrono_tz::Asia::Shanghai
+    ));
+    assert!(!math.overlaps(
+        date("2026-12-19"),
+        date("2026-12-20"),
+        chrono_tz::Asia::Shanghai
+    ));
+    assert!(!deepseek::exposed_to_model(math));
+    assert!(math.id.starts_with("jwxt-exam:2026-2027-1:"));
+    let physics = exams
+        .iter()
+        .find(|event| event.title.starts_with("大学物理"))
+        .unwrap();
+    assert!(physics
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("2026-12-20T14:00:00+08:00"));
+    assert_eq!(physics.notes, "中二-101");
+    let algebra = exams
+        .iter()
+        .find(|event| event.title.starts_with("线代"))
+        .unwrap();
+    assert!(algebra
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("2026-12-21T09:00:00+08:00"));
+    assert!(algebra
+        .end
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("2026-12-21T11:00:00+08:00"));
+    let circuit = exams
+        .iter()
+        .find(|event| event.title.starts_with("电路"))
+        .unwrap();
+    assert!(circuit
+        .start
+        .as_ref()
+        .unwrap()
+        .value
+        .contains("2026-12-20T08:00:00+08:00"));
+    let makeup = exams
+        .iter()
+        .find(|event| event.title.starts_with("补考"))
+        .unwrap();
+    assert_eq!(makeup.status, "completed");
+    let edge = exams
+        .iter()
+        .find(|event| event.title.starts_with("边界"))
+        .unwrap();
+    assert_eq!(edge.status, "active");
+    assert!(titles.iter().all(|title| {
+        !title.contains("英语")
+            && !title.contains("化学")
+            && !title.contains("生物")
+            && !title.contains("体育")
+            && !title.contains("政治")
+            && !title.contains("空地点")
+            && !title.contains("其他学期")
+            && !title.contains("普通上课")
+            && !title.contains("成绩行")
+            && !title.contains("张老师")
+    }));
+    let again = jwxt::exams_from_body(200, &body, "2026-2027-1", now).unwrap();
+    assert_eq!(again[0].id, exams[0].id);
+    assert!(
+        jwxt::exams_from_body(200, "<html>统一身份认证 登录</html>", "2026-2027-1", now)
+            .unwrap_err()
+            .to_string()
+            .contains("NeedsLogin")
+    );
+    assert!(jwxt::exams_from_body(302, "", "2026-2027-1", now).is_err());
+    assert!(jwxt::exams_from_body(200, r#"{"datas":{}}"#, "2026-2027-1", now).is_err());
+    assert!(jwxt::exams_from_body(
+        200,
+        r#"{"datas":{"wdksap":{"rows":null}}}"#,
+        "2026-2027-1",
+        now
+    )
+    .is_err());
+    assert!(jwxt::exams_from_body(
+        200,
+        r#"{"datas":{"wdksap":{"rows":[]}}}"#,
+        "2026-2027-1",
+        now
+    )
+    .unwrap()
+    .is_empty());
+    let crowded = json!({"datas":{"wdksap":{"rows": vec![
+        json!({"KCM":"高等数学","KSSJMS":"2026-12-20 14:00-16:00","JASMC":"主楼A-201"});
+        201
+    ]}}})
+    .to_string();
+    assert!(jwxt::exams_from_body(200, &crowded, "2026-2027-1", now)
+        .unwrap_err()
+        .to_string()
+        .contains("行数异常"));
+
+    let mut db = store();
+    db.commit_jwxt_exams("2026-2027-1", &exams).unwrap();
+    let course = class_events(&[class_row("普通上课", "1000", 1, 1, 2)], "2026-09-01");
+    db.commit_jwxt("2026-2027-1", &course).unwrap();
+    assert!(db
+        .events()
+        .unwrap()
+        .iter()
+        .any(|event| event.id == math.id && event.status == "active"));
+    let mut edited = db
+        .events()
+        .unwrap()
+        .into_iter()
+        .find(|event| event.id == math.id)
+        .unwrap();
+    edited.notes = "改过地点".into();
+    edited.manually_edited = true;
+    db.save_event(&edited).unwrap();
+    let kept: Vec<_> = exams
+        .iter()
+        .filter(|event| event.id != math.id && event.id != physics.id)
+        .cloned()
+        .collect();
+    db.commit_jwxt_exams("2026-2027-1", &kept).unwrap();
+    let saved = db.events().unwrap();
+    let edited = saved.iter().find(|event| event.id == math.id).unwrap();
+    assert_eq!(edited.notes, "改过地点");
+    assert_eq!(edited.status, "active");
+    let dropped = saved.iter().find(|event| event.id == physics.id).unwrap();
+    assert_eq!(dropped.status, "completed");
+    assert!(saved
+        .iter()
+        .any(|event| event.title == "普通上课" && event.status == "active"));
+    db.commit_jwxt_exams("2026-2027-1", &[]).unwrap();
+    let saved = db.events().unwrap();
+    assert_eq!(
+        saved
+            .iter()
+            .find(|event| event.id == math.id)
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert!(saved
+        .iter()
+        .filter(|event| event.id.starts_with("jwxt-exam:") && event.id != math.id)
+        .all(|event| event.status == "completed"));
+    assert!(saved
+        .iter()
+        .any(|event| event.title == "普通上课" && event.status == "active"));
+    let mut duplicate = kept.clone();
+    if let Some(first) = kept.first() {
+        duplicate.push(first.clone());
+        assert!(db.commit_jwxt_exams("2026-2027-1", &duplicate).is_err());
+    }
+    assert!(db.commit_jwxt_exams("2026-2027-9", &kept).is_err());
+}

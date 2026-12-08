@@ -4,11 +4,15 @@ use serde_json::{json, Value};
 
 pub(crate) fn exposed_to_model(event: &Event) -> bool {
     !event.id.starts_with("syxt:")
-        && !event.id.starts_with("jwxt:")
+        && !school_schedule(&event.id)
         && event
             .source_ids
             .iter()
-            .all(|id| id != "syxt" && !id.starts_with("jwxt:"))
+            .all(|id| id != "syxt" && !school_schedule(id))
+}
+
+fn school_schedule(id: &str) -> bool {
+    id.starts_with("jwxt:") || id.starts_with("jwxt-exam:")
 }
 pub fn check_key(s: &Settings, key: &str) -> Result<()> {
     let response = http::request(
@@ -71,8 +75,8 @@ pub fn extract(
         if e.id.starts_with("syxt:") || e.source_ids.iter().any(|id| id == "syxt") {
             bail!("模型不能改写思源待办");
         }
-        if e.id.starts_with("jwxt:") || e.source_ids.iter().any(|id| id.starts_with("jwxt:")) {
-            bail!("模型不能改写课程");
+        if school_schedule(&e.id) || e.source_ids.iter().any(|id| school_schedule(id)) {
+            bail!("模型不能改写课程和考试");
         }
         if e.id.is_empty() {
             e.id = format!(

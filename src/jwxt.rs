@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 
 pub const CALENDAR_PAGE: &str = "https://dean.xjtu.edu.cn/xxfw/xl.htm";
 pub const TIMETABLE_URL: &str = "https://jwxt.xjtu.edu.cn/jwapp/sys/wdkb/*default/index.do";
+/// Undergraduate exam arrangement. Same host and login as the timetable.
+const EXAM_PATH: &str = "/jwapp/sys/studentWdksapApp/modules/wdksap/wdksap.do";
+const EXAM_ROW_LIMIT: usize = 200;
 
 /// 夏、秋季自 5 月 1 日起，冬、春季自 10 月 1 日起。第 1–10 节是教务处作息表上的时间。
 /// 作息表停在第 10 节；第 11 节沿用同样的 10 分钟课间。
@@ -93,7 +96,17 @@ pub fn import(paths: &crate::config::Paths) -> Result<String> {
     let _lock = process::UpdateLock::acquire(&paths.root)?;
     let mut db = Store::open(&paths.db())?;
     db.commit_jwxt(term, &events)?;
-    let message = format!("{} {} 节课", term_label(term), events.len());
+    let exams = (|| -> Result<usize> {
+        let exams = read_term_exams(paths, term, now.naive_local())?;
+        db.commit_jwxt_exams(term, &exams)?;
+        Ok(exams.len())
+    })();
+    let message = format!(
+        "{} {} 节课{}",
+        term_label(term),
+        events.len(),
+        exam_clause(exams)
+    );
     db.status("jwxt", "Ok", &message)?;
     Ok(message)
 }
@@ -1224,6 +1237,227 @@ pub(crate) fn meetings_to_events(
         bail!("课表没有标出上课周");
     }
     Ok(events.into_values().collect())
+}
+
+fn exam_clause(result: Result<usize>) -> String {
+    match result {
+        Ok(0) => "，本学期没有已排考试".into(),
+        Ok(count) => format!("，考试 {count} 场"),
+        Err(error) => {
+            let text: String = error.to_string().chars().take(80).collect();
+            format!("，考试安排未写入：{text}")
+        }
+    }
+}
+
+fn read_term_exams(
+    paths: &crate::config::Paths,
+    term: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<Event>> {
+    let path = session_file(paths);
+    let cookie = crate::platform::unseal(&path).context("没有本研课表登录")?;
+    if cookie.is_empty() {
+        bail!("没有本研课表登录");
+    }
+    let response = post_form(
+        &cookie,
+        EXAM_PATH,
+        &format!("XNXQDM={}&%2Aorder=-KSRQ%2C-KSSJMS", form_escape(term)),
+    )?;
+    let body = String::from_utf8_lossy(&response.bytes).into_owned();
+    if auth_rejected(response.status, &body) {
+        bail!("NeedsLogin: 没有读到考试安排");
+    }
+    if let Some(updated) = merge_set_cookies(&cookie, &response.set_cookies) {
+        if updated != cookie {
+            let _ = crate::platform::seal(&path, &updated, "Sifmo Jwxt");
+        }
+    }
+    exams_from_body(response.status, &body, term, now)
+}
+
+/// Keep a row only when the school returned both a same-day clock span and a room.
+/// A missing clock, a 待定 row, or an empty room is left out. Nothing here is guessed.
+pub(crate) fn exams_from_body(
+    status: u32,
+    body: &str,
+    term: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<Event>> {
+    if auth_rejected(status, body) {
+        bail!("NeedsLogin: 没有读到考试安排");
+    }
+    if status != 200 {
+        bail!("考试安排没有返回");
+    }
+    let value: Value = serde_json::from_str(body).context("考试安排没有返回")?;
+    let rows = value["datas"]["wdksap"]["rows"]
+        .as_array()
+        .context("考试安排没有返回")?;
+    if rows.len() > EXAM_ROW_LIMIT {
+        bail!("考试安排行数异常");
+    }
+    let mut events = BTreeMap::new();
+    for row in rows {
+        let Some(event) = exam_event(row, term, now)? else {
+            continue;
+        };
+        events.entry(event.id.clone()).or_insert(event);
+    }
+    Ok(events.into_values().collect())
+}
+
+fn exam_event(row: &Value, term: &str, now: chrono::NaiveDateTime) -> Result<Option<Event>> {
+    if let Some(row_term) = row["XNXQDM"].as_str().map(str::trim) {
+        if !row_term.is_empty() && row_term != term {
+            return Ok(None);
+        }
+    }
+    let name = row["KCM"].as_str().unwrap_or("").trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Ok(None);
+    }
+    let Some(place) = published_place(&row["JASMC"]) else {
+        return Ok(None);
+    };
+    let Some((date, sh, sm, eh, em)) = parse_exam_clock(row["KSSJMS"].as_str().unwrap_or(""))
+    else {
+        return Ok(None);
+    };
+    let start = shanghai(date, sh, sm);
+    let end = shanghai(date, eh, em);
+    let ended = shanghai_stamp(&end)? < shanghai_now_stamp(now);
+    let id = format!(
+        "jwxt-exam:{term}:{}",
+        &hash(format!(
+            "{name}\u{1}{}\u{1}{}\u{1}{place}",
+            start.value, end.value
+        ))[..16]
+    );
+    let event = Event {
+        id,
+        title: exam_title(name, &place),
+        category: Category::Exam,
+        start: Some(start),
+        end: Some(end),
+        deadline: None,
+        quota_window_minutes: None,
+        timezone: default_zone(),
+        status: if ended { "completed" } else { "active" }.into(),
+        uncertain: false,
+        notes: place,
+        source_ids: vec![format!("jwxt-exam:{term}")],
+        source_url: format!("https://{COOKIE_HOST}{EXAM_PATH}"),
+        manually_edited: false,
+    };
+    event.validate()?;
+    Ok(Some(event))
+}
+
+fn exam_title(name: &str, place: &str) -> String {
+    let name = if name.ends_with("考试") {
+        name.to_string()
+    } else {
+        format!("{name}考试")
+    };
+    format!("{name} · {place}")
+}
+
+fn published_place(value: &Value) -> Option<String> {
+    let place = clip(value);
+    if place.is_empty() || missing_place(&place) {
+        None
+    } else {
+        Some(place)
+    }
+}
+
+fn missing_place(place: &str) -> bool {
+    matches!(
+        place,
+        "待定" | "未安排" | "暂无" | "无" | "-" | "—" | "－" | "TBD" | "tbd" | "null" | "NULL"
+    )
+}
+
+/// `KSSJMS` is one calendar day and two clocks, for example `2026-12-20 14:00-16:00`.
+/// A parenthetical note may follow. Any other shape, including 待定, is not a time.
+fn parse_exam_clock(raw: &str) -> Option<(NaiveDate, u32, u32, u32, u32)> {
+    let text = normalize_exam_text(raw);
+    let mut rest = text.trim();
+    let date = take_date(&mut rest)?;
+    rest = rest.trim_start();
+    let (sh, sm) = take_clock(&mut rest)?;
+    rest = rest.trim_start();
+    let mut chars = rest.chars();
+    if chars.next() != Some('-') {
+        return None;
+    }
+    rest = chars.as_str().trim_start();
+    let (eh, em) = take_clock(&mut rest)?;
+    rest = rest.trim_start();
+    if let Some(stripped) = rest.strip_prefix('(') {
+        let end = stripped.find(')')?;
+        rest = stripped[end + 1..].trim_start();
+    }
+    if !rest.is_empty() || (eh, em) <= (sh, sm) {
+        return None;
+    }
+    Some((date, sh, sm, eh, em))
+}
+
+fn normalize_exam_text(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| match ch {
+            '０'..='９' => {
+                char::from_u32(u32::from('0') + (u32::from(ch) - u32::from('０'))).unwrap()
+            }
+            '：' => ':',
+            '－' | '—' | '–' | '~' | '～' | '至' => '-',
+            '（' => '(',
+            '）' => ')',
+            '　' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn take_date(rest: &mut &str) -> Option<NaiveDate> {
+    let (year, cursor) = take_digits(rest, 4)?;
+    let cursor = cursor.strip_prefix('-')?;
+    let (month, cursor) = take_digits(cursor, 2)?;
+    let cursor = cursor.strip_prefix('-')?;
+    let (day, cursor) = take_digits(cursor, 2)?;
+    *rest = cursor;
+    NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, month, day)
+}
+
+fn take_clock(rest: &mut &str) -> Option<(u32, u32)> {
+    let (hour, cursor) = take_digits_n(rest, 1, 2)?;
+    let cursor = cursor.strip_prefix(':')?.trim_start();
+    let (minute, cursor) = take_digits(cursor, 2)?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    *rest = cursor;
+    Some((hour, minute))
+}
+
+fn take_digits(rest: &str, width: usize) -> Option<(u32, &str)> {
+    take_digits_n(rest, width, width)
+}
+
+fn take_digits_n(rest: &str, min: usize, max: usize) -> Option<(u32, &str)> {
+    let count = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .take(max)
+        .count();
+    if count < min {
+        return None;
+    }
+    let (digits, after) = rest.split_at(count);
+    Some((digits.parse().ok()?, after))
 }
 
 fn meeting_note(term: &str, week: u8, place: &str, teacher: &str) -> String {
