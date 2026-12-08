@@ -48,12 +48,17 @@ fn run() -> anyhow::Result<()> {
             std::io::stdin()
                 .take(1024 * 1024)
                 .read_to_string(&mut script)?;
+            let profile = args
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("missing profile"))?;
+            let quiet = profile == "syxt" && args.get(4).is_some_and(|flag| flag == "quiet");
             let result = browser::snapshot(
                 &paths,
-                args.get(2)
-                    .ok_or_else(|| anyhow::anyhow!("missing profile"))?,
+                profile,
                 args.get(3).ok_or_else(|| anyhow::anyhow!("missing URL"))?,
                 &script,
+                false,
+                quiet,
                 false,
             );
             match result {
@@ -75,6 +80,8 @@ fn run() -> anyhow::Result<()> {
                 args.get(3).ok_or_else(|| anyhow::anyhow!("missing URL"))?,
                 &script,
                 true,
+                false,
+                false,
             );
             match result {
                 Ok(value) => println!("{value}"),
@@ -120,6 +127,22 @@ fn run() -> anyhow::Result<()> {
             let _lock = process::UpdateLock::acquire(&paths.root)?;
             subscriptions::refresh_one(entry, &paths)?;
             println!("{}", serde_json::json!({"ok":true,"subscription":id}));
+            Ok(())
+        }
+        Some("--syxt-relogin") => {
+            let result = browser::snapshot(
+                &paths,
+                "syxt",
+                &syxt::login_url(),
+                &syxt::login_script(),
+                false,
+                false,
+                true,
+            );
+            match result {
+                Ok(value) => println!("{value}"),
+                Err(error) => println!("{}", serde_json::json!({"error": error.to_string()})),
+            }
             Ok(())
         }
         Some("--refresh-syxt") => {

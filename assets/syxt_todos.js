@@ -2,11 +2,13 @@
   const job = window.__syxtTodos || (window.__syxtTodos = {started: false, done: false, login: false, href: "", seen: 0});
   const href = String(location.href || "");
   const password = document.querySelector("input[type=password]");
+  const challenge = !!document.querySelector("input[name*='captcha' i], input[name*='sms' i], input[name*='otp' i], img[src*='captcha' i], .geetest, #captcha");
+  const filled = window.__sifmoFilled || "";
   const asking = /org\.xjtu\.edu\.cn/i.test(href)
     || /\/login(?:[/?#]|$)/i.test(href)
     || /cas_login/i.test(href)
     || !!(password && password.offsetParent !== null);
-  if (asking) return {ready: false, login: true};
+  if (asking) return {ready: false, login: true, challenge, filled};
   const onApp = /\/user\/index/.test(href) || /\/api\/todos/.test(href);
   if (!onApp || document.readyState !== "complete") return {ready: false};
   if (job.href !== href) {

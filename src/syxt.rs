@@ -352,7 +352,153 @@ pub fn session_file(paths: &crate::config::Paths) -> std::path::PathBuf {
     paths.profile("syxt").join("session.protected")
 }
 
+pub fn credentials_file(paths: &crate::config::Paths) -> std::path::PathBuf {
+    paths.profile("syxt").join("credentials.protected")
+}
+
 pub const COOKIE_HOST: &str = "webvpn.xjtu.edu.cn";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoginFill {
+    None,
+    Submit,
+    FillOnly,
+    Reveal,
+}
+
+/// One automatic submit, then wait. A challenge is filled and shown, not submitted again.
+pub(crate) fn login_fill(
+    on_login: bool,
+    challenge: bool,
+    filled: &str,
+    posts: u32,
+    waited_ms: u64,
+) -> LoginFill {
+    if !on_login {
+        return LoginFill::None;
+    }
+    let wait = crate::config::SYXT_LOGIN_SUBMIT_WAIT_MS;
+    let attempts = crate::config::SYXT_LOGIN_FILL_ATTEMPTS;
+    match filled {
+        "submit" if waited_ms >= wait => LoginFill::Reveal,
+        "submit" => LoginFill::None,
+        "fields" => LoginFill::Reveal,
+        _ if challenge && posts == 0 => LoginFill::FillOnly,
+        _ if challenge => LoginFill::Reveal,
+        _ if posts >= attempts && waited_ms >= wait => LoginFill::Reveal,
+        _ => LoginFill::Submit,
+    }
+}
+
+pub(crate) fn wipe_secret(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.fill(0);
+}
+
+fn login_name_ok(name: &str) -> bool {
+    let count = name.chars().count();
+    (1..=64).contains(&count) && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn login_secret_ok(secret: &str) -> bool {
+    let count = secret.chars().count();
+    (1..=128).contains(&count) && !secret.chars().any(|c| c.is_control())
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedLogin {
+    username: String,
+    password: String,
+}
+
+pub(crate) fn encode_saved_login(username: &str, password: &str) -> Option<String> {
+    if !login_name_ok(username) || !login_secret_ok(password) {
+        return None;
+    }
+    serde_json::to_string(&SavedLogin {
+        username: username.to_string(),
+        password: password.to_string(),
+    })
+    .ok()
+}
+
+pub(crate) fn decode_saved_login(text: &str) -> Option<(String, String)> {
+    let parsed: SavedLogin = serde_json::from_str(text).ok()?;
+    let mut encoded = encode_saved_login(&parsed.username, &parsed.password)?;
+    wipe_secret(&mut encoded);
+    Some((parsed.username, parsed.password))
+}
+
+pub(crate) fn seal_saved_login(
+    paths: &crate::config::Paths,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    let mut text = encode_saved_login(username, password).context("账号无法封存")?;
+    let result = crate::platform::seal(credentials_file(paths), &text, "Sifmo Syxt Login");
+    wipe_secret(&mut text);
+    result
+}
+
+pub(crate) fn credentials_ready(paths: &crate::config::Paths) -> bool {
+    let Ok(mut text) = crate::platform::unseal(&credentials_file(paths)) else {
+        return false;
+    };
+    let mut decoded = decode_saved_login(&text);
+    wipe_secret(&mut text);
+    let ready = decoded.is_some();
+    if let Some((_, password)) = decoded.as_mut() {
+        wipe_secret(password);
+    }
+    ready
+}
+
+pub(crate) fn school_login_source(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if !(host == "xjtu.edu.cn" || host.ends_with(".xjtu.edu.cn")) {
+        return false;
+    }
+    if host == "org.xjtu.edu.cn" {
+        return true;
+    }
+    let path = url.path().to_ascii_lowercase();
+    path.contains("/login")
+        || url
+            .query()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("cas_login")
+}
+
+pub(crate) fn saved_login_from_page(source: &str, json: &str) -> Option<(String, String)> {
+    if json.len() > 4096 || !school_login_source(source) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(json).ok()?;
+    if let Some(inner) = value.as_str() {
+        if inner.len() > 4096 {
+            return None;
+        }
+        value = serde_json::from_str(inner).ok()?;
+    }
+    if value.get("sifmo").and_then(Value::as_str) != Some("syxt-login") {
+        return None;
+    }
+    let username = value.get("username").and_then(Value::as_str)?;
+    let password = value.get("password").and_then(Value::as_str)?;
+    let mut encoded = encode_saved_login(username, password)?;
+    wipe_secret(&mut encoded);
+    Some((username.to_string(), password.to_string()))
+}
 
 /// A session cookie gets a durable local expiry. A cookie that already has a later
 /// expiry, and every non-session cookie, stays as the site set it.
@@ -433,6 +579,13 @@ pub fn store(paths: &crate::config::Paths, events: &[Event]) -> Result<usize> {
     Ok(count)
 }
 
+pub(crate) fn events_from_browser(result: &Value) -> Result<Vec<Event>> {
+    if result["login_window_closed"] == true && result["ready"] != true {
+        bail!("NeedsLogin: 请在设置中连接思源学堂");
+    }
+    events_from_snapshot(result)
+}
+
 pub fn collect(paths: &crate::config::Paths) -> Result<Vec<Event>> {
     let replay_error = match events_from_saved_session(paths) {
         Ok(Some(events)) => return Ok(events),
@@ -442,6 +595,8 @@ pub fn collect(paths: &crate::config::Paths) -> Result<Vec<Event>> {
     // A saved ticket stays on disk until the WebView replay also sees a login page.
     // The first connection has no ticket, so the caller opens the login window at once.
     // A WinHTTP body that is not the todo list still gets that WebView attempt.
+    // A sealed account is submitted only after that replay is rejected.
+    let saved_login = credentials_ready(paths);
     if session_file(paths).is_file() {
         let result = crate::browser::run_timed(
             paths,
@@ -449,15 +604,27 @@ pub fn collect(paths: &crate::config::Paths) -> Result<Vec<Event>> {
             &todos_url(),
             &login_script(),
             std::time::Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS),
+            saved_login,
         )?;
-        match events_from_snapshot(&result) {
+        match events_from_browser(&result) {
             Ok(events) => return Ok(events),
+            Err(error) if session_rejected(&error.to_string()) && saved_login => {
+                let _ = std::fs::remove_file(session_file(paths));
+            }
             Err(error) if session_rejected(&error.to_string()) => {
                 let _ = std::fs::remove_file(session_file(paths));
                 return Err(error);
             }
             Err(error) => return Err(replay_error.unwrap_or(error)),
         }
+    }
+    if saved_login {
+        let result = crate::browser::replay_saved_login(paths)?;
+        return match events_from_browser(&result) {
+            Ok(events) => Ok(events),
+            Err(error) if session_rejected(&error.to_string()) => Err(error),
+            Err(error) => Err(replay_error.unwrap_or(error)),
+        };
     }
     if let Some(error) = replay_error {
         return Err(error);

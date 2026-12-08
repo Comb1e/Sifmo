@@ -3867,7 +3867,7 @@ unsafe fn edit_selected_source() -> Result<()> {
             ),
             "syxt" => notify(
                 app().settings_window,
-                "点「连接思源学堂」。登录成功后窗口会自己关闭。",
+                "点「连接思源学堂」。登录成功后窗口会自己关闭，并封存这次登录。",
             ),
             "jwxt" => notify(app().settings_window, "点「读取本学期课表」。"),
             _ => {}

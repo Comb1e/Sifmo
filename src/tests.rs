@@ -3936,6 +3936,8 @@ fn syxt_login_script_retries_until_the_session_can_read() {
     assert!(script.contains("job.seen"));
     assert!(!script.contains("/webvpn/i"));
     assert!(syxt::login_script().contains("/api/todos?no-intercept=true"));
+    assert!(script.contains("challenge"));
+    assert!(script.contains("__sifmoFilled"));
     assert!(browser::vpn_ticket_delete_keys("webvpn.xjtu.edu.cn", "/")
         .contains(&("webvpn.xjtu.edu.cn".into(), "/".into())));
     assert!(browser::vpn_ticket_delete_keys(".webvpn.xjtu.edu.cn", "")
@@ -3951,6 +3953,127 @@ fn syxt_login_script_retries_until_the_session_can_read() {
     .unwrap();
     assert_eq!(header, "wengine_vpn_ticket=abc; show_vpn=1");
     assert!(syxt::cookie_header(&[("a".into(), "x\ny".into())]).is_none());
+}
+
+#[test]
+fn syxt_saved_login_is_sealed_only_for_the_school_form() {
+    let password = "correct-horse";
+    let too_long = "p".repeat(129);
+    assert!(syxt::encode_saved_login("20240001", password).is_some());
+    assert!(syxt::encode_saved_login("user@stu.xjtu.edu.cn", password).is_some());
+    assert!(syxt::encode_saved_login("20240001", &"p".repeat(128)).is_some());
+    assert!(syxt::encode_saved_login("", password).is_none());
+    assert!(syxt::encode_saved_login("has space", password).is_none());
+    assert!(syxt::encode_saved_login("20240001", "").is_none());
+    assert!(syxt::encode_saved_login("20240001", "line\nbreak").is_none());
+    assert!(syxt::encode_saved_login("20240001", &too_long).is_none());
+    let text = syxt::encode_saved_login("20240001", password).unwrap();
+    let (username, mut opened) = syxt::decode_saved_login(&text).unwrap();
+    assert_eq!(username, "20240001");
+    assert_eq!(opened, password);
+    syxt::wipe_secret(&mut opened);
+    assert!(syxt::decode_saved_login(r#"{"username":"20240001"}"#).is_none());
+    let root = std::env::temp_dir().join(format!("sifmo-syxt-login-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("credentials.protected");
+    crate::platform::seal(&file, &text, "Sifmo Syxt Login").unwrap();
+    let raw = std::fs::read(&file).unwrap();
+    assert!(!raw
+        .windows(password.len())
+        .any(|chunk| chunk == password.as_bytes()));
+    let mut sealed = crate::platform::unseal(&file).unwrap();
+    let (username, mut opened) = syxt::decode_saved_login(&sealed).unwrap();
+    assert_eq!(username, "20240001");
+    assert_eq!(opened, password);
+    syxt::wipe_secret(&mut sealed);
+    syxt::wipe_secret(&mut opened);
+    std::fs::remove_dir_all(&root).unwrap();
+    let cas = "https://org.xjtu.edu.cn/cas/login?service=https%3A%2F%2Fwebvpn.xjtu.edu.cn%2F";
+    let portal = "https://webvpn.xjtu.edu.cn/login?cas_login=true";
+    let app = "https://webvpn.xjtu.edu.cn/https/cipher/user/index";
+    let message = r#"{"sifmo":"syxt-login","username":"20240001","password":"correct-horse"}"#;
+    let (username, mut opened) = syxt::saved_login_from_page(cas, message).unwrap();
+    assert_eq!(username, "20240001");
+    assert_eq!(opened, password);
+    syxt::wipe_secret(&mut opened);
+    assert!(syxt::saved_login_from_page(portal, message).is_some());
+    let quoted = serde_json::to_string(message).unwrap();
+    assert!(syxt::saved_login_from_page("https://org.xjtu.edu.cn/cas/login", &quoted).is_some());
+    assert!(syxt::saved_login_from_page("http://org.xjtu.edu.cn/cas/login", message).is_none());
+    assert!(
+        syxt::saved_login_from_page("https://org.xjtu.edu.cn.evil.com/cas/login", message)
+            .is_none()
+    );
+    assert!(syxt::saved_login_from_page("https://notxjtu.edu.cn/login", message).is_none());
+    assert!(syxt::saved_login_from_page(app, message).is_none());
+    assert!(syxt::saved_login_from_page(
+        cas,
+        r#"{"sifmo":"syxt-fill","username":"20240001","password":"correct-horse"}"#
+    )
+    .is_none());
+    assert!(syxt::saved_login_from_page(
+        cas,
+        r#"{"sifmo":"syxt-login","username":"bad name","password":"correct-horse"}"#
+    )
+    .is_none());
+    let wait = crate::config::SYXT_LOGIN_SUBMIT_WAIT_MS;
+    let attempts = crate::config::SYXT_LOGIN_FILL_ATTEMPTS;
+    assert_eq!(
+        syxt::login_fill(true, false, "", 0, 0),
+        syxt::LoginFill::Submit
+    );
+    assert_eq!(
+        syxt::login_fill(true, true, "", 0, 0),
+        syxt::LoginFill::FillOnly
+    );
+    assert_eq!(
+        syxt::login_fill(true, true, "", 1, 0),
+        syxt::LoginFill::Reveal
+    );
+    assert_eq!(
+        syxt::login_fill(true, false, "submit", 1, wait - 1),
+        syxt::LoginFill::None
+    );
+    assert_eq!(
+        syxt::login_fill(true, false, "submit", 1, wait),
+        syxt::LoginFill::Reveal
+    );
+    assert_eq!(
+        syxt::login_fill(true, false, "fields", 1, 0),
+        syxt::LoginFill::Reveal
+    );
+    assert_eq!(
+        syxt::login_fill(true, false, "", attempts - 1, wait),
+        syxt::LoginFill::Submit
+    );
+    assert_eq!(
+        syxt::login_fill(true, false, "", attempts, wait - 1),
+        syxt::LoginFill::Submit
+    );
+    assert_eq!(
+        syxt::login_fill(true, false, "", attempts, wait),
+        syxt::LoginFill::Reveal
+    );
+    assert_eq!(
+        syxt::login_fill(false, true, "", attempts, wait),
+        syxt::LoginFill::None
+    );
+    let capture = include_str!("../assets/syxt_login_capture.js");
+    let fill = include_str!("../assets/syxt_login_fill.js");
+    assert!(capture.contains("syxt-login"));
+    assert!(capture.contains("postMessage"));
+    assert!(fill.contains("syxt-fill"));
+    assert!(fill.contains("requestSubmit"));
+    assert!(fill.contains("__sifmoFilled"));
+    assert!(!capture.contains("credentials.protected"));
+    assert!(!fill.contains("credentials.protected"));
+    assert!(!capture.contains(password));
+    assert!(!fill.contains(password));
+    let closed = json!({"login_window_closed": true});
+    assert!(syxt::events_from_browser(&closed)
+        .unwrap_err()
+        .to_string()
+        .contains("NeedsLogin"));
 }
 
 #[test]

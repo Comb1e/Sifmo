@@ -866,6 +866,7 @@ fn enrich_web(entry: &Entry, paths: &Paths, s: &mut Snapshot) {
         &p.billing,
         &script,
         std::time::Duration::from_secs(8),
+        false,
     ) {
         if v["identity"].as_str() != Some(s.identity.as_str()) {
             return;

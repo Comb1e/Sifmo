@@ -2,7 +2,7 @@
 use crate::{config::Paths, platform::wide};
 use anyhow::{bail, Context, Result};
 use std::{
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -50,16 +50,36 @@ fn session_ready(profile: &str, value: &serde_json::Value) -> bool {
         _ => false,
     }
 }
+struct Secret(String);
+impl Drop for Secret {
+    fn drop(&mut self) {
+        crate::syxt::wipe_secret(&mut self.0);
+    }
+}
+fn wipe_login(captured: &mut Option<(String, String)>) {
+    if let Some((_, password)) = captured.as_mut() {
+        crate::syxt::wipe_secret(password);
+    }
+    *captured = None;
+}
 unsafe fn store_saved_session(
     paths: &Paths,
     web: &ICoreWebView2,
     profile: &str,
     value: &serde_json::Value,
+    mut captured: Option<(String, String)>,
 ) {
     // A leftover WebVPN ticket is not a finished login. Seal it only after todos load.
     if !session_ready(profile, value) {
+        wipe_login(&mut captured);
         return;
     }
+    if profile == "syxt" {
+        if let Some((username, password)) = captured.as_ref() {
+            let _ = crate::syxt::seal_saved_login(paths, username, password);
+        }
+    }
+    wipe_login(&mut captured);
     let (file, host, label) = match profile {
         "syxt" => (
             crate::syxt::session_file(paths),
@@ -375,6 +395,42 @@ unsafe fn take_pwstr(read: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>)
     }
     Ok(text)
 }
+unsafe fn page_url(web: &ICoreWebView2) -> String {
+    take_pwstr(|slot| unsafe { web.Source(slot) }).unwrap_or_default()
+}
+unsafe fn install_document_script(web: &ICoreWebView2, script: &str) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    web.AddScriptToExecuteOnDocumentCreated(
+        PCWSTR(wide(script).as_ptr()),
+        &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, _id| {
+            let _ = tx.send(hr);
+            Ok(())
+        })),
+    )?;
+    pump_until(&rx, Duration::from_secs(5))?
+        .ok()
+        .context("登录脚本没有装上")?;
+    Ok(())
+}
+unsafe fn post_saved_login(
+    web: &ICoreWebView2,
+    username: &str,
+    password: &str,
+    submit: bool,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "sifmo": "syxt-fill",
+        "username": username,
+        "password": password,
+        "submit": submit,
+    });
+    let mut text = payload.to_string();
+    let mut units = wide(&text);
+    let result = web.PostWebMessageAsJson(PCWSTR(units.as_ptr()));
+    units.fill(0);
+    crate::syxt::wipe_secret(&mut text);
+    result.map_err(Into::into)
+}
 fn sealed_replay_header(paths: &Paths, url: &str) -> Option<String> {
     let text = crate::platform::unseal(&crate::syxt::session_file(paths)).ok()?;
     let cookies = crate::syxt::decode_saved_cookies(&text, crate::syxt::COOKIE_HOST);
@@ -498,6 +554,8 @@ pub fn snapshot(
     url: &str,
     script: &str,
     login: bool,
+    quiet_login: bool,
+    autofill: bool,
 ) -> Result<serde_json::Value> {
     if profile == "grok" {
         return crate::chromium::snapshot(paths, url, script, login);
@@ -505,6 +563,19 @@ pub fn snapshot(
     if profile.starts_with("subscription-") || profile == "codex-billing" {
         return crate::chromium::snapshot_named(paths, profile, url, script, login);
     }
+    let mut saved_username = String::new();
+    let mut saved_password = String::new();
+    if autofill {
+        let mut text = crate::platform::unseal(&crate::syxt::credentials_file(paths))?;
+        let decoded = crate::syxt::decode_saved_login(&text);
+        crate::syxt::wipe_secret(&mut text);
+        let Some((username, password)) = decoded else {
+            bail!("NeedsLogin: 请在设置中连接思源学堂");
+        };
+        saved_username = username;
+        saved_password = password;
+    }
+    let saved_password = Secret(saved_password);
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -543,7 +614,7 @@ pub fn snapshot(
         // Login cookies stay in this data-directory profile across program updates.
         let user_dir = paths.profile(profile);
         std::fs::create_dir_all(&user_dir)?;
-        if login && profile == "syxt" {
+        if profile == "syxt" && (login || autofill) {
             // Drop the ticket row before this process reads the cookie store.
             let _ = purge_stale_vpn_tickets(&user_dir);
         }
@@ -580,10 +651,46 @@ pub fn snapshot(
         })?;
         controller.SetIsVisible(true)?;
         web.Settings()?.SetAreDevToolsEnabled(false)?;
+        if profile == "syxt" {
+            let _ = web.Settings()?.SetIsWebMessageEnabled(true);
+        }
+        let captured = Arc::new(Mutex::new(None));
+        let mut message_token = None;
+        if profile == "syxt" {
+            let _ = install_document_script(&web, include_str!("../assets/syxt_login_capture.js"));
+            let captured_for_page = captured.clone();
+            let mut token = 0i64;
+            if web
+                .add_WebMessageReceived(
+                    &WebMessageReceivedEventHandler::create(Box::new(move |_view, args| {
+                        if let Some(args) = args {
+                            let mut raw =
+                                take_pwstr(|slot| args.WebMessageAsJson(slot)).unwrap_or_default();
+                            let source = take_pwstr(|slot| args.Source(slot)).unwrap_or_default();
+                            if let Some(login) = crate::syxt::saved_login_from_page(&source, &raw) {
+                                if let Ok(mut slot) = captured_for_page.lock() {
+                                    *slot = Some(login);
+                                }
+                            }
+                            crate::syxt::wipe_secret(&mut raw);
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .is_ok()
+            {
+                message_token = Some(token);
+            }
+        }
+        if autofill {
+            let _ = install_document_script(&web, include_str!("../assets/syxt_login_fill.js"));
+        }
         let mut replay_token = None;
         // Interactive login must use the jar the portal just set. Forcing an older
         // Cookie header here consumes the one-time login and the portal asks again.
-        if profile == "syxt" && !login {
+        // Automatic sign-in also skips the old ticket; it is already rejected.
+        if profile == "syxt" && !login && !autofill {
             if let Some(header) = sealed_replay_header(paths, url) {
                 let filter = wide("https://webvpn.xjtu.edu.cn/*");
                 web.AddWebResourceRequestedFilter(
@@ -609,6 +716,7 @@ pub fn snapshot(
             }
         }
         if !login
+            && !autofill
             && (profile == "syxt" || profile == "jwxt")
             && sealed_session_present(paths, profile)
         {
@@ -629,7 +737,7 @@ pub fn snapshot(
                 }
             }
         }
-        if login && profile == "syxt" {
+        if profile == "syxt" && (login || autofill) {
             // A dead ticket sent with the new CAS login makes WebVPN show the form again.
             clear_vpn_tickets(&web);
         }
@@ -664,20 +772,76 @@ pub fn snapshot(
                 } else {
                     script.to_string()
                 };
-                let limit = snapshot_poll_limit(login, profile, url);
-                let pause = if login { 1000 } else { 400 };
+                let limit = if autofill {
+                    Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS)
+                } else {
+                    snapshot_poll_limit(login, profile, url)
+                };
+                let pause = if login || autofill { 1000 } else { 400 };
                 let start = Instant::now();
                 let mut latest = serde_json::Value::Null;
-                while start.elapsed() < limit && (!login || IsWindow(Some(hwnd)).as_bool()) {
+                let mut posts = 0u32;
+                let mut first_post: Option<Instant> = None;
+                let mut submit_at: Option<Instant> = None;
+                while start.elapsed() < limit && IsWindow(Some(hwnd)).as_bool() {
                     match eval_script(&web, &script) {
                         Ok(value) => latest = value,
-                        Err(_) if login => {}
+                        Err(_) if login || autofill => {}
                         Err(error) => return Err(error),
                     }
-                    if (profile == "jwxt" || profile == "syxt") && latest["login"] == true {
+                    if autofill {
+                        let filled = latest["filled"].as_str().unwrap_or("");
+                        if filled == "submit" && submit_at.is_none() {
+                            submit_at = Some(Instant::now());
+                        }
+                        let waited_ms = if filled == "submit" {
+                            submit_at
+                                .map(|at| at.elapsed().as_millis() as u64)
+                                .unwrap_or(0)
+                        } else {
+                            first_post
+                                .map(|at| at.elapsed().as_millis() as u64)
+                                .unwrap_or(0)
+                        };
+                        let action = crate::syxt::login_fill(
+                            latest["login"] == true,
+                            latest["challenge"] == true,
+                            filled,
+                            posts,
+                            waited_ms,
+                        );
+                        if matches!(
+                            action,
+                            crate::syxt::LoginFill::Submit | crate::syxt::LoginFill::FillOnly
+                        ) && crate::syxt::school_login_source(&page_url(&web))
+                        {
+                            let _ = post_saved_login(
+                                &web,
+                                &saved_username,
+                                &saved_password.0,
+                                action == crate::syxt::LoginFill::Submit,
+                            );
+                            posts = posts.saturating_add(1);
+                            if first_post.is_none() {
+                                first_post = Some(Instant::now());
+                            }
+                        }
+                        if matches!(
+                            action,
+                            crate::syxt::LoginFill::Reveal | crate::syxt::LoginFill::FillOnly
+                        ) {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                        }
+                    } else if !quiet_login
+                        && (profile == "jwxt" || profile == "syxt")
+                        && latest["login"] == true
+                    {
                         let _ = ShowWindow(hwnd, SW_SHOW);
                     }
                     if latest["ready"] == true && (!login || latest["login"] != true) {
+                        break;
+                    }
+                    if quiet_login && latest["login"] == true {
                         break;
                     }
                     let (tx, rx) = mpsc::channel();
@@ -687,7 +851,7 @@ pub fn snapshot(
                     });
                     let _ = pump_until(&rx, Duration::from_secs(2));
                 }
-                if login
+                if (login || autofill)
                     && !IsWindow(Some(hwnd)).as_bool()
                     && !(latest["ready"] == true && latest["login"] != true)
                 {
@@ -697,10 +861,24 @@ pub fn snapshot(
                 }
             };
             if profile == "syxt" || profile == "jwxt" {
-                store_saved_session(paths, &web, profile, &value);
+                let taken = captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                store_saved_session(paths, &web, profile, &value, taken);
             }
             Ok(value)
         })();
+        if let Some(token) = message_token {
+            let _ = web.remove_WebMessageReceived(token);
+        }
+        if let Some((_, mut password)) = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            crate::syxt::wipe_secret(&mut password);
+        }
         if let Some(token) = replay_token {
             let _ = web.remove_WebResourceRequested(token);
         }
@@ -737,7 +915,24 @@ pub(crate) fn snapshot_poll_limit(login: bool, profile: &str, url: &str) -> Dura
     }
 }
 pub fn run(paths: &Paths, profile: &str, url: &str, script: &str) -> Result<serde_json::Value> {
-    run_timed(paths, profile, url, script, Duration::from_secs(110))
+    run_timed(paths, profile, url, script, Duration::from_secs(110), false)
+}
+pub fn replay_saved_login(paths: &Paths) -> Result<serde_json::Value> {
+    let exe = std::env::current_exe()?;
+    let bytes = crate::process::bounded(
+        &exe,
+        &["--syxt-relogin".into()],
+        &paths.root,
+        &[],
+        None,
+        Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS.saturating_add(30)),
+        8 * 1024 * 1024,
+    )?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if let Some(error) = snapshot_failure(&value) {
+        bail!("{error}");
+    }
+    Ok(value)
 }
 pub fn run_timed(
     paths: &Paths,
@@ -745,11 +940,16 @@ pub fn run_timed(
     url: &str,
     script: &str,
     timeout: Duration,
+    quiet_login: bool,
 ) -> Result<serde_json::Value> {
     let exe = std::env::current_exe()?;
+    let mut args = vec!["--web-snapshot".into(), profile.into(), url.into()];
+    if quiet_login {
+        args.push("quiet".into());
+    }
     let bytes = crate::process::bounded(
         &exe,
-        &["--web-snapshot".into(), profile.into(), url.into()],
+        &args,
         &paths.root,
         &[],
         Some(script.into()),
