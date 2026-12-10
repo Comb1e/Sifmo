@@ -1206,22 +1206,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 app().db = db;
             }
             let need_login = w.0 == 2;
-            let continue_refresh = l.0 != 0;
-            if need_login {
-                app().busy = false;
-                app().refresh_pending = continue_refresh;
-                // The refresh already submitted the sealed account once. Another
-                // window here restarts that attempt and clears the ticket again.
-                if !crate::syxt::credentials_ready(&app().paths) {
-                    login("syxt", &crate::syxt::login_url());
+            match SyxtFollow::from_lparam(l.0) {
+                SyxtFollow::ContinueAll => {
+                    // The worker keeps the remaining full refresh.
                 }
-            } else if !continue_refresh {
-                app().busy = false;
-                app().message = if w.0 == 0 {
-                    "思源待办已更新".into()
-                } else {
-                    "思源待办未读取".into()
-                };
+                SyxtFollow::ContinueAccounts => {
+                    app().message = "正在读取账户日期…".into();
+                }
+                SyxtFollow::ResumeAfterLogin => {
+                    app().busy = false;
+                    app().refresh_pending = true;
+                    if !crate::syxt::credentials_ready(&app().paths) {
+                        login("syxt", &crate::syxt::login_url());
+                    }
+                }
+                SyxtFollow::Stop => {
+                    app().busy = false;
+                    if need_login {
+                        // The refresh already submitted the sealed account once.
+                        // Another window restarts that attempt and clears the ticket.
+                        if !crate::syxt::credentials_ready(&app().paths) {
+                            login("syxt", &crate::syxt::login_url());
+                        }
+                    } else {
+                        app().message = if w.0 == 0 {
+                            "思源待办已更新".into()
+                        } else {
+                            "思源待办未读取".into()
+                        };
+                    }
+                }
             }
             refresh_source_list();
             invalidate(app().settings_window);
@@ -2465,11 +2479,51 @@ fn scope_tag(scope: crate::sync::RefreshScope) -> isize {
         _ => 0,
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WorkAfterSyxt {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WorkAfterSyxt {
     None,
     Accounts,
     All,
+}
+/// What happens after 思源采集 returns. A sealed account was already submitted
+/// inside that attempt, so the rest of this refresh still runs. Without a seal,
+/// a full refresh waits for the login window and then resumes without 思源.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SyxtFollow {
+    Stop,
+    ContinueAll,
+    ResumeAfterLogin,
+    ContinueAccounts,
+}
+impl SyxtFollow {
+    fn lparam(self) -> isize {
+        match self {
+            Self::Stop => 0,
+            Self::ContinueAll => 1,
+            Self::ResumeAfterLogin => 2,
+            Self::ContinueAccounts => 3,
+        }
+    }
+    fn from_lparam(value: isize) -> Self {
+        match value {
+            1 => Self::ContinueAll,
+            2 => Self::ResumeAfterLogin,
+            3 => Self::ContinueAccounts,
+            _ => Self::Stop,
+        }
+    }
+    fn continues(self) -> bool {
+        matches!(self, Self::ContinueAll | Self::ContinueAccounts)
+    }
+}
+pub(crate) fn syxt_follow(after: WorkAfterSyxt, code: usize, sealed: bool) -> SyxtFollow {
+    match (after, code == 2, sealed) {
+        (WorkAfterSyxt::None, _, _) => SyxtFollow::Stop,
+        (WorkAfterSyxt::Accounts, true, false) => SyxtFollow::Stop,
+        (WorkAfterSyxt::All, true, false) => SyxtFollow::ResumeAfterLogin,
+        (WorkAfterSyxt::All, _, _) => SyxtFollow::ContinueAll,
+        (WorkAfterSyxt::Accounts, _, _) => SyxtFollow::ContinueAccounts,
+    }
 }
 unsafe fn start_refresh() {
     start_work(WorkAfterSyxt::All, true);
@@ -2572,6 +2626,7 @@ unsafe fn start_work(after: WorkAfterSyxt, include_syxt: bool) {
     let mut settings = a.settings.clone();
     let hwnd = a.widget.0 as isize;
     std::thread::spawn(move || {
+        let mut syxt_incomplete = false;
         if include_syxt && settings.syxt {
             let code = match (|| -> Result<()> {
                 let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
@@ -2593,16 +2648,17 @@ unsafe fn start_work(after: WorkAfterSyxt, include_syxt: bool) {
                     code
                 }
             };
-            let continue_refresh = after != WorkAfterSyxt::None && code != 2;
+            syxt_incomplete = code != 0;
+            let follow = syxt_follow(after, code, crate::syxt::credentials_ready(&paths));
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(hwnd as *mut _)),
                     SYXT_DONE,
                     WPARAM(code),
-                    LPARAM(if continue_refresh { 1 } else { 0 }),
+                    LPARAM(follow.lparam()),
                 );
             }
-            if code == 2 {
+            if !follow.continues() {
                 return;
             }
             settings.syxt = false;
@@ -2626,7 +2682,9 @@ unsafe fn start_work(after: WorkAfterSyxt, include_syxt: bool) {
                 Some(HWND(hwnd as *mut _)),
                 FINISHED,
                 WPARAM(usize::from(
-                    result.as_ref().is_err() || result.is_ok_and(|r| !r.failures.is_empty()),
+                    syxt_incomplete
+                        || result.as_ref().is_err()
+                        || result.is_ok_and(|r| !r.failures.is_empty()),
                 )),
                 LPARAM(tag),
             );

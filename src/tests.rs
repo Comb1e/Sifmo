@@ -688,6 +688,42 @@ fn widget_refresh_reads_syxt_and_accounts_only() {
     assert!(sync::widget_refresh_scopes(&settings).is_empty());
 }
 #[test]
+fn sealed_syxt_login_still_reads_account_dates() {
+    use ui::{syxt_follow, SyxtFollow, WorkAfterSyxt};
+    assert_eq!(
+        syxt_follow(WorkAfterSyxt::Accounts, 2, true),
+        SyxtFollow::ContinueAccounts
+    );
+    assert_eq!(
+        syxt_follow(WorkAfterSyxt::All, 2, true),
+        SyxtFollow::ContinueAll
+    );
+    assert_eq!(
+        syxt_follow(WorkAfterSyxt::Accounts, 2, false),
+        SyxtFollow::Stop
+    );
+    assert_eq!(
+        syxt_follow(WorkAfterSyxt::All, 2, false),
+        SyxtFollow::ResumeAfterLogin
+    );
+    assert_eq!(syxt_follow(WorkAfterSyxt::None, 2, true), SyxtFollow::Stop);
+    assert_eq!(syxt_follow(WorkAfterSyxt::None, 2, false), SyxtFollow::Stop);
+    assert_eq!(
+        syxt_follow(WorkAfterSyxt::Accounts, 0, true),
+        SyxtFollow::ContinueAccounts
+    );
+    assert_eq!(
+        syxt_follow(WorkAfterSyxt::All, 0, false),
+        SyxtFollow::ContinueAll
+    );
+    assert_eq!(
+        syxt_follow(WorkAfterSyxt::Accounts, 1, false),
+        SyxtFollow::ContinueAccounts
+    );
+    assert_eq!(syxt_follow(WorkAfterSyxt::None, 0, false), SyxtFollow::Stop);
+    assert_eq!(syxt_follow(WorkAfterSyxt::None, 1, true), SyxtFollow::Stop);
+}
+#[test]
 fn public_row_updates_after_that_source_is_analyzed() {
     let mut settings = Settings::defaults();
     for source in &mut settings.public_sources {
