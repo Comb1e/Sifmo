@@ -1670,6 +1670,237 @@ pub fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+fn is_mooc_event(event: &Event) -> bool {
+    event.source_ids.iter().any(|id| id.starts_with("mooc:"))
+}
+fn canonical_mooc_title(title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    title
+        .rsplit_once(" MOOC ")
+        .map(|(_, rest)| rest.trim())
+        .filter(|rest| rest.chars().count() >= 2)
+        .unwrap_or(&title)
+        .to_string()
+}
+#[derive(Clone, PartialEq, Eq)]
+enum MoocTime {
+    Instant(i64),
+    Date(String),
+}
+fn mooc_zone(event: &Event) -> chrono_tz::Tz {
+    event.timezone.parse().unwrap_or(chrono_tz::Asia::Shanghai)
+}
+fn mooc_moment(moment: &Moment, zone: chrono_tz::Tz) -> Option<MoocTime> {
+    if moment.date_only {
+        return Some(MoocTime::Date(moment.value.trim().to_string()));
+    }
+    moment.timestamp(zone).ok().map(MoocTime::Instant)
+}
+fn mooc_field(moment: &Option<Moment>, zone: chrono_tz::Tz) -> Option<MoocTime> {
+    moment.as_ref().and_then(|moment| mooc_moment(moment, zone))
+}
+fn mooc_due(end: &Option<MoocTime>, deadline: &Option<MoocTime>) -> Option<MoocTime> {
+    end.clone().or_else(|| deadline.clone())
+}
+/// The same course task, including a second copy whose clock is written as
+/// `Z`, `+00:00`, or Beijing time, or whose title repeats the course name.
+fn same_mooc_task(a: &Event, b: &Event) -> bool {
+    if a.category != b.category || !is_mooc_event(a) || !is_mooc_event(b) {
+        return false;
+    }
+    let share_source = a
+        .source_ids
+        .iter()
+        .any(|id| id.starts_with("mooc:") && b.source_ids.iter().any(|other| other == id));
+    if !share_source || canonical_mooc_title(&a.title) != canonical_mooc_title(&b.title) {
+        return false;
+    }
+    let zone_a = mooc_zone(a);
+    let zone_b = mooc_zone(b);
+    let fields = [
+        (mooc_field(&a.start, zone_a), mooc_field(&b.start, zone_b)),
+        (mooc_field(&a.end, zone_a), mooc_field(&b.end, zone_b)),
+        (
+            mooc_field(&a.deadline, zone_a),
+            mooc_field(&b.deadline, zone_b),
+        ),
+    ];
+    let mut shared = false;
+    for (left, right) in &fields {
+        match (left, right) {
+            (Some(left), Some(right)) if left != right => return false,
+            (Some(_), Some(_)) => shared = true,
+            _ => {}
+        }
+    }
+    if shared
+        || fields
+            .iter()
+            .all(|(left, right)| left.is_none() && right.is_none())
+    {
+        return true;
+    }
+    matches!(
+        (
+            mooc_due(&fields[1].0, &fields[2].0),
+            mooc_due(&fields[1].1, &fields[2].1)
+        ),
+        (Some(left), Some(right)) if left == right
+    )
+}
+fn mooc_time_token(event: &Event) -> String {
+    let zone = mooc_zone(event);
+    let start = mooc_field(&event.start, zone);
+    let end = mooc_field(&event.end, zone);
+    let deadline = mooc_field(&event.deadline, zone);
+    let due = mooc_due(&end, &deadline);
+    let extra = match (&end, &deadline) {
+        (Some(end), Some(deadline)) if end != deadline => Some(deadline.clone()),
+        _ => None,
+    };
+    format!(
+        "{}|{}|{}",
+        mooc_time_label(start.as_ref()),
+        mooc_time_label(due.as_ref()),
+        mooc_time_label(extra.as_ref())
+    )
+}
+fn mooc_time_label(time: Option<&MoocTime>) -> String {
+    match time {
+        Some(MoocTime::Instant(time)) => format!("t:{time}"),
+        Some(MoocTime::Date(date)) => format!("d:{date}"),
+        None => "-".into(),
+    }
+}
+pub(crate) fn stable_mooc_id(event: &Event) -> String {
+    let mut sources: Vec<_> = event
+        .source_ids
+        .iter()
+        .filter(|id| id.starts_with("mooc:"))
+        .cloned()
+        .collect();
+    sources.sort();
+    let category = serde_json::to_string(&event.category).unwrap_or_default();
+    format!(
+        "extracted:{}",
+        hash(format!(
+            "{}|{category}|{}|{}",
+            sources.join(","),
+            canonical_mooc_title(&event.title),
+            mooc_time_token(event)
+        ))
+    )
+}
+fn find_mooc_root(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        let next = parent[parent[index]];
+        parent[index] = next;
+        index = parent[index];
+    }
+    index
+}
+fn mooc_groups(events: &[Event]) -> Vec<Vec<usize>> {
+    let indexes: Vec<usize> = (0..events.len())
+        .filter(|&index| is_mooc_event(&events[index]))
+        .collect();
+    let mut parent: Vec<usize> = (0..indexes.len()).collect();
+    for left in 0..indexes.len() {
+        for right in (left + 1)..indexes.len() {
+            if same_mooc_task(&events[indexes[left]], &events[indexes[right]]) {
+                let root = find_mooc_root(&mut parent, left);
+                let child = find_mooc_root(&mut parent, right);
+                parent[child] = root;
+            }
+        }
+    }
+    let mut groups = vec![Vec::new(); indexes.len()];
+    for index in 0..indexes.len() {
+        groups[find_mooc_root(&mut parent, index)].push(indexes[index]);
+    }
+    groups.retain(|group| !group.is_empty());
+    groups
+}
+fn filled_mooc_times(event: &Event) -> u8 {
+    u8::from(event.start.is_some())
+        + u8::from(event.end.is_some())
+        + u8::from(event.deadline.is_some())
+}
+fn preferred_mooc_index(events: &[Event], group: &[usize], prefer_stable: bool) -> usize {
+    group
+        .iter()
+        .copied()
+        .max_by(|&left, &right| {
+            let rank = |index: usize| {
+                let event = &events[index];
+                (
+                    u8::from(event.manually_edited),
+                    u8::from(event.status != "dismissed"),
+                    u8::from(prefer_stable && event.id == stable_mooc_id(event)),
+                    filled_mooc_times(event),
+                    event.title.chars().count(),
+                    event.notes.chars().count(),
+                )
+            };
+            rank(left)
+                .cmp(&rank(right))
+                .then(events[right].id.cmp(&events[left].id))
+        })
+        .unwrap_or(group[0])
+}
+/// One model reply can describe the outline and the course page as two tasks.
+/// Both copies become one row whose id no longer depends on that reply's order.
+pub(crate) fn collapse_mooc_batch(events: &mut Vec<Event>) {
+    let groups = mooc_groups(events);
+    let mut skip = vec![false; events.len()];
+    for group in groups {
+        let keep = preferred_mooc_index(events, &group, false);
+        let preserved = group.iter().find_map(|&index| {
+            let id = &events[index].id;
+            (!id.is_empty() && !id.starts_with("extracted:")).then(|| id.clone())
+        });
+        events[keep].id = preserved.unwrap_or_else(|| stable_mooc_id(&events[keep]));
+        for index in group {
+            if index != keep {
+                skip[index] = true;
+            }
+        }
+    }
+    let mut index = 0;
+    events.retain(|_| {
+        let keep = !skip[index];
+        index += 1;
+        keep
+    });
+}
+/// Older reads stored the same task once per spelling of its clock. Leave one
+/// row and hide the rest. A completed copy keeps the task completed.
+pub(crate) fn settle_mooc_duplicates(events: &mut [Event]) {
+    for group in mooc_groups(events) {
+        if group.len() < 2 {
+            continue;
+        }
+        let keep = preferred_mooc_index(events, &group, true);
+        let completed = group
+            .iter()
+            .any(|&index| !events[index].manually_edited && events[index].status == "completed");
+        if completed
+            && !events[keep].manually_edited
+            && matches!(events[keep].status.as_str(), "active" | "review")
+        {
+            events[keep].status = "completed".into();
+            events[keep].uncertain = false;
+        }
+        let keep_id = events[keep].id.clone();
+        for index in group {
+            if events[index].id != keep_id
+                && !events[index].manually_edited
+                && events[index].status != "dismissed"
+            {
+                events[index].status = "dismissed".into();
+            }
+        }
+    }
+}
 pub(crate) fn apply_mooc_completion(events: &mut [Event], items: &[SourceItem]) {
     for event in events {
         if event.manually_edited {

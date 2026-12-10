@@ -541,6 +541,7 @@ fn analyze(
     if batch.iter().any(|i| !scope_allowed(i, &current)) {
         return Ok(Analysis::Skipped);
     }
+    connectors::collapse_mooc_batch(&mut events);
     connectors::apply_mooc_completion(&mut events, &batch);
     db.commit_analysis(&batch, &events)?;
     report.events += events.len();
@@ -550,6 +551,7 @@ fn sync_mooc_completion(db: &Store) -> Result<()> {
     let items = db.all_items()?;
     let mut events = db.events()?;
     let previous: Vec<String> = events.iter().map(|event| event.status.clone()).collect();
+    connectors::settle_mooc_duplicates(&mut events);
     connectors::apply_mooc_completion(&mut events, &items);
     for (event, status) in events.iter().zip(previous) {
         if event.status != status {

@@ -3103,12 +3103,192 @@ fn hotspot_page_is_https_without_credentials() {
     release.category = Category::Internship;
     assert_eq!(release.page_url(), None);
 }
+fn mooc_deadline(title: &str, category: Category, deadline: &str) -> Event {
+    let mut event = mooc_event(title, category);
+    event.deadline = Some(Moment {
+        value: deadline.into(),
+        date_only: false,
+    });
+    event
+}
 fn mooc_event(title: &str, category: Category) -> Event {
     let mut event = event("", "");
     event.title = title.into();
     event.category = category;
     event.source_ids = vec!["mooc:course:1".into()];
     event
+}
+#[test]
+fn one_mooc_task_is_stored_once_across_clock_spellings() {
+    use crate::connectors::{collapse_mooc_batch, settle_mooc_duplicates, stable_mooc_id};
+    let mut fresh = vec![
+        mooc_deadline(
+            "示例课程 MOOC 第1周作业",
+            Category::MoocAssignment,
+            "2026-10-04T22:00:00+00:00",
+        ),
+        mooc_deadline(
+            "第1周作业",
+            Category::MoocAssignment,
+            "2026-10-05T06:00:00+08:00",
+        ),
+        mooc_deadline(
+            "第10周作业",
+            Category::MoocAssignment,
+            "2026-12-06T22:00:00Z",
+        ),
+        mooc_deadline(
+            "第1周作业互评",
+            Category::PeerReview,
+            "2026-10-08T22:00:00Z",
+        ),
+    ];
+    fresh[0].id = "extracted:old-a".into();
+    fresh[1].id = "extracted:old-b".into();
+    fresh[2].id = "extracted:week-10".into();
+    fresh[3].id = "extracted:review".into();
+    let mut review = mooc_event("示例课程 MOOC 第1周作业互评", Category::PeerReview);
+    review.id = "extracted:review-window".into();
+    review.start = Some(Moment {
+        value: "2026-10-04T22:00:00Z".into(),
+        date_only: false,
+    });
+    review.end = Some(Moment {
+        value: "2026-10-08T22:00:00Z".into(),
+        date_only: false,
+    });
+    review.deadline = Some(Moment {
+        value: "2026-10-08T22:00:00+00:00".into(),
+        date_only: false,
+    });
+    let mut review_again = review.clone();
+    review_again.id = "extracted:review-again".into();
+    review_again.deadline = None;
+    fresh.push(review);
+    fresh.push(review_again);
+    let mut other_course = mooc_deadline(
+        "第1周作业",
+        Category::MoocAssignment,
+        "2026-10-04T22:00:00Z",
+    );
+    other_course.source_ids = vec!["mooc:other:1".into()];
+    other_course.id = "extracted:other".into();
+    fresh.push(other_course);
+    let mut later = mooc_deadline(
+        "第1周作业",
+        Category::MoocAssignment,
+        "2026-11-01T22:00:00Z",
+    );
+    later.id = "extracted:later".into();
+    fresh.push(later);
+    let mut quiz = mooc_deadline("第1周作业", Category::MoocQuiz, "2026-10-04T22:00:00Z");
+    quiz.id = "extracted:quiz".into();
+    fresh.push(quiz);
+    let mut day = mooc_event("第1周作业", Category::MoocAssignment);
+    day.id = "extracted:day".into();
+    day.deadline = Some(Moment {
+        value: "2026-10-04".into(),
+        date_only: true,
+    });
+    fresh.push(day);
+    collapse_mooc_batch(&mut fresh);
+    assert_eq!(
+        fresh.len(),
+        7,
+        "{:?}",
+        fresh.iter().map(|event| &event.title).collect::<Vec<_>>()
+    );
+    let ids: Vec<_> = fresh.iter().map(|event| event.id.clone()).collect();
+    collapse_mooc_batch(&mut fresh);
+    assert_eq!(
+        fresh
+            .iter()
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert!(fresh.iter().any(|event| event.title.contains("第10周作业")));
+    assert_eq!(
+        fresh
+            .iter()
+            .filter(|event| event.category == Category::PeerReview)
+            .count(),
+        1
+    );
+    assert!(fresh
+        .iter()
+        .any(|event| event.source_ids == vec!["mooc:other:1".to_string()]));
+    assert!(fresh
+        .iter()
+        .any(|event| event.category == Category::MoocQuiz));
+    assert!(fresh.iter().any(|event| {
+        event
+            .deadline
+            .as_ref()
+            .is_some_and(|moment| moment.value.contains("2026-11-01"))
+    }));
+    assert!(fresh.iter().any(|event| {
+        event
+            .deadline
+            .as_ref()
+            .is_some_and(|moment| moment.date_only)
+    }));
+    let week = fresh
+        .iter()
+        .find(|event| {
+            event.category == Category::MoocAssignment
+                && event.source_ids == ["mooc:course:1".to_string()]
+                && event
+                    .deadline
+                    .as_ref()
+                    .is_some_and(|moment| !moment.date_only && moment.value.contains("2026-10-04"))
+        })
+        .unwrap();
+    assert_eq!(week.id, stable_mooc_id(week));
+    assert_eq!(
+        stable_mooc_id(&mooc_deadline(
+            "第1周作业",
+            Category::MoocAssignment,
+            "2026-10-04T22:00:00Z"
+        )),
+        week.id
+    );
+    let mut stored = vec![
+        mooc_deadline(
+            "第2周作业",
+            Category::MoocAssignment,
+            "2026-10-11T22:00:00Z",
+        ),
+        mooc_deadline(
+            "示例课程 MOOC 第2周作业",
+            Category::MoocAssignment,
+            "2026-10-11T22:00:00+00:00",
+        ),
+        mooc_deadline(
+            "第3周作业",
+            Category::MoocAssignment,
+            "2026-10-18T22:00:00Z",
+        ),
+    ];
+    stored[0].id = "extracted:short".into();
+    stored[0].status = "completed".into();
+    stored[1].id = stable_mooc_id(&stored[1]);
+    stored[2].id = "extracted:week-3".into();
+    stored[2].status = "completed".into();
+    let mut manual = mooc_deadline(
+        "第3周作业",
+        Category::MoocAssignment,
+        "2026-10-18T22:00:00Z",
+    );
+    manual.id = "kept-by-hand".into();
+    manual.manually_edited = true;
+    stored.push(manual);
+    settle_mooc_duplicates(&mut stored);
+    assert_eq!(stored[0].status, "dismissed");
+    assert_eq!(stored[1].status, "completed");
+    assert_eq!(stored[2].status, "dismissed");
+    assert_eq!(stored[3].status, "active");
+    assert!(stored[3].manually_edited);
 }
 #[test]
 fn one_mooc_attempt_completes_only_the_matching_assessment() {
