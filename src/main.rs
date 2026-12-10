@@ -76,7 +76,8 @@ fn run() -> anyhow::Result<()> {
             let profile = args
                 .get(2)
                 .ok_or_else(|| anyhow::anyhow!("missing profile"))?;
-            let autofill = profile == "jwxt" && args.get(4).is_some_and(|flag| flag == "autofill");
+            let autofill = (profile == "jwxt" || profile == "syxt")
+                && args.get(4).is_some_and(|flag| flag == "autofill");
             let result = browser::snapshot(
                 &paths,
                 profile,

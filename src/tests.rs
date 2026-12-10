@@ -4137,6 +4137,27 @@ fn syxt_saved_login_is_sealed_only_for_the_school_form() {
         syxt::login_fill(false, true, "", attempts, wait),
         syxt::LoginFill::None
     );
+    assert_eq!(
+        syxt::login_fill(false, false, "", 0, 0),
+        syxt::LoginFill::None
+    );
+    let portal_login = "https://webvpn.xjtu.edu.cn/login";
+    let proxied_cas = "https://webvpn.xjtu.edu.cn/https/abc/cas/login?service=lms";
+    let direct_cas = "https://login.xjtu.edu.cn/cas/login";
+    assert!(!syxt::cas_credential_page(portal_login));
+    assert!(!syxt::cas_credential_page(portal));
+    assert!(!syxt::cas_credential_page(app));
+    assert!(!syxt::cas_credential_page(
+        "https://webvpn.xjtu.edu.cn/https/abc/openplatform/oauth/authorize"
+    ));
+    assert!(syxt::cas_credential_page(proxied_cas));
+    assert!(syxt::cas_credential_page(direct_cas));
+    assert!(!syxt::cas_credential_page(
+        "http://login.xjtu.edu.cn/cas/login"
+    ));
+    assert!(!syxt::cas_credential_page(
+        "https://login.xjtu.edu.cn.evil.com/cas/login"
+    ));
     let capture = include_str!("../assets/syxt_login_capture.js");
     let fill = include_str!("../assets/syxt_login_fill.js");
     assert!(capture.contains("syxt-login"));
@@ -4144,6 +4165,7 @@ fn syxt_saved_login_is_sealed_only_for_the_school_form() {
     assert!(fill.contains("syxt-fill"));
     assert!(fill.contains("requestSubmit"));
     assert!(fill.contains("__sifmoFilled"));
+    assert!(fill.contains("/cas/login"));
     assert!(!capture.contains("credentials.protected"));
     assert!(!fill.contains("credentials.protected"));
     assert!(!capture.contains(password));

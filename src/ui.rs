@@ -1210,7 +1210,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if need_login {
                 app().busy = false;
                 app().refresh_pending = continue_refresh;
-                login("syxt", &crate::syxt::login_url());
+                // The refresh already submitted the sealed account once. Another
+                // window here restarts that attempt and clears the ticket again.
+                if !crate::syxt::credentials_ready(&app().paths) {
+                    login("syxt", &crate::syxt::login_url());
+                }
             } else if !continue_refresh {
                 app().busy = false;
                 app().message = if w.0 == 0 {
@@ -3815,19 +3819,24 @@ unsafe fn login(profile: &str, url: &str) {
         let result = (|| -> Result<()> {
             if profile == "syxt" {
                 reading = true;
-                match crate::syxt::collect(&paths) {
-                    Ok(events) => {
+                match crate::syxt::events_from_saved_session(&paths) {
+                    Ok(Some(events)) => {
                         let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
                         crate::syxt::store(&paths, &events)?;
                         return Ok(());
                     }
+                    Ok(None) => {}
                     Err(error) if crate::syxt::session_rejected(&error.to_string()) => {}
                     Err(error) => return Err(error),
                 }
             }
+            let mut launch = vec!["--login".into(), profile.clone(), url];
+            if profile == "syxt" && crate::syxt::credentials_ready(&paths) {
+                launch.push("autofill".into());
+            }
             let bytes = crate::process::bounded(
                 &std::env::current_exe()?,
-                &["--login".into(), profile.clone(), url],
+                &launch,
                 &paths.root,
                 &[],
                 script,
@@ -3844,12 +3853,11 @@ unsafe fn login(profile: &str, url: &str) {
             }
             if profile == "syxt" {
                 reading = true;
+                if value["ready"] != true || value["login"] == true {
+                    bail!("NeedsLogin: 请在设置中连接思源学堂");
+                }
                 let _lock = crate::process::UpdateLock::acquire(&paths.root)?;
-                let events = if value["ready"] == true && value["login"] != true {
-                    crate::syxt::events_from_snapshot(&value)?
-                } else {
-                    crate::syxt::collect(&paths)?
-                };
+                let events = crate::syxt::events_from_snapshot(&value)?;
                 crate::syxt::store(&paths, &events)?;
             } else {
                 Store::open(&paths.db())?.status(

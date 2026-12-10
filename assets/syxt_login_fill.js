@@ -13,6 +13,9 @@
     const data = event.data;
     if (!data || data.sifmo !== "syxt-fill") return;
     if (window.__sifmoFilled) return;
+    const href = String(location.href || "");
+    const host = String(location.hostname || "").toLowerCase();
+    if (!/\/cas\/login(?:[/?#]|$)/i.test(href) && host !== "login.xjtu.edu.cn") return;
     const password = document.querySelector("input[type=password]");
     if (!password || password.offsetParent === null) return;
     const form = password.form;

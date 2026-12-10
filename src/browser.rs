@@ -700,7 +700,7 @@ pub fn snapshot(
         })?;
         controller.SetIsVisible(true)?;
         web.Settings()?.SetAreDevToolsEnabled(false)?;
-        if profile == "syxt" {
+        if profile == "syxt" || autofill {
             let _ = web.Settings()?.SetIsWebMessageEnabled(true);
         }
         let captured = Arc::new(Mutex::new(None));
@@ -851,10 +851,11 @@ pub fn snapshot(
             }
         }
         if profile == "syxt" && (login || autofill) {
-            // A dead ticket sent with the new CAS login makes WebVPN show the form again.
+            // A leftover ticket makes the portal stay on /login instead of
+            // forwarding to 统一身份认证. Drop it, then submit only on that form.
             clear_vpn_tickets(&web);
         }
-        if login && profile != "jwxt" {
+        if login && !autofill && profile != "jwxt" {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let result = (|| -> Result<serde_json::Value> {
@@ -885,7 +886,7 @@ pub fn snapshot(
                 } else {
                     script.to_string()
                 };
-                let limit = if profile == "jwxt" && login {
+                let mut limit = if profile == "jwxt" && login {
                     Duration::from_secs(600)
                 } else if autofill {
                     Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS)
@@ -934,8 +935,9 @@ pub fn snapshot(
                                 .map(|at| at.elapsed().as_millis() as u64)
                                 .unwrap_or(0)
                         };
+                        let on_cas = crate::syxt::cas_credential_page(&page);
                         let action = crate::syxt::login_fill(
-                            latest["login"] == true,
+                            on_cas,
                             latest["challenge"] == true,
                             filled,
                             posts,
@@ -944,7 +946,7 @@ pub fn snapshot(
                         if matches!(
                             action,
                             crate::syxt::LoginFill::Submit | crate::syxt::LoginFill::FillOnly
-                        ) && crate::syxt::school_login_source(&page)
+                        ) && on_cas
                         {
                             let _ = post_saved_login(
                                 &web,
@@ -962,9 +964,13 @@ pub fn snapshot(
                             crate::syxt::LoginFill::Reveal | crate::syxt::LoginFill::FillOnly
                         ) || (profile == "jwxt"
                             && latest["login"] == true
-                            && !crate::syxt::school_login_source(&page))
+                            && !on_cas
+                            && !webvpn_portal_login(&page))
                         {
                             let _ = ShowWindow(hwnd, SW_SHOW);
+                            if autofill {
+                                limit = Duration::from_secs(600);
+                            }
                         }
                     } else if !quiet_login
                         && (profile == "jwxt" || profile == "syxt")
@@ -1092,7 +1098,7 @@ pub fn replay_saved_login(paths: &Paths) -> Result<serde_json::Value> {
         &paths.root,
         &[],
         None,
-        Duration::from_secs(crate::config::SYXT_BROWSER_TIMEOUT_SECONDS.saturating_add(30)),
+        Duration::from_secs(660),
         8 * 1024 * 1024,
     )?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;

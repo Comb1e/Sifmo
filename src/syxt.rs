@@ -581,15 +581,17 @@ pub(crate) enum LoginFill {
     Reveal,
 }
 
-/// One automatic submit, then wait. A challenge is filled and shown, not submitted again.
+/// Submit only on the 统一身份认证 form. The WebVPN portal `/login` is a hop
+/// and does not count as an attempt. One submit, then wait. A challenge is
+/// filled and shown, not submitted again.
 pub(crate) fn login_fill(
-    on_login: bool,
+    on_cas: bool,
     challenge: bool,
     filled: &str,
     posts: u32,
     waited_ms: u64,
 ) -> LoginFill {
-    if !on_login {
+    if !on_cas {
         return LoginFill::None;
     }
     let wait = crate::config::SYXT_LOGIN_SUBMIT_WAIT_MS;
@@ -666,6 +668,25 @@ pub(crate) fn credentials_ready(paths: &crate::config::Paths) -> bool {
         wipe_secret(password);
     }
     ready
+}
+
+/// The account form is the proxied 统一身份认证 page. The WebVPN portal
+/// `/login` only forwards the browser there.
+pub(crate) fn cas_credential_page(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if !(host == "xjtu.edu.cn" || host.ends_with(".xjtu.edu.cn")) {
+        return false;
+    }
+    host == "login.xjtu.edu.cn" || url.path().to_ascii_lowercase().contains("/cas/login")
 }
 
 pub(crate) fn school_login_source(url: &str) -> bool {
