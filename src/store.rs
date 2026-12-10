@@ -278,6 +278,16 @@ impl Store {
         )?;
         Ok(changed > 0)
     }
+    /// Writes a duplicate that was hidden after the user had marked that copy.
+    /// The manual column stays set, so a later model read cannot reopen it.
+    pub fn save_settled(&self, event: &Event) -> Result<bool> {
+        event.validate()?;
+        let changed = self.db.execute(
+            "UPDATE events SET body=? WHERE id=?",
+            params![serde_json::to_string(event)?, event.id],
+        )?;
+        Ok(changed > 0)
+    }
     pub fn commit_analysis(&mut self, items: &[SourceItem], events: &[Event]) -> Result<()> {
         for e in events {
             e.validate()?;

@@ -731,6 +731,7 @@ pub fn run(paths: Paths, settings: Settings) -> Result<()> {
         let large_icon = platform::app_icon(instance, false)?;
         let small_icon = platform::app_icon(instance, true)?;
         let db = Store::open(&paths.db())?;
+        crate::sync::settle_stored_mooc(&db)?;
         let events = db.events()?;
         let subscriptions = db.subscriptions()?;
         let state = Box::new(App {

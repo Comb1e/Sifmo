@@ -3166,6 +3166,13 @@ fn one_mooc_task_is_stored_once_across_clock_spellings() {
     review_again.deadline = None;
     fresh.push(review);
     fresh.push(review_again);
+    let mut same_title = fresh[0].clone();
+    same_title.id = "extracted:old-c".into();
+    same_title.deadline = Some(Moment {
+        value: "2026-10-04T22:00:00Z".into(),
+        date_only: false,
+    });
+    fresh.push(same_title);
     let mut other_course = mooc_deadline(
         "第1周作业",
         Category::MoocAssignment,
@@ -3289,6 +3296,93 @@ fn one_mooc_task_is_stored_once_across_clock_spellings() {
     assert_eq!(stored[2].status, "dismissed");
     assert_eq!(stored[3].status, "active");
     assert!(stored[3].manually_edited);
+}
+#[test]
+fn a_completed_mooc_duplicate_is_hidden_even_after_a_hand_mark() {
+    let db = store();
+    let mut quiz_long = mooc_deadline(
+        "示例课程 MOOC 第3章测试",
+        Category::MoocQuiz,
+        "2026-12-13T22:00:00+00:00",
+    );
+    quiz_long.id = "extracted:quiz-a".into();
+    quiz_long.status = "completed".into();
+    quiz_long.notes = "较长".into();
+    db.save_event(&quiz_long).unwrap();
+    let mut quiz_z = quiz_long.clone();
+    quiz_z.id = "extracted:quiz-b".into();
+    quiz_z.notes.clear();
+    quiz_z.deadline = Some(Moment {
+        value: "2026-12-13T22:00:00Z".into(),
+        date_only: false,
+    });
+    db.save_event(&quiz_z).unwrap();
+    let mut quiz_short =
+        mooc_deadline("第3章测试", Category::MoocQuiz, "2026-12-14T06:00:00+08:00");
+    quiz_short.id = "extracted:quiz-c".into();
+    quiz_short.status = "completed".into();
+    db.save_event(&quiz_short).unwrap();
+    let mut kept = mooc_deadline(
+        "示例课程 MOOC 第11周作业",
+        Category::MoocAssignment,
+        "2026-12-13T22:00:00+00:00",
+    );
+    kept.id = "extracted:week-a".into();
+    kept.status = "completed".into();
+    kept.manually_edited = true;
+    kept.notes = "保留说明".into();
+    db.save_event(&kept).unwrap();
+    let mut marked = kept.clone();
+    marked.id = "extracted:week-b".into();
+    marked.notes.clear();
+    marked.deadline = Some(Moment {
+        value: "2026-12-13T22:00:00Z".into(),
+        date_only: false,
+    });
+    db.save_event(&marked).unwrap();
+    let mut short = mooc_deadline(
+        "第11周作业",
+        Category::MoocAssignment,
+        "2026-12-14T06:00:00+08:00",
+    );
+    short.id = "extracted:week-c".into();
+    short.status = "completed".into();
+    db.save_event(&short).unwrap();
+    let mut other = mooc_deadline(
+        "第11周作业",
+        Category::MoocAssignment,
+        "2026-12-13T22:00:00Z",
+    );
+    other.id = "extracted:other-week".into();
+    other.status = "completed".into();
+    other.source_ids = vec!["mooc:other:1".into()];
+    db.save_event(&other).unwrap();
+    crate::sync::settle_stored_mooc(&db).unwrap();
+    let mut visible: Vec<_> = db
+        .events()
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.status != "dismissed")
+        .map(|event| event.id)
+        .collect();
+    visible.sort();
+    assert_eq!(
+        visible,
+        vec![
+            "extracted:other-week".to_string(),
+            "extracted:quiz-a".to_string(),
+            "extracted:week-a".to_string(),
+        ]
+    );
+    let stored = db.events().unwrap();
+    assert!(stored
+        .iter()
+        .find(|event| event.id == "extracted:week-a")
+        .is_some_and(|event| event.manually_edited && event.status == "completed"));
+    assert!(stored
+        .iter()
+        .find(|event| event.id == "extracted:week-b")
+        .is_some_and(|event| event.status == "dismissed" && event.manually_edited));
 }
 #[test]
 fn one_mooc_attempt_completes_only_the_matching_assessment() {

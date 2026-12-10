@@ -1873,7 +1873,8 @@ pub(crate) fn collapse_mooc_batch(events: &mut Vec<Event>) {
     });
 }
 /// Older reads stored the same task once per spelling of its clock. Leave one
-/// row and hide the rest. A completed copy keeps the task completed.
+/// row and hide the rest, including a copy already marked complete by hand.
+/// A completed copy keeps the task completed unless that surviving row was edited.
 pub(crate) fn settle_mooc_duplicates(events: &mut [Event]) {
     for group in mooc_groups(events) {
         if group.len() < 2 {
@@ -1892,10 +1893,7 @@ pub(crate) fn settle_mooc_duplicates(events: &mut [Event]) {
         }
         let keep_id = events[keep].id.clone();
         for index in group {
-            if events[index].id != keep_id
-                && !events[index].manually_edited
-                && events[index].status != "dismissed"
-            {
+            if events[index].id != keep_id && events[index].status != "dismissed" {
                 events[index].status = "dismissed".into();
             }
         }

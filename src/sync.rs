@@ -547,16 +547,31 @@ fn analyze(
     report.events += events.len();
     Ok(Analysis::Committed)
 }
+fn persist_mooc_status(db: &Store, events: &[Event], previous: &[String]) -> Result<()> {
+    for (event, status) in events.iter().zip(previous) {
+        if event.status != *status {
+            if event.manually_edited {
+                db.save_settled(event)?;
+            } else {
+                db.save_generated(event)?;
+            }
+        }
+    }
+    Ok(())
+}
+/// Hides stored copies of one MOOC task. Runs before the window is shown, so
+/// a copy already marked complete does not wait for the next course read.
+pub(crate) fn settle_stored_mooc(db: &Store) -> Result<()> {
+    let mut events = db.events()?;
+    let previous: Vec<String> = events.iter().map(|event| event.status.clone()).collect();
+    connectors::settle_mooc_duplicates(&mut events);
+    persist_mooc_status(db, &events, &previous)
+}
 fn sync_mooc_completion(db: &Store) -> Result<()> {
     let items = db.all_items()?;
     let mut events = db.events()?;
     let previous: Vec<String> = events.iter().map(|event| event.status.clone()).collect();
     connectors::settle_mooc_duplicates(&mut events);
     connectors::apply_mooc_completion(&mut events, &items);
-    for (event, status) in events.iter().zip(previous) {
-        if event.status != status {
-            db.save_generated(event)?;
-        }
-    }
-    Ok(())
+    persist_mooc_status(db, &events, &previous)
 }
