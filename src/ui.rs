@@ -1960,11 +1960,9 @@ unsafe fn save_subscription(index: Option<usize>, provider: &str, values: &[Stri
             "base_url" => entry.base_url = value.trim_end_matches('/').into(),
             "organization" => entry.organization = value.clone(),
             "project" => entry.project = value.clone(),
-            "key" | "secret" => {
-                if !value.is_empty() {
-                    credentials[key] = value.clone().into();
-                    secrets_changed = true;
-                }
+            "key" | "secret" if !value.is_empty() => {
+                credentials[key] = value.clone().into();
+                secrets_changed = true;
             }
             _ => {}
         }

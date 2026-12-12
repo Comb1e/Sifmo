@@ -4475,7 +4475,7 @@ fn syxt_saved_login_is_sealed_only_for_the_school_form() {
     assert!(fill.contains("syxt-fill"));
     assert!(fill.contains("requestSubmit"));
     assert!(fill.contains("__sifmoFilled"));
-    assert!(fill.contains("/cas/login"));
+    assert!(fill.contains(r"\/cas\/login"));
     assert!(!capture.contains("credentials.protected"));
     assert!(!fill.contains("credentials.protected"));
     assert!(!capture.contains(password));
